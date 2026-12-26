@@ -1,0 +1,3104 @@
+#include "ui/CocoonApp.hpp"
+#include "core/AssetPath.hpp"
+#include "core/DisplayFit.hpp"
+#include <nxui/Application.hpp>
+#include <nxui/core/SharedFonts.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+
+namespace cocoon {
+
+namespace {
+constexpr float kScreenW = 1280.f;
+constexpr float kScreenH = 720.f;
+constexpr int   kGridCols = 6;
+
+float expSmooth(float cur, float target, float speed, float dt) {
+    return cur + (target - cur) * (1.f - std::exp(-speed * dt));
+}
+
+std::string fmtSecMmSs(float sec) {
+    int s = std::max(0, static_cast<int>(sec));
+    char buf[24]{};
+    std::snprintf(buf, sizeof(buf), "%d:%02d", s / 60, s % 60);
+    return buf;
+}
+} // namespace
+
+bool CocoonApp::onCreate() {
+    auto& gpu = app().gpu();
+    auto& ren = app().renderer();
+
+    nxui::GpuDevice::setLogSink([](const char* msg) {
+        if (msg) SteamGridDbClient::logDiag("[gpu] %s", msg);
+    });
+    app().setFrameStatsSink([](const nxui::FrameStats& st) {
+        // Buffer perf lines in RAM and only write on the 10-second summary (ZERO per-hitch SD opens!)
+        static int s_perfLines = 0;
+        static bool s_started = false;
+        static std::string s_buf;
+        if (s_perfLines >= 160) return;
+        char line[160]{};
+        if (st.slowFrame) {
+            std::snprintf(line, sizeof(line), "[HITCH] dt=%.1fms upd=%.1fms ren=%.1fms\n",
+                          st.maxMs, st.maxUpdateMs, st.maxRenderMs);
+            s_buf += line;
+            ++s_perfLines;
+            return;
+        }
+        const float fps = st.avgMs > 0.1f ? (1000.f / st.avgMs) : 0.f;
+        std::snprintf(line, sizeof(line),
+                      "[10s] fps=%.1f avg=%.1fms max=%.1fms maxUpd=%.1fms maxRen=%.1fms missed=%u idle=%u/%u\n",
+                      fps, st.avgMs, st.maxMs, st.maxUpdateMs, st.maxRenderMs,
+                      st.missed, st.idleFrames, st.frames);
+        s_buf += line;
+        ++s_perfLines;
+        const char* mode = s_started ? "a" : "w";
+        if (std::FILE* f = std::fopen("sdmc:/switch/ChrysalisNX/perf.log", mode)) {
+            std::fwrite(s_buf.data(), 1, s_buf.size(), f);
+            std::fclose(f);
+            s_started = true;
+            s_buf.clear();
+        }
+    });
+
+    // Safe Mode detection (created manually or by 3-strike boot recovery)
+    {
+        std::error_code ec;
+        m_safeModeRecovery = std::filesystem::exists("sdmc:/config/ChrysalisNX/recovery.flag", ec) ||
+                             std::filesystem::exists("sdmc:/config/CocoonNX/recovery.flag", ec);
+    }
+
+    m_daemon.initialize();
+
+    m_cfg.load();
+    m_theme.scanPacks();
+    m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, gpu, ren);
+
+    nxui::shared_fonts::ensureLoaded();
+    auto loadFont = [&](nxui::Font& f, const char* relPath, int pt, bool attachCjk) {
+        const std::string primary = assetPath(relPath);
+        if (!f.load(gpu, ren, primary, pt))
+            f.load(gpu, ren, assetPath("fonts/DejaVuSans.ttf"), pt);
+        if (attachCjk)
+            nxui::shared_fonts::attachFallbacks(f);
+    };
+
+    loadFont(m_fonts.title,    "fonts/Poppins-Bold.ttf",          30, true);
+    loadFont(m_fonts.heading,  "fonts/Poppins-SemiBold.ttf",      21, true);
+    loadFont(m_fonts.body,     "fonts/Poppins-Medium.ttf",        16, true);
+    loadFont(m_fonts.small,    "fonts/Poppins-SemiBold.ttf",      13, true);
+    loadFont(m_fonts.micro,    "fonts/Poppins-Bold.ttf",          11, true);
+    loadFont(m_fonts.icons,    "fonts/MaterialIcons-Regular.ttf", 26, false);
+    // Load Nintendo Switch button glyphs directly from Horizon's shared system font (zero bundled Nintendo TTF!)
+    {
+        PlFontData extFont{};
+        if (R_SUCCEEDED(plGetSharedFontByType(&extFont, PlSharedFontType_NintendoExt)) &&
+            extFont.address && extFont.size > 0) {
+            m_fonts.swGlyphs.loadFromMemory(gpu, ren, extFont.address, extFont.size, 22);
+        }
+        if (!m_fonts.swGlyphs.valid()) {
+            loadFont(m_fonts.swGlyphs, "fonts/DejaVuSans.ttf", 22, false);
+        }
+    }
+
+    m_audio.initialize();
+    if (m_safeModeRecovery) {
+        m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, false, 0.f);
+    } else {
+        m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
+    }
+    if (auto* pack = m_theme.activePack()) {
+        m_audio.reloadThemeAudio(pack->sfxDir, pack->bgmPath);
+    } else {
+        m_audio.reloadThemeAudio("", "");
+    }
+
+    m_sys.initialize(gpu, ren, m_cfg.defaultUserUidHex);
+    if (m_cfg.autoDayNightTheme) {
+        updateAutoDayNightTheme();
+    }
+
+    m_lib.startScan(m_cfg);
+    m_sgdb.initialize(m_cfg.sgdbApiKey, m_safeModeRecovery ? false : m_cfg.autoFetchSgdb);
+    m_sgdb.setHighQuality(m_cfg.heroHighQuality);
+    m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
+    m_social.initialize(m_cfg);
+    if (!m_safeModeRecovery && m_discord.hasSavedAccount()) {
+        m_discord.activate();
+    }
+    m_albumScanStarted = false;
+
+    if (m_daemon.lockWakeRequested() && m_cfg.lockScreenEnabled) {
+        m_lockScreenOpen = true;
+    }
+    m_daemon.setLockScreenConfig(m_cfg.lockScreenEnabled);
+
+    if (m_safeModeRecovery) {
+        showToast("Safe Mode active (recovery.flag) — Auto-Discord & BGM paused", 5.0f);
+    }
+
+    m_dockLayout = draw::computeDockLayout(kScreenW, kScreenH);
+    rebuildVisibleList(false);
+    return true;
+}
+
+void CocoonApp::onDestroy() {
+    closePicnicVideo();
+    m_utilStop.store(true);
+    if (m_utilThread.joinable()) m_utilThread.join();
+
+    if (DaemonBridge::isQLaunchBuild()) {
+        m_daemon.notifyMenuClosing();
+    }
+
+    m_mtp.stop();
+    syncExternalConfigAfterMtp(false);
+    m_discord.beginShutdown();
+    m_ytMusic.shutdown();
+    m_cfg.save();
+    m_sgdb.shutdown();
+    m_ra.shutdown();
+    m_social.shutdown();
+    m_discord.shutdown();
+    // C5 fix: tell main() whether any Discord network thread is still lingering
+    cocoon::display::setLingeringNetworkThreads(m_discord.lingering());
+    m_album.shutdown();
+    m_lib.shutdown();
+    m_sys.shutdown();
+    m_audio.shutdown();
+}
+
+const LibraryEntry* CocoonApp::selectedEntry() const {
+    if (m_visible.empty()) return nullptr;
+    int idx = std::clamp(m_selectedIndex, 0, static_cast<int>(m_visible.size()) - 1);
+    return m_visible[idx];
+}
+
+void CocoonApp::rebuildVisibleList(bool preserveSelection, const std::string& explicitPrevKey) {
+    m_lastArtKey.clear();
+    // Always invalidate Discord friend-playing pointer cache so raw LibraryEntry* pointers NEVER dangle!
+    m_cachedFriendPlayingEnt.clear();
+    m_cachedSocialUiVer = ~0ULL;
+
+    std::string prevKey = explicitPrevKey;
+    if (prevKey.empty() && preserveSelection && selectedEntry())
+        prevKey = selectedEntry()->key;
+
+    std::unordered_map<uint64_t, uint64_t> playSecByTid;
+    if (m_cfg.sortMode == SortMode::MostPlayed) {
+        for (const auto& up : m_lib.allItems()) {
+            if (up && up->titleId != 0) {
+                playSecByTid[up->titleId] = m_sys.getGameActivity(up->titleId).totalPlaySec;
+            }
+        }
+    }
+
+    m_visible = m_lib.buildView(m_activeFolder, m_cfg, m_searchQuery,
+                                playSecByTid.empty() ? nullptr : &playSecByTid);
+
+    if (m_visible.empty()) {
+        m_selectedIndex = 0;
+        return;
+    }
+
+    if (!prevKey.empty()) {
+        for (size_t i = 0; i < m_visible.size(); ++i) {
+            if (m_visible[i]->key == prevKey) {
+                m_selectedIndex = static_cast<int>(i);
+                return;
+            }
+        }
+    }
+    if (!preserveSelection && m_activeFolder.empty() && m_searchQuery.empty()) {
+        for (size_t i = 0; i < m_visible.size(); ++i) {
+            if (m_visible[i]->kind != EntryKind::Folder) {
+                m_selectedIndex = static_cast<int>(i);
+                return;
+            }
+        }
+    }
+    m_selectedIndex = std::clamp(m_selectedIndex, 0, static_cast<int>(m_visible.size()) - 1);
+}
+
+void CocoonApp::showToast(const std::string& msg, float duration) {
+    m_toastMsg = msg;
+    m_toastTimer = duration;
+}
+
+CocoonApp::NavDirs CocoonApp::pollNavDirs(float dt) {
+    auto& in = app().input();
+    NavDirs out{};
+
+    const bool hL = in.isHeld(nxui::Button::DLeft)  || in.leftStickX() < -0.55f;
+    const bool hR = in.isHeld(nxui::Button::DRight) || in.leftStickX() >  0.55f;
+    const bool hU = in.isHeld(nxui::Button::DUp)    || in.leftStickY() >  0.55f;
+    const bool hD = in.isHeld(nxui::Button::DDown)  || in.leftStickY() < -0.55f;
+
+    int curDir = 0;
+    if (hL) curDir = 1;
+    else if (hR) curDir = 2;
+    else if (hU) curDir = 3;
+    else if (hD) curDir = 4;
+
+    bool fire = false;
+    if (curDir == 0) {
+        m_heldDir = 0;
+        m_repeatTimer = 0.f;
+        m_repeatStarted = false;
+    } else if (curDir != m_heldDir) {
+        m_heldDir = curDir;
+        m_repeatTimer = 0.f;
+        m_repeatStarted = false;
+        fire = true;
+    } else {
+        m_repeatTimer += dt;
+        const float thresh = m_repeatStarted ? 0.095f : 0.30f;
+        if (m_repeatTimer >= thresh) {
+            m_repeatTimer = 0.f;
+            m_repeatStarted = true;
+            fire = true;
+        }
+    }
+
+    if (fire) {
+        out.left  = (curDir == 1);
+        out.right = (curDir == 2);
+        out.up    = (curDir == 3);
+        out.down  = (curDir == 4);
+    }
+    return out;
+}
+
+void CocoonApp::cycleVisualMode() {
+    int next = (static_cast<int>(m_cfg.visualMode) + 1) % 3;
+    m_cfg.visualMode = static_cast<VisualMode>(next);
+    m_cfg.autoDayNightTheme = false;
+    m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
+    m_cfg.save();
+    const char* names[3] = {"Chrysalis Light Mode", "Chrysalis Dark Mode", "Chrysalis Frosted Glass"};
+    showToast(names[next], 1.8f);
+}
+
+void CocoonApp::cycleThemePack(int delta) {
+    const auto& packs = m_theme.packs();
+    if (packs.empty()) return;
+    int cur = 0;
+    for (size_t i = 0; i < packs.size(); ++i) {
+        if (packs[i].id == m_cfg.activeThemePack) { cur = static_cast<int>(i); break; }
+    }
+    int next = (cur + delta + static_cast<int>(packs.size())) % static_cast<int>(packs.size());
+    m_cfg.activeThemePack = packs[next].id;
+    m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
+    if (auto* p = m_theme.activePack()) {
+        m_audio.reloadThemeAudio(p->sfxDir, p->bgmPath);
+        showToast("Theme: " + p->name, 2.0f);
+    }
+    m_cfg.save();
+}
+
+void CocoonApp::cycleSortMode() {
+    int next = (static_cast<int>(m_cfg.sortMode) + 1) % 4;
+    m_cfg.sortMode = static_cast<SortMode>(next);
+    m_cfg.save();
+    rebuildVisibleList(true);
+    const char* names[4] = {"Sort: Last Played", "Sort: A – Z", "Sort: Most Played", "Sort: Favorites First"};
+    showToast(names[next], 1.8f);
+    m_audio.play(SoundId::Tab);
+}
+
+void CocoonApp::updateAutoDayNightTheme() {
+    if (!m_cfg.autoDayNightTheme) return;
+    const int hr = m_sys.status().localHour;
+    if (hr == m_lastAutoThemeHour) return;
+    m_lastAutoThemeHour = hr;
+    const VisualMode desired = (hr >= 7 && hr < 19) ? VisualMode::Light : VisualMode::Dark;
+    if (m_cfg.visualMode != desired) {
+        m_cfg.visualMode = desired;
+        m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// UNIFIED LAUNCH PIPELINE (FIXES C4 + QLAUNCH + MULTI-USER + TICO FULL-RAM)
+// ═════════════════════════════════════════════════════════════════════════════
+
+void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid* forcedUid) {
+    // 1. 3DS Gift Wrap unwrap on first open
+    if (m_cfg.giftWrapNewInstalls && entry.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(entry.key)) {
+        m_cfg.markGiftSeen(entry.key);
+        m_audio.play(SoundId::OpenModal);
+        showToast("Unwrapped " + LibraryManager::displayTitle(entry, m_cfg) + "!", 2.2f);
+        return;
+    }
+
+    // 2. Switch Title path
+    if (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0) {
+        // Already suspended in daemon? Instant resume!
+        if (DaemonBridge::isQLaunchBuild() && m_daemon.suspendedAppId() == entry.titleId) {
+            m_audio.play(SoundId::Launch);
+            if (m_daemon.resumeApplication()) {
+                app().requestExit();
+            }
+            return;
+        }
+
+        // Multi-user prompt when >1 account exists and no default profile locked
+        if (!forcedUid && m_cfg.defaultUserUidHex.empty() && m_sys.accounts().size() > 1) {
+            openAccountPickerForLaunch(entry);
+            return;
+        }
+
+        AccountUid uid = forcedUid ? *forcedUid : m_sys.activeAccountUid();
+
+        if (DaemonBridge::isQLaunchBuild()) {
+            // If a DIFFERENT game is currently suspended, confirm before closing it!
+            if (m_daemon.hasSuspendedApp() && m_daemon.suspendedAppId() != entry.titleId) {
+                uint64_t tid = entry.titleId;
+                std::string tname = LibraryManager::displayTitle(entry, m_cfg);
+                openConfirmModal(
+                    "Close Current Software?",
+                    "Another game is currently suspended. Close it and start " + tname + "?",
+                    "Close & Start", true,
+                    [this, tid, uid]() {
+                        m_audio.play(SoundId::Launch);
+                        if (m_daemon.launchApplication(tid, uid)) {
+                            app().requestExit();
+                        } else {
+                            showToast("Failed to send launch command to daemon", 2.6f);
+                        }
+                    });
+                return;
+            }
+            m_audio.play(SoundId::Launch);
+            if (m_daemon.launchApplication(entry.titleId, uid)) {
+                app().requestExit();
+            } else {
+                showToast("Failed to send launch command to daemon", 2.6f);
+            }
+            return;
+        }
+    }
+
+    // 3. Tico Retro ROM path under QLaunch -> Full-RAM donor chainloader with 3-arg argv!
+    if (entry.kind == EntryKind::TicoRom && DaemonBridge::isQLaunchBuild()) {
+        if (entry.nroPath.empty()) {
+            showToast("Missing Tico emulator core (.nro) for " + entry.ticoSystem, 2.8f);
+            return;
+        }
+        std::string safeTitle = LibraryManager::displayTitle(entry, m_cfg);
+        for (char& c : safeTitle) { if (c == '"' || c == '\n' || c == '\r') c = ' '; }
+        std::string nro = entry.nroPath;
+        std::string argv = "\"" + nro + "\" \"" + entry.romPath + "\" \"" + safeTitle + "\"";
+        auto doTicoLaunch = [this, nro, argv]() {
+            m_audio.play(SoundId::Launch);
+            if (m_daemon.launchHomebrewWithArgs(nro, argv, true)) {
+                app().requestExit();
+            } else {
+                showToast("Failed to launch Tico core via daemon", 2.8f);
+            }
+        };
+        if (m_daemon.hasSuspendedApp()) {
+            openConfirmModal(
+                "Close Current Software?",
+                "Another game is currently suspended. Close it to launch " + safeTitle + " in Full-RAM?",
+                "Close & Start", true, std::move(doTicoLaunch));
+            return;
+        }
+        doTicoLaunch();
+        return;
+    }
+
+    // 4. Homebrew .nro path under QLaunch -> Full-RAM when idle, Applet mode if a game is suspended!
+    //    (Apps needing a 39-bit address space like Chromium NX require Full-RAM + loader_app_39bit.)
+    if (entry.kind == EntryKind::HomebrewNro && DaemonBridge::isQLaunchBuild()) {
+        if (entry.nroPath.empty()) {
+            showToast("Homebrew path is empty", 2.2f);
+            return;
+        }
+        std::string lowPath = entry.nroPath;
+        for (char& c : lowPath) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool needs39Bit = (lowPath.find("chromium-nx") != std::string::npos);
+        std::string nro = entry.nroPath;
+        std::string argv = "\"" + nro + "\"";
+        if (needs39Bit) {
+            auto doLaunch39 = [this, nro, argv]() {
+                m_audio.play(SoundId::Launch);
+                if (m_daemon.launchHomebrewWithArgs(nro, argv, true, true)) {
+                    app().requestExit();
+                } else {
+                    showToast("Failed to launch Chromium NX via daemon", 2.8f);
+                }
+            };
+            if (m_daemon.hasSuspendedApp()) {
+                openConfirmModal(
+                    "Close Current Software?",
+                    "Another game is currently suspended. Close it to launch Chromium NX in 39-bit Full-RAM?",
+                    "Close & Start", true, std::move(doLaunch39));
+                return;
+            }
+            doLaunch39();
+            return;
+        }
+        const bool useFullRam = !m_daemon.hasSuspendedApp();
+        m_audio.play(SoundId::Launch);
+        if (m_daemon.launchHomebrewWithArgs(nro, argv, useFullRam, false)) {
+            app().requestExit();
+        } else {
+            showToast("Failed to launch Homebrew via daemon", 2.8f);
+        }
+        return;
+    }
+
+    // 5. NRO / Standalone fallback (Fix C4: ONLY tear down MTP/Discord if launch succeeds!)
+    bool shouldExit = false;
+    std::string msg = m_lib.launchEntry(entry, shouldExit);
+    if (shouldExit) {
+        prepareSafePowerAction();
+        m_discord.beginShutdown();
+        m_audio.play(SoundId::Launch);
+        app().requestExit();
+    } else {
+        m_audio.play(SoundId::Back);
+        if (!msg.empty()) showToast(msg, 3.2f);
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// DAEMON NOTIFICATIONS & SLEEP / WAKE LIFECYCLE (FIXES C6 + QLAUNCH EVENTS)
+// ═════════════════════════════════════════════════════════════════════════════
+
+void CocoonApp::closePicnicVideo() {
+    const bool wasOpen = m_picnicVideoOpen || m_videoPlayer.isOpen() || m_videoTexAt >= 0;
+    m_videoPlayer.close();
+    m_picnicVideoOpen = false;
+    if (wasOpen) {
+        app().gpu().waitIdle(); // Ensure deko3d finishes reading in-flight video textures before freeing!
+    }
+    for (auto& tex : m_videoTex) tex.reset();
+    m_videoTexAt = -1;
+    m_videoFrameBuf.clear();
+    m_videoFrameBuf.shrink_to_fit();
+    if (m_videoPausedYtMusic) {
+        m_videoPausedYtMusic = false;
+        m_ytMusic.setPaused(false);
+    }
+}
+
+void CocoonApp::enterSleepState() {
+    if (m_sleeping) return;
+    m_sleeping = true;
+    app().setSleeping(true);
+    closePicnicVideo();
+    if (m_ctrlRumbleTimer > 0.f) {
+        m_ctrlRumbleTimer = 0.f;
+        triggerTestRumble(-1);
+    }
+    const auto ytNow = m_ytMusic.nowPlayingSummary();
+    m_ytPausedForSleep = (ytNow.playing && !ytNow.paused);
+    if (m_ytPausedForSleep) {
+        m_ytMusic.setPaused(true);
+    }
+    m_mtp.stop();
+    syncExternalConfigAfterMtp(false);
+    m_audio.pauseForSleep();
+    m_discord.sleep();
+    m_cfg.save();
+}
+
+void CocoonApp::wakeFromSleepState() {
+    if (!m_sleeping) return;
+    m_sleeping = false;
+    app().gpu().recreateSwapchain();
+    app().setSleeping(false);
+    cocoon::display::applyScreenFit(-1);
+    m_sys.forcePollNow();
+    m_audio.resumeFromSleep();
+    if (m_ytPausedForSleep) {
+        m_ytPausedForSleep = false;
+        m_ytMusic.setPaused(false);
+    }
+    m_discord.wake();
+    if (m_cfg.lockScreenEnabled) {
+        m_lockScreenOpen = true;
+        m_lockUnlockTaps = 0;
+        m_lockTapTimer = 0.f;
+    }
+}
+
+void CocoonApp::processDaemonNotifications() {
+    if (!DaemonBridge::isQLaunchBuild()) return;
+    auto notifs = m_daemon.pollNotifications();
+    for (const auto& n : notifs) {
+        using M = switchu::smi::MenuMessage;
+        switch (n.msg) {
+            case M::HomeRequest:
+                if (m_lockScreenOpen) break;
+                if (m_settingsOpen || m_socialOpen || m_musicOpen || m_screen != ActiveScreen::Home ||
+                    m_confirmOpen || m_kbdOpen || m_ctrlTestOpen || m_powerMenuOpen ||
+                    m_accPickerOpen || m_artPickerOpen || m_heroCropOpen || m_folderPickerOpen ||
+                    m_picnicVideoOpen || m_playlistPickerOpen || m_socialQrModal || m_quickReplyOpen ||
+                    m_dockFocused || !m_activeFolder.empty() || !m_searchQuery.empty()) {
+                    closePicnicVideo();
+                    if (m_screen == ActiveScreen::Picnic) m_album.trimTextures();
+                    m_confirmOpen = false;
+                    m_confirmAction = nullptr;
+                    m_kbdOpen = false;
+                    m_kbdOnSubmit = nullptr;
+                    m_kbdAllowEmpty = false;
+                    m_ctrlTestOpen = false;
+                    m_powerMenuOpen = false;
+                    m_accPickerOpen = false;
+                    m_accPickerEntry.reset();
+                    m_artPickerOpen = false;
+                    m_heroCropOpen = false;
+                    m_folderPickerOpen = false;
+                    m_playlistPickerOpen = false;
+                    m_socialQrModal = false;
+                    m_quickReplyOpen = false;
+                    m_dockFocused = false;
+                    m_settingsOpen = false;
+                    m_socialOpen = false;
+                    m_musicOpen = false;
+                    m_screen = ActiveScreen::Home;
+                    if (!m_activeFolder.empty() || !m_searchQuery.empty()) {
+                        m_activeFolder.clear();
+                        m_searchQuery.clear();
+                        rebuildVisibleList(false);
+                    }
+                } else if (m_daemon.hasSuspendedApp()) {
+                    m_audio.play(SoundId::Launch);
+                    if (m_daemon.resumeApplication()) {
+                        app().requestExit();
+                    }
+                }
+                break;
+            case M::ApplicationSuspended:
+                m_daemon.setSuspendedAppId(n.app_id);
+                break;
+            case M::ApplicationExited:
+                m_daemon.setSuspendedAppId(0);
+                break;
+            case M::AppRecordsChanged:
+                m_lib.startScan(m_cfg);
+                break;
+            case M::AppViewFlagsUpdate: {
+                m_lib.updateViewFlags(n.app_id, n.payload);
+                const LibraryEntry* card = m_lib.findByTitleId(n.app_id);
+                if (card && card->isGameCard && card->gameCardInserted) {
+                    showToast("Game Card Inserted: " + LibraryManager::displayTitle(*card, m_cfg), 2.8f);
+                    // Focus newly inserted GameCard automatically on Home!
+                    for (size_t i = 0; i < m_visible.size(); ++i) {
+                        if (m_visible[i]->titleId == n.app_id) {
+                            m_selectedIndex = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case M::GameCardMountFailure:
+                showToast("Unable to read Game Card — try reinserting it", 3.2f);
+                break;
+            case M::SdCardEjected:
+                showToast("microSD Card removed — reinsert and restart console", 4.5f);
+                break;
+            case M::SleepSequence:
+                enterSleepState();
+                break;
+            case M::WakeUp:
+                wakeFromSleepState();
+                break;
+            case M::ShowLock:
+                m_lockScreenOpen = true;
+                m_lockUnlockTaps = 0;
+                break;
+            case M::OperationModeChanged:
+                cocoon::display::applyScreenFit(static_cast<int>(n.payload));
+                break;
+            case M::OperationFailed:
+                showToast("Horizon operation failed (error 0x" +
+                          ([](uint32_t rc) { char b[16]; std::snprintf(b, sizeof(b), "%X", rc); return std::string(b); })(n.payload) + ")", 3.2f);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+void CocoonApp::refreshDetailsRaCache(const LibraryEntry* sel) {
+    const uint64_t rev = m_ra.revision();
+    const std::string key = sel ? sel->key : std::string{};
+    if (m_detailsGlobalRa) {
+        const int gcnt = m_ra.globalGameCount();
+        if (gcnt > 0) m_globalRaGameIdx = std::clamp(m_globalRaGameIdx, 0, gcnt - 1);
+        else m_globalRaGameIdx = 0;
+        if (m_cachedGlobalRaRev != rev || m_cachedGlobalRaIdx != m_globalRaGameIdx) {
+            m_cachedGlobalRaRev = rev;
+            m_cachedGlobalRaIdx = m_globalRaGameIdx;
+            m_cachedGlobalRaCount = gcnt;
+            m_cachedGlobalRaProg = m_ra.getGlobalGame(m_globalRaGameIdx);
+        }
+    } else {
+        if (m_cachedDetailsRaKey != key || m_cachedDetailsRaRev != rev) {
+            m_cachedDetailsRaKey = key;
+            m_cachedDetailsRaRev = rev;
+            m_cachedDetailsRaMatched = false;
+            m_cachedDetailsRaProg = {};
+            if (sel && sel->kind != EntryKind::Folder) {
+                m_cachedDetailsRaProg = m_ra.getProgressForGame(sel->title, sel->platform, m_cachedDetailsRaMatched);
+            }
+        }
+    }
+}
+
+void CocoonApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
+    m_albumScanStarted = true;
+    m_album.startScan(); // Always pick up newly captured screenshots/clips in the background!
+    if (!m_cfg.raUsername.empty() && !m_cfg.raApiKey.empty() &&
+        m_ra.globalGameCount() == 0 && !m_ra.isFetching()) {
+        m_ra.refreshUserSummary();
+    }
+    m_detailsTab = tab;
+    m_detailsGlobalActivity = (tab == DetailsTab::ActivityLog &&
+                               (!selectedEntry() || selectedEntry()->kind == EntryKind::Folder));
+    m_detailsGlobalRa = globalRa;
+    m_infoShotIdx = 0;
+    m_achFocusIdx = 0;
+    m_achScrollRow = 0;
+    m_detailsFade = 0.f;
+    m_gameManageCursor = 0;
+    m_gameManageScroll = 0;
+    if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
+        m_lib.enrichEntryMetadata(sel->key);
+        if (m_cachedSoftInfoKey != sel->key) {
+            m_cachedSoftInfo = LibraryManager::querySoftwareInfo(*sel);
+            m_cachedSoftInfoKey = sel->key;
+        }
+        refreshDetailsRaCache(sel);
+    } else {
+        m_cachedSoftInfo = {};
+        m_cachedSoftInfoKey.clear();
+        refreshDetailsRaCache(nullptr);
+    }
+    m_screen = ActiveScreen::GameDetails;
+    m_audio.play(SoundId::OpenModal);
+}
+
+void CocoonApp::openPicnic(int startIndex, bool fullscreen) {
+    // Always trigger a fresh non-blocking Album scan on open so newly taken screenshots/videos appear!
+    m_albumScanStarted = true;
+    m_album.startScan();
+    const int n = m_album.totalCount();
+    m_picnicReturnToDetails = (m_screen == ActiveScreen::GameDetails && startIndex >= 0);
+    if (startIndex >= 0 && startIndex < n) {
+        m_picnicIndex = startIndex;
+    } else {
+        m_picnicIndex = std::clamp(m_picnicIndex, 0, std::max(0, n - 1));
+    }
+    m_picnicFullscreen = fullscreen;
+    m_screen = ActiveScreen::Picnic;
+    m_audio.play(SoundId::OpenModal);
+}
+
+void CocoonApp::activateDockItem(int idx) {
+    m_audio.play(SoundId::Select);
+    switch (idx) {
+        case 0:
+            if (!m_activeFolder.empty() || !m_searchQuery.empty()) {
+                m_activeFolder.clear();
+                m_searchQuery.clear();
+                rebuildVisibleList(false);
+            }
+            m_dockFocused = false;
+            showToast("All Games", 1.4f);
+            break;
+        case 1:
+            m_cfg.layoutMode = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
+                                   ? HomeLayoutMode::FullGrid
+                                   : HomeLayoutMode::HeroShelf;
+            m_cfg.save();
+            showToast(m_cfg.layoutMode == HomeLayoutMode::HeroShelf
+                          ? "Layout: Hero + Glass Shelf"
+                          : "Layout: Full Squircle Grid", 1.8f);
+            break;
+        case 2:
+            openPicnic();
+            break;
+        case 3: {
+            AccountUid uid = m_sys.activeAccountUid();
+            if (DaemonBridge::isQLaunchBuild()) {
+                if (m_daemon.launchShop(uid)) {
+                    m_audio.play(SoundId::Launch);
+                    app().requestExit();
+                } else {
+                    showToast("Failed to open Nintendo eShop", 2.4f);
+                }
+            } else {
+                if (!m_daemon.launchShop(uid)) {
+                    showToast("Nintendo eShop requires QLaunch or supported host", 2.6f);
+                }
+            }
+            break;
+        }
+        case 4: {
+            // Configurable Web Browser dock button (Settings -> Web Browser Button):
+            // Supports Auto, Chromium NX (39-bit Full-RAM), BrowseNX, NetSurf, Brewser, or Built-in Applet.
+            auto launchBuiltinBrowser = [&]() {
+                if (DaemonBridge::isQLaunchBuild()) {
+                    if (m_daemon.launchWebBrowser("https://www.google.com")) {
+                        m_audio.play(SoundId::Launch);
+                        app().requestExit();
+                    } else {
+                        showToast("Failed to open Web Browser", 2.4f);
+                    }
+                } else {
+                    if (!m_daemon.launchWebBrowser("https://www.google.com")) {
+                        showToast("Web Browser failed to launch", 2.6f);
+                    }
+                }
+            };
+
+            if (m_cfg.preferredBrowser == BrowserChoice::BuiltinApplet ||
+                (m_cfg.preferredBrowser == BrowserChoice::Auto &&
+                 DaemonBridge::isQLaunchBuild() && m_daemon.hasSuspendedApp())) {
+                launchBuiltinBrowser();
+                break;
+            }
+
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            auto findBrowserNro = [&](std::initializer_list<const char*> paths, const char* needle) -> std::string {
+                for (const char* cand : paths) {
+                    ec.clear();
+                    if (fs::is_regular_file(cand, ec)) return cand;
+                }
+                for (const auto& up : m_lib.allItems()) {
+                    if (!up || up->kind != EntryKind::HomebrewNro || up->nroPath.empty()) continue;
+                    std::string low = up->title + " " + up->nroPath;
+                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    ec.clear();
+                    if (low.find(needle) != std::string::npos && fs::is_regular_file(up->nroPath, ec)) {
+                        return up->nroPath;
+                    }
+                }
+                return {};
+            };
+
+            auto findChromium = [&]() {
+                return findBrowserNro({
+                    "sdmc:/switch/chromium-nx/chromium-nx.nro",
+                    "sdmc:/switch/chromium-nx.nro",
+                }, "chromium-nx");
+            };
+            auto findNetSurf = [&]() {
+                return findBrowserNro({
+                    "sdmc:/switch/netsurf/netsurf.nro",
+                    "sdmc:/switch/netsurf-switch/netsurf.nro",
+                    "sdmc:/switch/netsurf.nro",
+                }, "netsurf");
+            };
+            auto findBrewser = [&]() {
+                return findBrowserNro({
+                    "sdmc:/switch/brewser/brewser.nro",
+                    "sdmc:/switch/brewser.nro",
+                }, "brewser");
+            };
+            auto findBrowseNX = [&]() {
+                return findBrowserNro({
+                    "sdmc:/switch/BrowseNX/BrowseNX.nro",
+                    "sdmc:/switch/BrowseNX.nro",
+                }, "browsenx");
+            };
+
+            std::string browserPath;
+            std::string browserName = "Web Browser";
+            std::string missingHint;
+            bool browser39Bit = false;
+
+            switch (m_cfg.preferredBrowser) {
+                case BrowserChoice::ChromiumNX:
+                    browserPath = findChromium();
+                    browserName = "Chromium NX";
+                    browser39Bit = true;
+                    missingHint = "/switch/chromium-nx/chromium-nx.nro";
+                    break;
+                case BrowserChoice::BrowseNX:
+                    browserPath = findBrowseNX();
+                    browserName = "BrowseNX";
+                    missingHint = "/switch/BrowseNX/BrowseNX.nro";
+                    break;
+                case BrowserChoice::NetSurf:
+                    browserPath = findNetSurf();
+                    browserName = "NetSurf";
+                    missingHint = "/switch/netsurf/netsurf.nro";
+                    break;
+                case BrowserChoice::Brewser:
+                    browserPath = findBrewser();
+                    browserName = "Brewser";
+                    missingHint = "/switch/brewser/brewser.nro";
+                    break;
+                case BrowserChoice::Auto:
+                default:
+                    if (!(browserPath = findChromium()).empty()) {
+                        browserName = "Chromium NX";
+                        browser39Bit = true;
+                    } else if (!(browserPath = findNetSurf()).empty()) {
+                        browserName = "NetSurf";
+                    } else if (!(browserPath = findBrewser()).empty()) {
+                        browserName = "Brewser";
+                    } else if (!(browserPath = findBrowseNX()).empty()) {
+                        browserName = "BrowseNX";
+                    }
+                    break;
+            }
+
+            auto findBrowserTitle = [&](const char* needle) -> const LibraryEntry* {
+                for (const auto& up : m_lib.allItems()) {
+                    if (!up || up->kind != EntryKind::SwitchTitle || up->titleId == 0) continue;
+                    std::string low = up->title;
+                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (low.find(needle) != std::string::npos) return up.get();
+                }
+                return nullptr;
+            };
+
+            if (browserPath.empty()) {
+                // Check if the chosen browser is installed as a Switch forwarder title (NSP)
+                const LibraryEntry* fwd = nullptr;
+                switch (m_cfg.preferredBrowser) {
+                    case BrowserChoice::ChromiumNX: fwd = findBrowserTitle("chromium"); break;
+                    case BrowserChoice::BrowseNX:   fwd = findBrowserTitle("browsenx"); break;
+                    case BrowserChoice::NetSurf:    fwd = findBrowserTitle("netsurf");  break;
+                    case BrowserChoice::Brewser:    fwd = findBrowserTitle("brewser");  break;
+                    case BrowserChoice::Auto:
+                    default:
+                        if (!(fwd = findBrowserTitle("chromium")))
+                            if (!(fwd = findBrowserTitle("netsurf")))
+                                if (!(fwd = findBrowserTitle("brewser")))
+                                    fwd = findBrowserTitle("browsenx");
+                        break;
+                }
+                if (fwd) {
+                    launchSelectedEntry(*fwd);
+                    break;
+                }
+                if (m_cfg.preferredBrowser == BrowserChoice::Auto) {
+                    launchBuiltinBrowser();
+                } else {
+                    showToast(browserName + " not found (" + missingHint + ") — change in Settings", 3.0f);
+                }
+                break;
+            }
+
+            if (DaemonBridge::isQLaunchBuild()) {
+                std::string argv = "\"" + browserPath + "\"";
+                auto doLaunchBrowser = [this, browserPath, argv, browser39Bit, browserName]() {
+                    m_audio.play(SoundId::Launch);
+                    if (m_daemon.launchHomebrewWithArgs(browserPath, argv, true, browser39Bit)) {
+                        app().requestExit();
+                    } else {
+                        showToast("Failed to launch " + browserName, 2.6f);
+                    }
+                };
+                if (m_daemon.hasSuspendedApp()) {
+                    openConfirmModal(
+                        "Close Current Software?",
+                        "Another game is currently suspended. Close it to launch " + browserName + "?",
+                        "Close & Start", true, std::move(doLaunchBrowser));
+                } else {
+                    doLaunchBrowser();
+                }
+            } else {
+                LibraryEntry tmp{};
+                tmp.kind = EntryKind::HomebrewNro;
+                tmp.title = browserName;
+                tmp.nroPath = browserPath;
+                launchSelectedEntry(tmp);
+            }
+            break;
+        }
+        case 5:
+            openMusicOverlay();
+            break;
+        case 6:
+            cycleVisualMode();
+            break;
+        case 7:
+            openSettings(0);
+            break;
+        default: break;
+    }
+}
+
+void CocoonApp::onUpdate(float dt) {
+    dt = std::clamp(dt, 0.001f, 0.05f);
+
+    // Signal daemon MenuReady right after first boot frame (clears 3-strike counter & restores clocks!)
+    if (!m_menuReadySent) {
+        m_menuReadySent = true;
+        m_daemon.notifyMenuReady();
+    }
+
+    // Always process daemon notifications first — even while sleeping so WakeUp wakes us!
+    processDaemonNotifications();
+#ifdef COCOON_QLAUNCH
+    // Honor daemon-initiated AppletMessage_ExitRequest (e.g., Close Software / shutdown handoff!)
+    {
+        u32 amMsg = 0;
+        while (R_SUCCEEDED(appletGetMessage(&amMsg))) {
+            if (amMsg == AppletMessage_ExitRequest) {
+                app().requestExit();
+                return;
+            }
+        }
+    }
+#endif
+    if (m_sleeping) return;
+
+    m_time += dt;
+
+    auto& gpu = app().gpu();
+    auto& ren = app().renderer();
+
+    // Drain completed async utility results cleanly on UI thread
+    {
+        std::lock_guard<std::mutex> lk(m_utilMutex);
+        if (m_pendingCacheReady) {
+            m_sysSet.sgdbCacheBytes = m_pendingCacheBytes;
+            m_sysSet.sgdbCacheScanning = false;
+            m_pendingCacheReady = false;
+        }
+        if (!m_pendingPingResult.empty()) {
+            m_sysSet.pingTestResult = std::move(m_pendingPingResult);
+            m_pendingPingResult.clear();
+        }
+        if (!m_pendingSdBenchResult.empty()) {
+            m_sysSet.sdBenchResult = std::move(m_pendingSdBenchResult);
+            m_pendingSdBenchResult.clear();
+        }
+        if (!m_pendingUtilToast.empty()) {
+            showToast(m_pendingUtilToast, 3.0f);
+            m_pendingUtilToast.clear();
+        }
+    }
+
+    // Poll background software move completion (SD <-> NAND)
+    {
+        auto mv = m_lib.moveStatus();
+        if (mv.finished) {
+            showToast(mv.message, 3.2f);
+            m_cachedSoftInfoKey.clear();
+            m_lib.clearMoveFinished();
+        }
+    }
+
+    const bool wantThermal = m_cfg.showSocTempPill || (m_settingsOpen && m_settingsTab == 6);
+    m_sys.update(dt, m_cfg.use24HourClock, wantThermal);
+    if (m_cfg.autoDayNightTheme) {
+        updateAutoDayNightTheme();
+    }
+
+    m_ytMusic.update();
+    m_audio.setExternalMusicActive(m_ytMusic.isActive() || m_picnicVideoOpen);
+    m_audio.update();
+
+    // Snapshot selection key BEFORE m_lib.update() may replace/free m_items & m_folders (prevents UAF!)
+    std::string prevSelKey;
+    bool hadGameSelected = false;
+    if (const LibraryEntry* curSel = selectedEntry()) {
+        hadGameSelected = (curSel->kind != EntryKind::Folder);
+        if (hadGameSelected) prevSelKey = curSel->key;
+    }
+    if (m_lib.update(gpu, ren, 6)) {
+        // Clear stale raw pointers immediately before any rebuild!
+        m_visible.clear();
+        m_cachedFriendPlayingEnt.clear();
+        m_cachedSocialUiVer = ~0ULL;
+        // On very first boot when seenGiftKeys is empty, seed all currently installed games as seen
+        // so ONLY newly installed future games arrive gift-wrapped!
+        if (m_cfg.seenGiftKeys.empty() && m_lib.totalSwitchCount() > 0) {
+            for (const auto& up : m_lib.allItems()) {
+                if (up && up->kind == EntryKind::SwitchTitle) {
+                    m_cfg.seenGiftKeys.push_back(up->key);
+                    m_cfg.seenGiftSet.insert(up->key);
+                }
+            }
+            m_cfg.save();
+        }
+        rebuildVisibleList(hadGameSelected, prevSelKey);
+    }
+
+    m_theme.pumpWallpaperUpload(gpu, ren);
+    m_ra.pumpUploads(gpu, ren, 3);
+    m_social.pumpUploads(gpu, ren, 2);
+    m_discord.update();
+    {
+        DiscordService::Alert alert;
+        if (m_discord.takeAlert(alert)) {
+            m_alertHistory.push_front(alert);
+            if (m_alertHistory.size() > 12) m_alertHistory.pop_back();
+            if (!m_socialOpen || !m_chatOpen || m_activeChannelId != alert.channelId) {
+                m_discordAlert = std::move(alert);
+                m_discordAlertTimer = 6.5f;
+                m_audio.play(SoundId::Select);
+            }
+        }
+    }
+    if (!m_albumScanStarted && m_time >= 4.0f && m_lib.ready()) {
+        m_albumScanStarted = true;
+        m_album.startScan();
+    }
+    m_album.pumpUploads(gpu, ren, 2);
+
+    // CardsNX 3-texture deko3d ring buffer + in-place uploadTexture() (zero flicker / zero VRAM thrashing!)
+    if (m_picnicVideoOpen && m_videoPlayer.isOpen()) {
+        int vw = 0, vh = 0;
+        if (m_videoPlayer.takeFrame(m_videoFrameBuf, vw, vh) && vw > 0 && vh > 0) {
+            m_videoTexAt = (m_videoTexAt + 1) % 3;
+            auto& tex = m_videoTex[m_videoTexAt];
+            bool ok = false;
+            if (tex && tex->valid() && tex->width() == vw && tex->height() == vh) {
+                ok = gpu.uploadTexture(tex->image(), m_videoFrameBuf.data(),
+                                       static_cast<uint32_t>(m_videoFrameBuf.size()),
+                                       static_cast<uint32_t>(vw), static_cast<uint32_t>(vh));
+            } else {
+                tex = std::make_unique<nxui::Texture>();
+                ok = tex->loadFromPixels(gpu, ren, m_videoFrameBuf.data(), vw, vh);
+            }
+            if (!ok) tex.reset();
+        }
+        if (m_videoPlayer.hasFailed()) {
+            const std::string err = m_videoPlayer.lastError();
+            closePicnicVideo();
+            showToast(err.empty() ? "Unable to play video clip" : err, 2.8f);
+        }
+    }
+
+    if (m_heldDir == 0) {
+        auto maintainFont = [](nxui::Font& f) {
+            if (f.maintenanceRequested() || f.cacheEntryCount() > 210)
+                f.trimCache(184, 5u * 1024u * 1024u);
+        };
+        maintainFont(m_fonts.title);
+        maintainFont(m_fonts.heading);
+        maintainFont(m_fonts.body);
+        maintainFont(m_fonts.small);
+        maintainFont(m_fonts.micro);
+        maintainFont(m_fonts.icons);
+        maintainFont(m_fonts.swGlyphs);
+    }
+
+    m_pillRefreshTimer += dt;
+    {
+        const bool dcNow = (m_discord.state() == DiscordService::State::Ready);
+        const uint64_t dcVer = m_discord.version();
+        if (dcNow != m_cachedDcOnline || dcVer != m_cachedDcStoreVer) {
+            m_cachedDcOnline = dcNow;
+            m_cachedDcStoreVer = dcVer;
+            if (dcNow) {
+                m_cachedDcFriends = m_discord.friendsOnline();
+                m_cachedDcUnread = std::max(m_discord.unreadDms(), m_discord.dmMentions());
+                m_cachedDcAvatarUrl = m_discord.myAvatarUrl();
+            } else {
+                m_cachedDcFriends = 0;
+                m_cachedDcUnread = 0;
+                m_cachedDcAvatarUrl.clear();
+            }
+        }
+    }
+
+    m_detailsFade = std::min(1.f, m_detailsFade + dt * 5.0f);
+    m_settingsSlide = expSmooth(m_settingsSlide, m_settingsOpen ? 1.f : 0.f, 14.f, dt);
+    m_socialSlide = expSmooth(m_socialSlide, m_socialOpen ? 1.f : 0.f, 14.f, dt);
+    m_chatSlide = expSmooth(m_chatSlide, (m_socialOpen && m_chatOpen) ? 1.f : 0.f, 14.f, dt);
+    m_musicSlide = expSmooth(m_musicSlide, m_musicOpen ? 1.f : 0.f, 14.f, dt);
+    m_scrollX = expSmooth(m_scrollX, m_targetScrollX, 12.f, dt);
+    m_gridScrollY = expSmooth(m_gridScrollY, m_targetGridScrollY, 12.f, dt);
+
+    if (m_toastTimer > 0.f) m_toastTimer = std::max(0.f, m_toastTimer - dt);
+    if (m_discordAlertTimer > 0.f) m_discordAlertTimer = std::max(0.f, m_discordAlertTimer - dt);
+
+    // M6 + H1 Fix: Exact reverse-Z-order input dispatch — Lock Screen ALWAYS sits on top!
+    NavDirs nav = pollNavDirs(dt);
+    if (m_lockScreenOpen) {
+        handleLockScreenInput(dt);
+    } else if (m_confirmOpen) {
+        handleConfirmInput(nav, dt);
+    } else if (m_kbdOpen) {
+        handleKeyboardInput(nav, dt);
+    } else if (m_ctrlTestOpen) {
+        handleControllerTesterInput(dt);
+    } else if (m_powerMenuOpen) {
+        handlePowerMenuInput(nav);
+    } else if (m_accPickerOpen) {
+        handleAccountPickerInput(nav);
+    } else if (m_artPickerOpen) {
+        handleArtPickerInput(nav);
+    } else if (m_heroCropOpen) {
+        handleHeroCropInput(nav, dt);
+    } else if (m_folderPickerOpen) {
+        handleFolderPickerInput(nav);
+    } else if (m_musicOpen) {
+        handleMusicInput(nav, dt);
+    } else if (m_settingsOpen) {
+        handleSettingsInput(nav, dt);
+    } else if (m_socialOpen) {
+        handleSocialInput(nav, dt);
+    } else if (m_picnicVideoOpen) {
+        handlePicnicVideoInput(dt);
+    } else if (m_screen == ActiveScreen::Home) {
+        handleHomeInput(nav, dt);
+    } else if (m_screen == ActiveScreen::GameDetails) {
+        handleDetailsInput(nav, dt);
+    } else if (m_screen == ActiveScreen::Picnic) {
+        handlePicnicInput(nav, dt);
+    }
+
+    // Request shelf/grid icons radiating outward from cursor AFTER input so new selection loads FIRST!
+    {
+        const int totalVis = static_cast<int>(m_visible.size());
+        if (totalVis > 0) {
+            const int center = std::clamp(m_selectedIndex, 0, totalVis - 1);
+            m_lib.requestIcon(*m_visible[center]);
+            for (int d = 1; d <= 16; ++d) {
+                if (center + d < totalVis) m_lib.requestIcon(*m_visible[center + d]);
+                if (center - d >= 0)       m_lib.requestIcon(*m_visible[center - d]);
+            }
+        }
+    }
+
+    // Sync Hero+Logo focus & upload AFTER input dispatch so moving cursor commits Hero+Logo on Frame 0!
+    // (Eliminates the 1-3 frame flash of fallback text title before Logo appears!)
+    const bool heroVisible = (m_screen == ActiveScreen::GameDetails)
+                          || (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
+                          || m_theme.palette().useLiquidGlass
+                          || m_lockScreenOpen;
+    m_sgdb.setPreloadPaused(!heroVisible || m_heldDir != 0 || !m_lib.ready() ||
+                            m_settingsOpen || m_socialOpen || m_musicOpen);
+    if (heroVisible) {
+        if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
+            if (sel->key != m_lastArtKey) {
+                m_lastArtKey = sel->key;
+                m_sgdb.setFocused(ArtRequest{sel->key, sel->titleId, sel->title,
+                                             sel->customHeroPath, sel->customLogoPath});
+                // Queue ALL visible titles radiating outward from cursor so Hero mode preloads the entire library into RAM!
+                std::vector<ArtRequest> neighbors;
+                const int total = static_cast<int>(m_visible.size());
+                neighbors.reserve(static_cast<size_t>(std::min(total, 80)));
+                for (int dist = 1; dist < total && neighbors.size() < 80; ++dist) {
+                    for (int dir : {1, -1}) {
+                        const int ni = m_selectedIndex + dir * dist;
+                        if (ni < 0 || ni >= total) continue;
+                        const LibraryEntry* nb = m_visible[ni];
+                        if (!nb || nb->kind == EntryKind::Folder || nb->key.empty()) continue;
+                        neighbors.push_back(ArtRequest{nb->key, nb->titleId, nb->title,
+                                                       nb->customHeroPath, nb->customLogoPath});
+                        if (neighbors.size() >= 80) break;
+                    }
+                }
+                m_sgdb.setPreloadNeighbors(std::move(neighbors));
+            }
+        } else if (!m_lastArtKey.empty()) {
+            m_lastArtKey.clear();
+            m_sgdb.clearFocus();
+        }
+        // Even if cursor starts on a folder when entering Hero mode, warm all visible Heroes/Logos in RAM!
+        if (m_sgdb.preloadProgress().total == 0 && !m_visible.empty()) {
+            std::vector<ArtRequest> allArt;
+            const int total = static_cast<int>(m_visible.size());
+            allArt.reserve(static_cast<size_t>(std::min(total, 80)));
+            for (int i = 0; i < total && allArt.size() < 80; ++i) {
+                const LibraryEntry* nb = m_visible[i];
+                if (!nb || nb->kind == EntryKind::Folder || nb->key.empty()) continue;
+                allArt.push_back(ArtRequest{nb->key, nb->titleId, nb->title,
+                                            nb->customHeroPath, nb->customLogoPath});
+            }
+            if (!allArt.empty()) m_sgdb.setPreloadNeighbors(std::move(allArt));
+        }
+    } else if (!m_lastArtKey.empty()) {
+        m_lastArtKey.clear();
+        m_sgdb.clearFocus();
+        m_sgdb.setPreloadNeighbors({});
+    }
+    m_sgdb.update(dt, gpu, ren);
+
+    // Refresh stat pills & details RA cache AFTER input so Hero pills match the newly selected game on Frame 0!
+    {
+        const LibraryEntry* sel = selectedEntry();
+        const std::string curKey = sel ? sel->key : std::string{};
+        const uint64_t stRev = m_sys.statsRevision();
+        const uint64_t raRev = m_ra.revision();
+        if (curKey != m_cachedPillKey || stRev != m_cachedStatsRev || raRev != m_cachedPillRaRev) {
+            m_cachedPillKey = curKey;
+            m_cachedStatsRev = stRev;
+            m_cachedPillRaRev = raRev;
+            m_pillRefreshTimer = 0.f;
+            m_cachedRaPoints = m_ra.totalPoints(); // H9: atomic read, zero mutex/vector copy!
+            m_cachedSelRaMatched = false;
+            m_cachedSelRaUnlocked = 0;
+            m_cachedSelRaTotal = 0;
+            m_cachedSelPlaySec = 0;
+            m_cachedSelLaunches = 0;
+            if (sel && sel->kind != EntryKind::Folder) {
+                bool matched = false;
+                auto prog = m_ra.getProgressForGame(sel->title, sel->platform, matched);
+                m_cachedSelRaMatched = matched && prog.numTotal > 0;
+                m_cachedSelRaUnlocked = prog.numUnlocked;
+                m_cachedSelRaTotal = prog.numTotal;
+                if (sel->titleId != 0) {
+                    auto st = m_sys.getGameActivity(sel->titleId);
+                    m_cachedSelPlaySec = st.totalPlaySec;
+                    m_cachedSelLaunches = st.timesPlayed;
+                }
+            }
+        }
+    }
+
+    if (m_screen == ActiveScreen::GameDetails) {
+        refreshDetailsRaCache(selectedEntry());
+    }
+}
+
+void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
+    (void)dt;
+    auto& in = app().input();
+
+    if (in.isDown(nxui::Button::R)) {
+        openSettings(0);
+        return;
+    }
+    if (in.isDown(nxui::Button::Plus)) {
+        openPowerMenu();
+        return;
+    }
+    if (in.isDown(nxui::Button::Minus)) {
+        cycleSortMode();
+        return;
+    }
+    if (in.isDown(nxui::Button::LStick)) {
+        m_dockFocused = false;
+        // Clicking L3 while a search filter is active clears it immediately!
+        if (!m_searchQuery.empty()) {
+            m_searchQuery.clear();
+            rebuildVisibleList(false);
+            m_targetScrollX = 0.f;
+            m_targetGridScrollY = 0.f;
+            showToast("Search cleared", 1.5f);
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        openKeyboard("Search Library", [this](const std::string& q) {
+            m_searchQuery = q;
+            rebuildVisibleList(false);
+            m_targetScrollX = 0.f;
+            m_targetGridScrollY = 0.f;
+            if (!q.empty()) showToast("Filtered: \"" + q + "\" (" + std::to_string(m_visible.size()) + ")", 2.0f);
+            else showToast("Search cleared", 1.5f);
+        }, true);
+        return;
+    }
+    if (in.isDown(nxui::Button::X)) {
+        // If focused title is currently suspended in QLaunch, offer Close Software cleanly!
+        if (const LibraryEntry* sel = selectedEntry();
+            sel && sel->titleId != 0 && m_daemon.suspendedAppId() == sel->titleId) {
+            std::string disp = LibraryManager::displayTitle(*sel, m_cfg);
+            openConfirmModal(
+                "Close Suspended Software?",
+                "Terminate " + disp + "? Any unsaved progress will be lost.",
+                "Close Software", true,
+                [this]() {
+                    if (m_daemon.terminateApplication(false)) {
+                        showToast("Closing software...", 2.0f);
+                        app().requestExit();
+                    } else {
+                        showToast("Failed to close software", 2.4f);
+                    }
+                });
+            return;
+        }
+        activateDockItem(1);
+        return;
+    }
+    if (in.isDown(nxui::Button::Y)) {
+        openDetailsForSelected(DetailsTab::Info, false);
+        return;
+    }
+    if (in.isDown(nxui::Button::L)) {
+        openSocialDrawer(m_discordAlertTimer > 0.f);
+        return;
+    }
+    if (in.isDown(nxui::Button::ZL)) {
+        cycleVisualMode();
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (in.isDown(nxui::Button::ZR)) {
+        openPicnic();
+        return;
+    }
+    if (in.isDown(nxui::Button::RStick)) {
+        if (m_ytMusic.isActive()) {
+            m_ytMusic.next();
+            showToast("YouTube Music: Next track", 1.8f);
+        } else {
+            std::string track = m_audio.nextTrack();
+            if (!track.empty()) showToast("Now Playing: " + track, 2.0f);
+        }
+        return;
+    }
+
+    if (in.touchUp() && in.touchDuration() < 0.35f &&
+        std::abs(in.touchDeltaX()) < 22.f && std::abs(in.touchDeltaY()) < 22.f) {
+        const float tx = in.touchX();
+        const float ty = in.touchY();
+
+        for (int i = 0; i < 8; ++i) {
+            if (m_dockLayout.itemRects[i].expanded(4.f).contains(tx, ty)) {
+                m_dockIndex = i;
+                activateDockItem(i);
+                return;
+            }
+        }
+        if (m_cfg.layoutMode == HomeLayoutMode::HeroShelf) {
+            if (m_heroInfoBtnRect.contains(tx, ty)) {
+                openDetailsForSelected(DetailsTab::Info, false);
+                return;
+            }
+            if (m_heroLayoutBtnRect.contains(tx, ty)) {
+                activateDockItem(1);
+                return;
+            }
+        }
+        if (m_discordAlertTimer > 0.f && m_discordAlertRect.contains(tx, ty)) {
+            openSocialDrawer(true);
+            return;
+        }
+        if (tx > 940.f && ty < 72.f) {
+            openSettings(0);
+            return;
+        }
+        if (tx < 360.f && ty < 72.f) {
+            openSocialDrawer(false);
+            return;
+        }
+        if (tx >= 360.f && tx <= 940.f && ty < 72.f && (!m_searchQuery.empty() || !m_activeFolder.empty())) {
+            if (!m_searchQuery.empty()) {
+                m_searchQuery.clear();
+                showToast("Search cleared", 1.5f);
+            } else {
+                m_activeFolder.clear();
+            }
+            rebuildVisibleList(false);
+            m_targetScrollX = 0.f;
+            m_targetGridScrollY = 0.f;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+
+        // M6 Fix: only test tiles that are actually visible inside the clipped shelf/grid viewport!
+        const float clipTop = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
+            ? ((m_cfg.shelfRows == 2) ? 404.f : 448.f) : 82.f;
+        const float clipBot = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
+            ? (kScreenH - 68.f) : 636.f;
+
+        if (ty >= clipTop && ty <= clipBot) {
+            for (size_t i = 0; i < m_tileHitRects.size() && i < m_visible.size(); ++i) {
+                const auto& r = m_tileHitRects[i];
+                if (r.right() <= 0.f || r.x >= kScreenW || r.bottom() <= clipTop || r.y >= clipBot)
+                    continue;
+                if (r.contains(tx, ty)) {
+                    m_dockFocused = false;
+                    if (m_selectedIndex == static_cast<int>(i)) {
+                        auto* ent = m_visible[i];
+                        if (ent->kind == EntryKind::Folder) {
+                            m_activeFolder = ent->folderId;
+                            rebuildVisibleList(false);
+                            m_targetScrollX = 0.f;
+                            m_targetGridScrollY = 0.f;
+                            m_audio.play(SoundId::Folder);
+                        } else {
+                            launchSelectedEntry(*ent);
+                        }
+                    } else {
+                        m_selectedIndex = static_cast<int>(i);
+                        m_audio.play(SoundId::Move);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    if (in.isDown(nxui::Button::B)) {
+        if (m_dockFocused) {
+            m_dockFocused = false;
+            m_audio.play(SoundId::Back);
+        } else if (!m_searchQuery.empty()) {
+            m_searchQuery.clear();
+            rebuildVisibleList(false);
+            m_targetScrollX = 0.f;
+            m_targetGridScrollY = 0.f;
+            showToast("Search cleared", 1.5f);
+            m_audio.play(SoundId::Back);
+        } else if (!m_activeFolder.empty()) {
+            m_activeFolder.clear();
+            rebuildVisibleList(false);
+            m_targetScrollX = 0.f;
+            m_targetGridScrollY = 0.f;
+            m_audio.play(SoundId::Back);
+        }
+        return;
+    }
+
+    if (m_dockFocused) {
+        if (nav.left) {
+            m_dockIndex = (m_dockIndex + 7) % 8;
+            m_audio.play(SoundId::Move);
+        } else if (nav.right) {
+            m_dockIndex = (m_dockIndex + 1) % 8;
+            m_audio.play(SoundId::Move);
+        } else if (nav.up) {
+            m_dockFocused = false;
+            m_audio.play(SoundId::Move);
+        } else if (in.isDown(nxui::Button::A)) {
+            activateDockItem(m_dockIndex);
+        }
+        return;
+    }
+
+    const int count = static_cast<int>(m_visible.size());
+    if (count == 0) {
+        if (nav.down) { m_dockFocused = true; m_audio.play(SoundId::Move); }
+        return;
+    }
+
+    if (m_cfg.layoutMode == HomeLayoutMode::HeroShelf) {
+        const int rows = m_cfg.shelfRows;
+        if (rows == 1) {
+            if (nav.left && m_selectedIndex > 0) {
+                --m_selectedIndex;
+                m_audio.play(SoundId::Move);
+            } else if (nav.right && m_selectedIndex + 1 < count) {
+                ++m_selectedIndex;
+                m_audio.play(SoundId::Move);
+            } else if (nav.down) {
+                m_dockFocused = true;
+                m_audio.play(SoundId::Move);
+            }
+        } else {
+            if (nav.left && m_selectedIndex - 2 >= 0) {
+                m_selectedIndex -= 2;
+                m_audio.play(SoundId::Move);
+            } else if (nav.right) {
+                // M6 Fix: handle odd item count on bottom row without dead-end!
+                if (m_selectedIndex + 2 < count) {
+                    m_selectedIndex += 2;
+                    m_audio.play(SoundId::Move);
+                } else if (m_selectedIndex + 1 < count && (m_selectedIndex % 2) == 1) {
+                    m_selectedIndex = count - 1;
+                    m_audio.play(SoundId::Move);
+                }
+            } else if (nav.up && (m_selectedIndex % 2) == 1) {
+                --m_selectedIndex;
+                m_audio.play(SoundId::Move);
+            } else if (nav.down) {
+                if ((m_selectedIndex % 2) == 0 && m_selectedIndex + 1 < count) {
+                    ++m_selectedIndex;
+                    m_audio.play(SoundId::Move);
+                } else {
+                    m_dockFocused = true;
+                    m_audio.play(SoundId::Move);
+                }
+            }
+        }
+    } else {
+        if (nav.left && m_selectedIndex > 0) {
+            --m_selectedIndex;
+            m_audio.play(SoundId::Move);
+        } else if (nav.right && m_selectedIndex + 1 < count) {
+            ++m_selectedIndex;
+            m_audio.play(SoundId::Move);
+        } else if (nav.up && m_selectedIndex - kGridCols >= 0) {
+            m_selectedIndex -= kGridCols;
+            m_audio.play(SoundId::Move);
+        } else if (nav.down) {
+            if (m_selectedIndex + kGridCols < count) {
+                m_selectedIndex += kGridCols;
+                m_audio.play(SoundId::Move);
+            } else {
+                m_dockFocused = true;
+                m_audio.play(SoundId::Move);
+            }
+        }
+    }
+
+    if (in.isDown(nxui::Button::A)) {
+        if (const LibraryEntry* sel = selectedEntry()) {
+            if (sel->kind == EntryKind::Folder) {
+                m_activeFolder = sel->folderId;
+                rebuildVisibleList(false);
+                m_targetScrollX = 0.f;
+                m_targetGridScrollY = 0.f;
+                m_audio.play(SoundId::Folder);
+            } else {
+                launchSelectedEntry(*sel);
+            }
+        }
+    }
+}
+
+void CocoonApp::handleDetailsInput(const NavDirs& nav, float dt) {
+    (void)dt;
+    auto& in = app().input();
+
+    if (in.isDown(nxui::Button::B) || in.isDown(nxui::Button::Y)) {
+        m_screen = ActiveScreen::Home;
+        m_audio.play(SoundId::Back);
+        return;
+    }
+
+    if (in.isDown(nxui::Button::L)) {
+        int t = (static_cast<int>(m_detailsTab) + 3) % 4;
+        m_detailsTab = static_cast<DetailsTab>(t);
+        m_gameManageCursor = 0;
+        m_gameManageScroll = 0;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (in.isDown(nxui::Button::R)) {
+        int t = (static_cast<int>(m_detailsTab) + 1) % 4;
+        m_detailsTab = static_cast<DetailsTab>(t);
+        m_gameManageCursor = 0;
+        m_gameManageScroll = 0;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+
+    const LibraryEntry* sel = selectedEntry();
+
+    if (in.touchUp() && in.touchDuration() < 0.35f) {
+        const float tx = in.touchX(), ty = in.touchY();
+        if (m_detailsTabRects[0].contains(tx, ty)) {
+            m_screen = ActiveScreen::Home;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (m_detailsTabRects[i + 1].contains(tx, ty)) {
+                m_detailsTab = static_cast<DetailsTab>(i);
+                m_gameManageCursor = 0;
+                m_gameManageScroll = 0;
+                m_audio.play(SoundId::Tab);
+                return;
+            }
+        }
+        if (m_detailsTab == DetailsTab::Info && sel && sel->titleId != 0) {
+            auto gameShots = m_album.shotIndicesForTitle(sel->titleId);
+            for (int i = 0; i < 4 && i < static_cast<int>(gameShots.size()); ++i) {
+                if (m_infoShotRects[i].contains(tx, ty)) {
+                    openPicnic(gameShots[i], true);
+                    return;
+                }
+            }
+        }
+    }
+
+    if (m_detailsTab == DetailsTab::Info) {
+        auto gameShots = (sel && sel->titleId != 0) ? m_album.shotIndicesForTitle(sel->titleId)
+                                                    : std::vector<int>{};
+        const int maxShots = std::min(4, static_cast<int>(gameShots.size()));
+        if (maxShots > 0) {
+            m_infoShotIdx = std::clamp(m_infoShotIdx, 0, maxShots - 1);
+            if (nav.left && m_infoShotIdx > 0) { --m_infoShotIdx; m_audio.play(SoundId::Move); }
+            else if (nav.right && m_infoShotIdx + 1 < maxShots) { ++m_infoShotIdx; m_audio.play(SoundId::Move); }
+            if (in.isDown(nxui::Button::ZR)) {
+                openPicnic(gameShots[m_infoShotIdx], true);
+                return;
+            }
+        }
+        if (in.isDown(nxui::Button::X) && sel && sel->kind != EntryKind::Folder) {
+            m_sgdb.forceRefresh(sel->key, sel->titleId, sel->title);
+            showToast("Refreshing SteamGridDB Hero & Logo...", 2.2f);
+            m_audio.play(SoundId::Select);
+        }
+        if (in.isDown(nxui::Button::Plus) && sel && sel->titleId != 0) {
+            m_cfg.toggleFavorite(sel->titleId);
+            showToast(m_cfg.isFavorite(sel->titleId) ? "Added to Favorites" : "Removed from Favorites", 1.8f);
+            m_audio.play(SoundId::Select);
+        }
+        if (in.isDown(nxui::Button::A) && sel && sel->kind != EntryKind::Folder) {
+            launchSelectedEntry(*sel);
+        }
+    } else if (m_detailsTab == DetailsTab::Achievements) {
+        if (in.isDown(nxui::Button::X)) {
+            m_detailsGlobalRa = !m_detailsGlobalRa;
+            m_achFocusIdx = 0;
+            m_achScrollRow = 0;
+            refreshDetailsRaCache(sel);
+            m_audio.play(SoundId::Tab);
+            return;
+        }
+
+        if (m_detailsGlobalRa) {
+            int gcnt = m_cachedGlobalRaCount;
+            if (gcnt > 1) {
+                if (in.isDown(nxui::Button::ZL)) {
+                    m_globalRaGameIdx = (m_globalRaGameIdx + gcnt - 1) % gcnt;
+                    m_achFocusIdx = 0;
+                    m_achScrollRow = 0;
+                    refreshDetailsRaCache(sel);
+                    m_audio.play(SoundId::Move);
+                    return;
+                }
+                if (in.isDown(nxui::Button::ZR)) {
+                    m_globalRaGameIdx = (m_globalRaGameIdx + 1) % gcnt;
+                    m_achFocusIdx = 0;
+                    m_achScrollRow = 0;
+                    refreshDetailsRaCache(sel);
+                    m_audio.play(SoundId::Move);
+                    return;
+                }
+            }
+        }
+
+        const RaGameProgress& gp = m_detailsGlobalRa ? m_cachedGlobalRaProg : m_cachedDetailsRaProg;
+        const int n = static_cast<int>(gp.achievements.size());
+        if (n > 0) {
+            if (nav.left && m_achFocusIdx > 0) { --m_achFocusIdx; m_audio.play(SoundId::Move); }
+            else if (nav.right && m_achFocusIdx + 1 < n) { ++m_achFocusIdx; m_audio.play(SoundId::Move); }
+            else if (nav.up && m_achFocusIdx - 7 >= 0) { m_achFocusIdx -= 7; m_audio.play(SoundId::Move); }
+            else if (nav.down && m_achFocusIdx + 7 < n) { m_achFocusIdx += 7; m_audio.play(SoundId::Move); }
+        }
+    } else if (m_detailsTab == DetailsTab::ActivityLog) {
+        if (in.isDown(nxui::Button::X)) {
+            m_detailsGlobalActivity = !m_detailsGlobalActivity;
+            m_audio.play(SoundId::Tab);
+        }
+    } else if (m_detailsTab == DetailsTab::Manage) {
+        handleDetailsManageInput(nav, sel);
+    }
+}
+
+void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
+    (void)dt;
+    auto& in = app().input();
+    const int count = m_album.totalCount();
+    if (count > 0) m_picnicIndex = std::clamp(m_picnicIndex, 0, count - 1);
+
+    if (in.isDown(nxui::Button::B)) {
+        if (m_picnicFullscreen && !m_picnicReturnToDetails) {
+            m_picnicFullscreen = false;
+        } else {
+            m_album.trimTextures();
+            m_screen = m_picnicReturnToDetails ? ActiveScreen::GameDetails : ActiveScreen::Home;
+            m_picnicReturnToDetails = false;
+            m_picnicFullscreen = false;
+        }
+        m_audio.play(SoundId::Back);
+        return;
+    }
+
+    auto openCurrentCapture = [&]() {
+        AlbumShot cur{};
+        if (!m_album.getShot(m_picnicIndex, cur)) return;
+        if (cur.isVideo) {
+            closePicnicVideo();
+            const auto ytNow = m_ytMusic.nowPlayingSummary();
+            if (ytNow.playing && !ytNow.paused) {
+                m_ytMusic.setPaused(true);
+                m_videoPausedYtMusic = true;
+            }
+            bool opened = false;
+#ifdef __SWITCH__
+            if (cur.useCapsa) {
+                opened = m_videoPlayer.openCapsa(cur.fileId);
+            }
+#endif
+            if (!opened) {
+                std::string vp = m_album.resolveVideoPath(m_picnicIndex);
+                if (!vp.empty()) opened = m_videoPlayer.open(vp);
+            }
+            if (opened) {
+                const LibraryEntry* ge = m_lib.findByTitleId(cur.titleId);
+                m_picnicVideoTitle = ge ? LibraryManager::displayTitle(*ge, m_cfg) : "Switch Video Clip";
+                m_picnicVideoOpen = true;
+                m_audio.play(SoundId::OpenModal);
+            } else {
+                if (m_videoPausedYtMusic) {
+                    m_videoPausedYtMusic = false;
+                    m_ytMusic.setPaused(false);
+                }
+                const std::string err = m_videoPlayer.lastError();
+                showToast(err.empty() ? "Could not open MP4 video clip" : err, 2.6f);
+                m_audio.play(SoundId::Back);
+            }
+        } else {
+            m_picnicFullscreen = !m_picnicFullscreen;
+            m_audio.play(SoundId::Select);
+        }
+    };
+
+    if (count > 0) {
+        if (nav.left || in.isDown(nxui::Button::L)) {
+            m_picnicIndex = (m_picnicIndex - 1 + count) % count;
+            m_audio.play(SoundId::Move);
+        } else if (nav.right || in.isDown(nxui::Button::R)) {
+            m_picnicIndex = (m_picnicIndex + 1) % count;
+            m_audio.play(SoundId::Move);
+        } else if (in.isDown(nxui::Button::A)) {
+            openCurrentCapture();
+        } else if (in.isDown(nxui::Button::X)) {
+            int delIdx = m_picnicIndex;
+            AlbumShot cur{};
+            m_album.getShot(delIdx, cur);
+            openConfirmModal(
+                cur.isVideo ? "Delete Video Clip?" : "Delete Screenshot?",
+                "Permanently delete this capture from your Switch Album?",
+                "Delete Capture", true,
+                [this, delIdx]() {
+                    std::string err = m_album.deleteShot(delIdx);
+                    if (err.empty()) {
+                        int rem = m_album.totalCount();
+                        m_picnicIndex = std::clamp(m_picnicIndex, 0, std::max(0, rem - 1));
+                        if (rem == 0) m_picnicFullscreen = false;
+                        showToast("Capture deleted", 1.8f);
+                    } else {
+                        showToast(err, 2.6f);
+                    }
+                });
+        }
+    }
+
+    if (in.touchUp() && in.touchDuration() < 0.35f) {
+        const float tx = in.touchX(), ty = in.touchY();
+        if (m_picnicFullscreen) {
+            // M6 Fix: tapping top-left exits fullscreen cleanly instead of going Home
+            if (tx < 180.f && ty < 90.f) {
+                m_picnicFullscreen = false;
+                m_audio.play(SoundId::Back);
+                return;
+            }
+        } else if (tx < 220.f && ty < 78.f) {
+            m_screen = m_picnicReturnToDetails ? ActiveScreen::GameDetails : ActiveScreen::Home;
+            m_picnicReturnToDetails = false;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (count > 0) {
+            if (tx > 860.f) {
+                m_picnicIndex = (m_picnicIndex + 1) % count;
+                m_audio.play(SoundId::Move);
+            } else if (tx < 320.f) {
+                m_picnicIndex = (m_picnicIndex - 1 + count) % count;
+                m_audio.play(SoundId::Move);
+            } else {
+                openCurrentCapture();
+            }
+        }
+    }
+}
+
+void CocoonApp::handlePicnicVideoInput(float dt) {
+    (void)dt;
+    auto& in = app().input();
+    if (in.isDown(nxui::Button::B)) {
+        closePicnicVideo();
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    if (in.isDown(nxui::Button::A) || (in.touchUp() && in.touchDuration() < 0.35f && in.touchY() < 620.f)) {
+        if (m_videoPlayer.hasEnded()) {
+            m_videoPlayer.setPaused(false);
+            m_videoPlayer.skip(-(m_videoPlayer.durationSec() + 10.f));
+        } else {
+            m_videoPlayer.togglePause();
+        }
+        m_audio.play(SoundId::Select);
+        return;
+    }
+    if (in.isDown(nxui::Button::DLeft) || in.isDown(nxui::Button::L)) {
+        m_videoPlayer.skip(-5.f);
+    } else if (in.isDown(nxui::Button::DRight) || in.isDown(nxui::Button::R)) {
+        m_videoPlayer.skip(5.f);
+    }
+}
+
+void CocoonApp::renderPicnicVideoOverlay(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color::black());
+
+    const nxui::Texture* vt = (m_videoTexAt >= 0 && m_videoTex[m_videoTexAt] && m_videoTex[m_videoTexAt]->valid())
+        ? m_videoTex[m_videoTexAt].get() : nullptr;
+    if (vt) {
+        draw::drawTextureContain(ren, vt, {0.f, 0.f, kScreenW, kScreenH}, false);
+    } else if (const auto* thumb = m_album.getTexture(m_picnicIndex, false)) {
+        draw::drawTextureContain(ren, thumb, {0.f, 0.f, kScreenW, kScreenH}, false);
+    } else {
+        std::string ld = "Loading video...";
+        nxui::Vec2 sz = m_fonts.heading.measure(ld);
+        ren.drawText(ld, {(kScreenW - sz.x) * 0.5f, (kScreenH - sz.y) * 0.5f},
+                     &m_fonts.heading, nxui::Color::white());
+    }
+
+    if (m_videoPlayer.isPaused() || m_videoPlayer.hasEnded()) {
+        const nxui::Rect midPill{kScreenW * 0.5f - 44.f, kScreenH * 0.5f - 44.f, 88.f, 88.f};
+        ren.drawRoundedRect(midPill, nxui::Color(0.f, 0.f, 0.f, 0.58f), 44.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons,
+                                m_videoPlayer.hasEnded() ? draw::icon::kRefresh : draw::icon::kPlay,
+                                midPill.center(), nxui::Color::white(), 42.f);
+    }
+
+    // Floating Cocoon playback HUD pill
+    const nxui::Rect bar{120.f, kScreenH - 96.f, kScreenW - 240.f, 68.f};
+    ren.drawRoundedRect(bar, nxui::Color(0x121620DCu), 24.f);
+    ren.drawRoundedRectOutline(bar, pal.accentMint.withAlpha(0.55f), 24.f, 1.4f);
+
+    draw::drawGlyphCentered(ren, m_fonts.icons,
+                            m_videoPlayer.isPaused() ? draw::icon::kPlay : draw::icon::kPause,
+                            {bar.x + 34.f, bar.center().y}, pal.accentMint, 26.f);
+
+    ren.drawText(draw::ellipsize(m_picnicVideoTitle, m_fonts.body, 420.f),
+                 {bar.x + 62.f, bar.y + 10.f}, &m_fonts.body, nxui::Color::white());
+
+    const float pos = m_videoPlayer.positionSec();
+    const float dur = m_videoPlayer.durationSec();
+    const std::string tStr = fmtSecMmSs(pos) + " / " + fmtSecMmSs(dur) + "   •   A: Play/Pause  L/R: ±5s  B: Close";
+    nxui::Vec2 tsz = m_fonts.micro.measure(tStr);
+    ren.drawText(tStr, {bar.right() - tsz.x - 22.f, bar.y + 14.f}, &m_fonts.micro, nxui::Color(0xCBD4E4FFu));
+
+    const nxui::Rect progBg{bar.x + 62.f, bar.bottom() - 20.f, bar.width - 84.f, 8.f};
+    ren.drawRoundedRect(progBg, nxui::Color(1.f, 1.f, 1.f, 0.22f), 4.f);
+    if (dur > 0.1f) {
+        float f = std::clamp(pos / dur, 0.f, 1.f);
+        ren.drawRoundedRect({progBg.x, progBg.y, std::max(8.f, progBg.width * f), progBg.height},
+                            pal.accentMint, 4.f);
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RENDERING
+// ═════════════════════════════════════════════════════════════════════════════
+
+void CocoonApp::drawHeroLayer(nxui::Renderer& ren, const nxui::Rect& area,
+                              const LibraryEntry* ent, float radius) {
+    const auto& pal = m_theme.palette();
+
+    const nxui::Texture* curHero  = m_sgdb.currentHero();
+    const nxui::Texture* prevHero = m_sgdb.prevHero();
+    const float artAlpha = m_sgdb.artworkOpacity();
+    const float fade     = m_sgdb.heroFade();
+
+    HeroCrop crop{};
+    if (ent) {
+        auto it = m_cfg.heroCrops.find(ent->key);
+        if (it != m_cfg.heroCrops.end()) crop = it->second;
+    }
+
+    const bool opaqueHeroCovers = curHero && artAlpha >= 0.99f && (!prevHero || fade >= 0.99f);
+    if (!opaqueHeroCovers) {
+        if (const auto* wall = m_theme.wallpaper()) {
+            draw::drawTextureCoverRounded(ren, wall, area, radius);
+        } else {
+            draw::drawCocoonPatternBg(ren, pal, m_time);
+        }
+        if (ent && ent->kind == EntryKind::Folder) {
+            ren.drawGradientRect(area, ent->folderColorTop.withAlpha(0.85f),
+                                 ent->folderColorBot.withAlpha(0.92f));
+        } else if (ent && ent->iconTex && ent->iconTex->valid()) {
+            draw::drawTextureCoverRounded(ren, ent->iconTex.get(), area, radius,
+                                          nxui::Color(0.85f, 0.90f, 0.95f, 0.35f));
+        }
+    }
+
+    if (artAlpha > 0.004f) {
+        if (prevHero && fade < 0.999f) {
+            draw::drawTextureCoverRounded(ren, prevHero, area, radius,
+                                          nxui::Color::white().withAlpha(artAlpha));
+        }
+        if (curHero) {
+            const float curA = (prevHero && fade < 0.999f) ? (artAlpha * fade) : artAlpha;
+            draw::drawTextureCoverRoundedCropped(ren, curHero, area, radius, crop,
+                                                 nxui::Color::white().withAlpha(curA));
+        }
+    }
+    if (crop.dim > 0.005f) {
+        ren.drawRoundedRect(area, nxui::Color(0.f, 0.f, 0.f, crop.dim), radius);
+    }
+}
+
+void CocoonApp::onRender(nxui::Renderer& ren) {
+    switch (m_screen) {
+        case ActiveScreen::Home:
+            if (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
+                renderHeroShelfHome(ren);
+            else
+                renderFullGridHome(ren);
+            break;
+        case ActiveScreen::GameDetails:
+            renderGameDetails(ren);
+            break;
+        case ActiveScreen::Picnic:
+            renderPicnic(ren);
+            break;
+    }
+
+    if (m_picnicVideoOpen) {
+        renderPicnicVideoOverlay(ren);
+    } else {
+        renderFloatingStatusPills(ren);
+        if (m_discordAlertTimer > 0.f && !m_socialOpen && !m_lockScreenOpen) {
+            renderDiscordAlertBanner(ren);
+        }
+    }
+    if (m_socialSlide > 0.01f) {
+        renderSocialDrawer(ren);
+    }
+    if (m_settingsSlide > 0.01f) {
+        renderSettingsDrawer(ren);
+    }
+    if (m_musicSlide > 0.01f) {
+        renderMusicOverlay(ren);
+    }
+    if (m_folderPickerOpen) {
+        renderFolderPickerModal(ren);
+    }
+    if (m_heroCropOpen) {
+        renderHeroCropModal(ren);
+    }
+    if (m_artPickerOpen) {
+        renderArtPickerModal(ren);
+    }
+    if (m_accPickerOpen) {
+        renderAccountPickerModal(ren);
+    }
+    if (m_powerMenuOpen) {
+        renderPowerMenuModal(ren);
+    }
+    if (m_ctrlTestOpen) {
+        renderControllerTester(ren);
+    }
+    if (m_kbdOpen) {
+        renderKeyboardOverlay(ren);
+    }
+    if (m_confirmOpen) {
+        renderConfirmModal(ren);
+    }
+    if (m_lockScreenOpen) {
+        renderLockScreen(ren);
+    }
+    if (m_toastTimer > 0.f && !m_toastMsg.empty()) {
+        renderToast(ren);
+    }
+}
+
+void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const LibraryEntry* sel = selectedEntry();
+    m_heroLayoutBtnRect = {};
+    m_heroInfoBtnRect   = {};
+
+    const float shelfY = (m_cfg.shelfRows == 2) ? 404.f : 448.f;
+    drawHeroLayer(ren, {0.f, 0.f, kScreenW, pal.useLiquidGlass ? kScreenH : (shelfY + 26.f)}, sel, 0.f);
+
+    ren.drawGradientRect({0.f, 0.f, kScreenW, 130.f},
+                         nxui::Color(0.f, 0.f, 0.f, 0.30f), nxui::Color(0.f, 0.f, 0.f, 0.f));
+    ren.drawGradientRect({0.f, shelfY - 190.f, kScreenW, 210.f},
+                         nxui::Color(0.f, 0.f, 0.f, 0.f), nxui::Color(0.f, 0.f, 0.f, 0.62f));
+
+    int glassTarget = -1;
+    if (pal.useLiquidGlass) {
+        ren.captureToOffscreen();
+        ren.applyBlur(pal.glassBlur, 3);
+        glassTarget = 0;
+    }
+
+    const int totalCount = m_lib.totalSwitchCount() + m_lib.totalTicoCount();
+    const nxui::Texture* dcAv = (m_cachedDcOnline && !m_cachedDcAvatarUrl.empty())
+                                    ? m_social.getAvatarTexture(m_cachedDcAvatarUrl) : nullptr;
+    const nxui::Texture* topAv = dcAv ? dcAv : m_sys.profileAvatar();
+    draw::drawTopStatusPills(ren, m_sys.status(), m_sys.profileName(), topAv,
+                             totalCount, m_cachedRaPoints, pal, m_fonts, glassTarget,
+                             m_cachedDcOnline, m_cachedDcFriends, m_cachedDcUnread,
+                             m_cfg.showSocTempPill);
+
+    // Center Top Pill when inside a folder OR Instant Search filter is active!
+    if (!m_searchQuery.empty() || !m_activeFolder.empty()) {
+        std::string label = !m_searchQuery.empty()
+            ? ("Search: \"" + m_searchQuery + "\"")
+            : m_lib.folderTitleForId(m_activeFolder, &m_cfg);
+        label = draw::ellipsize(label, m_fonts.body, 360.f);
+        nxui::Vec2 sz = m_fonts.body.measure(label);
+        const float w = sz.x + 74.f;
+        const nxui::Rect pill{(kScreenW - w) * 0.5f, 18.f, w, 44.f};
+        draw::drawSurface(ren, pill, 22.f, pal, glassTarget);
+        draw::drawButtonChip(ren, pill.x + 12.f, pill.center().y, "B", pal, m_fonts);
+        ren.drawText(label, {pill.x + 48.f, pill.center().y - sz.y * 0.5f - 1.f},
+                     &m_fonts.body, pal.textPrimary);
+    }
+
+    if (sel) {
+        const std::string dispTitle = LibraryManager::displayTitle(*sel, m_cfg);
+        const float logoBottom = shelfY - 70.f;
+        const nxui::Texture* curLogo = m_sgdb.currentLogoFor(sel->key);
+        if (curLogo && curLogo->valid() && sel->kind != EntryKind::Folder) {
+            draw::drawTextureContain(ren, curLogo,
+                                     {38.f, 92.f, 470.f, logoBottom - 104.f}, true);
+        } else if (sel->kind == EntryKind::Folder || !m_sgdb.isFocusedArtPending()) {
+            std::string displayTitle = draw::ellipsize(dispTitle, m_fonts.title, 760.f);
+            float ty = logoBottom - 78.f;
+            ren.drawText(displayTitle, {40.f, ty + 2.f}, &m_fonts.title, nxui::Color(0.f, 0.f, 0.f, 0.52f));
+            ren.drawText(displayTitle, {38.f, ty}, &m_fonts.title, nxui::Color::white());
+
+            std::string sub = (sel->kind == EntryKind::Folder)
+                ? (std::to_string(sel->folderItemCount) + " items in folder")
+                : sel->publisher;
+            if (!sub.empty()) {
+                ren.drawText(sub, {40.f, ty + 41.f}, &m_fonts.body, nxui::Color(1.f, 1.f, 1.f, 0.85f));
+            }
+        }
+
+        float px = 36.f;
+        const float py = shelfY - 56.f;
+        const float ph = 34.f;
+
+        if (sel->kind == EntryKind::Folder) {
+            px += draw::drawStatPill(ren, px, py, ph, sel->folderColorTop,
+                                     sel->folderGlyphCp,
+                                     std::to_string(sel->folderItemCount) + " Titles", m_fonts) + 10.f;
+            draw::drawStatPill(ren, px, py, ph, pal.badgePlatform,
+                               draw::icon::kFolder, "Press A to Open", m_fonts);
+        } else {
+            if (sel->titleId != 0 && m_daemon.suspendedAppId() == sel->titleId) {
+                px += draw::drawStatPill(ren, px, py, ph, pal.accentMint,
+                                         draw::icon::kPlay, "A Resume  •  X Close", m_fonts) + 10.f;
+            }
+            if (m_cachedSelRaMatched && m_cachedSelRaTotal > 0) {
+                std::string raStr = std::to_string(m_cachedSelRaUnlocked) + "/" + std::to_string(m_cachedSelRaTotal);
+                px += draw::drawStatPill(ren, px, py, ph, pal.badgeTrophy,
+                                         draw::icon::kTrophy, raStr, m_fonts) + 10.f;
+            }
+            if (sel->titleId != 0) {
+                px += draw::drawStatPill(ren, px, py, ph, pal.badgeTime,
+                                         draw::icon::kClock, SystemInfo::formatDuration(m_cachedSelPlaySec), m_fonts) + 10.f;
+                std::string sessStr = m_cachedSelLaunches > 0
+                    ? (std::to_string(m_cachedSelLaunches) + (m_cachedSelLaunches == 1 ? " play" : " plays"))
+                    : ("v" + sel->version);
+                px += draw::drawStatPill(ren, px, py, ph, pal.badgeSessions,
+                                         draw::icon::kHistory, sessStr, m_fonts) + 10.f;
+            }
+            draw::drawStatPill(ren, px, py, ph, pal.badgePlatform,
+                               draw::icon::kCheckCircle, sel->platform, m_fonts);
+        }
+
+        const nxui::Rect actPill{kScreenW - 142.f, py - 5.f, 114.f, 44.f};
+        draw::drawSurface(ren, actPill, 22.f, pal, glassTarget);
+        m_heroLayoutBtnRect = {actPill.x + 8.f, actPill.y + 4.f, 46.f, 36.f};
+        m_heroInfoBtnRect   = {actPill.x + 60.f, actPill.y + 4.f, 46.f, 36.f};
+
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGridView,
+                                m_heroLayoutBtnRect.center(), pal.textSecondary, 22.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kInfo,
+                                m_heroInfoBtnRect.center(), pal.accentMint, 24.f);
+
+        // Subtle live pill ONLY while background Hero+Logo RAM preload is warming up (disappears at 100%!)
+        const auto pp = m_sgdb.preloadProgress();
+        if (pp.active && pp.total > 0 && pp.loaded < pp.total) {
+            std::string pt = "Caching Art " + std::to_string(pp.loaded) + "/" + std::to_string(pp.total);
+            nxui::Vec2 psz = m_fonts.micro.measure(pt);
+            const float pw = psz.x + 34.f;
+            const nxui::Rect prePill{actPill.x - pw - 10.f, py + 2.f, pw, 30.f};
+            draw::drawSurface(ren, prePill, 15.f, pal, glassTarget);
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSparkle,
+                                    {prePill.x + 15.f, prePill.center().y}, pal.accentMint, 14.f);
+            ren.drawText(pt, {prePill.x + 26.f, prePill.center().y - psz.y * 0.5f},
+                         &m_fonts.micro, pal.textSecondary);
+        }
+    }
+
+    const nxui::Rect shelfDeck{0.f, shelfY, kScreenW, kScreenH - shelfY};
+    if (pal.useLiquidGlass && glassTarget >= 0) {
+        ren.drawLiquidGlass(glassTarget, shelfDeck, 0.f, pal.surfacePill, 0.72f, 0.25f);
+        ren.drawRect(shelfDeck, nxui::Color(0x10151C7Au));
+        ren.drawRect({0.f, shelfY, kScreenW, 1.5f}, nxui::Color(1.f, 1.f, 1.f, 0.28f));
+    } else {
+        const nxui::Color deckBg = pal.isDark ? nxui::Color(0x1B1E24FFu) : nxui::Color(0xEAECEFFFu);
+        ren.drawRoundedRect({-8.f, shelfY, kScreenW + 16.f, kScreenH - shelfY + 24.f}, deckBg, 26.f);
+        ren.drawRect({0.f, shelfY, kScreenW, 1.f}, pal.surfacePillBorder);
+    }
+
+    m_tileHitRects.clear();
+    m_tileHitRects.resize(m_visible.size());
+
+    const int rows = m_cfg.shelfRows;
+    const float tileSz = (rows == 1) ? 136.f : 96.f;
+    const float gapX = 20.f;
+    const float gapY = 14.f;
+    const float padLeft = 44.f;
+    const float topPad = (rows == 1) ? 28.f : 18.f;
+    const float stepX = tileSz + gapX;
+
+    const int selCol = (rows == 1) ? m_selectedIndex : (m_selectedIndex / 2);
+    const float selCenterX = padLeft + selCol * stepX + tileSz * 0.5f;
+    const int totalCols = (static_cast<int>(m_visible.size()) + rows - 1) / rows;
+    const float maxScroll = std::max(0.f, padLeft * 2.f + totalCols * stepX - gapX - kScreenW);
+    m_targetScrollX = std::clamp(selCenterX - kScreenW * 0.42f, 0.f, maxScroll);
+
+    ren.pushClipRect({0.f, shelfY, kScreenW, kScreenH - shelfY - 68.f});
+
+    int focusedDrawIdx = -1;
+    for (int i = 0; i < static_cast<int>(m_visible.size()); ++i) {
+        const int col = (rows == 1) ? i : (i / 2);
+        const int row = (rows == 1) ? 0 : (i % 2);
+        const float tx = padLeft + col * stepX - m_scrollX;
+        const float ty = shelfY + topPad + row * (tileSz + gapY);
+        const nxui::Rect r{tx, ty, tileSz, tileSz};
+        m_tileHitRects[i] = r;
+
+        if (tx + tileSz < -40.f || tx > kScreenW + 40.f) continue;
+
+        if (!m_dockFocused && i == m_selectedIndex) {
+            focusedDrawIdx = i;
+            continue;
+        }
+        const auto& e = *m_visible[i];
+        if (e.kind == EntryKind::Folder) {
+            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget);
+        } else {
+            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
+            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+                                     m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
+        }
+    }
+
+    if (focusedDrawIdx >= 0) {
+        const auto& e = *m_visible[focusedDrawIdx];
+        const nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(5.f);
+        if (e.kind == EntryKind::Folder) {
+            draw::drawCocoonFolder(ren, r, e, true, m_time, pal, m_fonts, glassTarget);
+        } else {
+            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
+            draw::drawCocoonGameTile(ren, r, e, true, m_time, pal, m_fonts,
+                                     m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
+        }
+    }
+
+    ren.popClipRect();
+
+    if (m_lib.scanning() && m_visible.size() <= 4) {
+        const std::string s = "Scanning Switch & Tico libraries...";
+        nxui::Vec2 sz = m_fonts.body.measure(s);
+        ren.drawText(s, {(kScreenW - sz.x) * 0.5f, shelfY + 95.f}, &m_fonts.body, pal.textSecondary);
+    }
+
+    draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
+                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons);
+}
+
+void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const LibraryEntry* sel = selectedEntry();
+
+    int glassTarget = -1;
+    if (pal.useLiquidGlass) {
+        drawHeroLayer(ren, {0.f, 0.f, kScreenW, kScreenH}, sel, 0.f);
+        ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.25f));
+        ren.captureToOffscreen();
+        ren.applyBlur(pal.glassBlur, 3);
+        ren.drawOffscreen(0, {0.f, 0.f, kScreenW, kScreenH});
+        glassTarget = 0;
+    } else if (const auto* wall = m_theme.wallpaper()) {
+        draw::drawTextureCoverRounded(ren, wall, {0.f, 0.f, kScreenW, kScreenH}, 0.f);
+        ren.drawRect({0.f, 0.f, kScreenW, kScreenH},
+                     pal.isDark ? nxui::Color(0x14171CB8u) : nxui::Color(0xEEF0F4CCu));
+    } else {
+        draw::drawCocoonPatternBg(ren, pal, m_time);
+    }
+
+    const nxui::Texture* dcAv = (m_cachedDcOnline && !m_cachedDcAvatarUrl.empty())
+                                    ? m_social.getAvatarTexture(m_cachedDcAvatarUrl) : nullptr;
+    const nxui::Texture* topAv = dcAv ? dcAv : m_sys.profileAvatar();
+    draw::drawTopStatusPills(ren, m_sys.status(), m_sys.profileName(), topAv,
+                             m_lib.totalSwitchCount() + m_lib.totalTicoCount(),
+                             m_cachedRaPoints, pal, m_fonts, glassTarget,
+                             m_cachedDcOnline, m_cachedDcFriends, m_cachedDcUnread,
+                             m_cfg.showSocTempPill);
+
+    if (sel || !m_searchQuery.empty() || !m_activeFolder.empty()) {
+        std::string titleText;
+        if (!m_searchQuery.empty()) {
+            titleText = "Search \"" + m_searchQuery + "\"";
+            if (sel) titleText += "  •  " + LibraryManager::displayTitle(*sel, m_cfg);
+        } else if (!m_activeFolder.empty()) {
+            titleText = m_lib.folderTitleForId(m_activeFolder, &m_cfg);
+            if (sel) titleText += "  •  " + LibraryManager::displayTitle(*sel, m_cfg);
+        } else if (sel) {
+            titleText = LibraryManager::displayTitle(*sel, m_cfg);
+        }
+        titleText = draw::ellipsize(titleText, m_fonts.body, 420.f);
+        nxui::Vec2 sz = m_fonts.body.measure(titleText);
+        const float pw = std::max(180.f, sz.x + 44.f);
+        const nxui::Rect pill{(kScreenW - pw) * 0.5f, 18.f, pw, 46.f};
+        draw::drawSurface(ren, pill, 23.f, pal, glassTarget);
+        ren.drawText(titleText, {pill.center().x - sz.x * 0.5f, pill.center().y - sz.y * 0.5f - 1.f},
+                     &m_fonts.body, pal.textPrimary);
+    }
+    if (m_visible.empty() && (!m_searchQuery.empty() || !m_activeFolder.empty())) {
+        const std::string emptyMsg = !m_searchQuery.empty()
+            ? "No matching titles — click L3 or press B to clear search"
+            : "This folder is empty — press B to go back";
+        nxui::Vec2 esz = m_fonts.body.measure(emptyMsg);
+        ren.drawText(emptyMsg, {(kScreenW - esz.x) * 0.5f, kScreenH * 0.45f},
+                     &m_fonts.body, pal.textSecondary);
+    }
+
+    m_tileHitRects.clear();
+    m_tileHitRects.resize(m_visible.size());
+
+    constexpr float tileSz = 148.f;
+    constexpr float gapX   = 26.f;
+    constexpr float gapY   = 24.f;
+    const float totalGridW = kGridCols * tileSz + (kGridCols - 1) * gapX;
+    const float startX = (kScreenW - totalGridW) * 0.5f;
+    const float gridTop = 94.f;
+    const float gridBottom = 636.f;
+    const float stepY = tileSz + gapY;
+
+    const int selRow = m_selectedIndex / kGridCols;
+    const int totalRows = (static_cast<int>(m_visible.size()) + kGridCols - 1) / kGridCols;
+    const float maxScrollY = std::max(0.f, totalRows * stepY - gapY - (gridBottom - gridTop - 24.f));
+    const float focusY = selRow * stepY;
+    if (focusY - m_targetGridScrollY > (gridBottom - gridTop - tileSz - 24.f))
+        m_targetGridScrollY = focusY - (gridBottom - gridTop - tileSz - 24.f);
+    if (focusY - m_targetGridScrollY < 0.f)
+        m_targetGridScrollY = focusY;
+    m_targetGridScrollY = std::clamp(m_targetGridScrollY, 0.f, maxScrollY);
+
+    ren.pushClipRect({0.f, gridTop - 12.f, kScreenW, gridBottom - gridTop + 16.f});
+
+    int focusedDrawIdx = -1;
+    for (int i = 0; i < static_cast<int>(m_visible.size()); ++i) {
+        const int col = i % kGridCols;
+        const int row = i / kGridCols;
+        const float tx = startX + col * (tileSz + gapX);
+        const float ty = gridTop + row * stepY - m_gridScrollY;
+        const nxui::Rect r{tx, ty, tileSz, tileSz};
+        m_tileHitRects[i] = r;
+
+        if (ty + tileSz < gridTop - 20.f || ty > gridBottom + 20.f) continue;
+
+        if (!m_dockFocused && i == m_selectedIndex) {
+            focusedDrawIdx = i;
+            continue;
+        }
+        const auto& e = *m_visible[i];
+        if (e.kind == EntryKind::Folder) {
+            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget);
+        } else {
+            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
+            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+                                     m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
+        }
+    }
+
+    if (focusedDrawIdx >= 0) {
+        const auto& e = *m_visible[focusedDrawIdx];
+        const nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(6.f);
+        if (e.kind == EntryKind::Folder) {
+            draw::drawCocoonFolder(ren, r, e, true, m_time, pal, m_fonts, glassTarget);
+        } else {
+            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
+            draw::drawCocoonGameTile(ren, r, e, true, m_time, pal, m_fonts,
+                                     m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
+        }
+    }
+
+    ren.popClipRect();
+
+    draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
+                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons);
+
+    const float hintY = m_dockLayout.pillRect.center().y;
+    float hx = m_dockLayout.pillRect.x - 196.f;
+    hx += draw::drawButtonChip(ren, hx, hintY, "L3", pal, m_fonts) + 6.f;
+    ren.drawText("Search", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+    hx += 58.f;
+    hx += draw::drawButtonChip(ren, hx, hintY, "-", pal, m_fonts) + 6.f;
+    ren.drawText("Sort", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+
+    float rx = m_dockLayout.pillRect.right() + 20.f;
+    rx += draw::drawButtonChip(ren, rx, hintY, "Y", pal, m_fonts) + 6.f;
+    ren.drawText("Info", {rx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+    rx += 44.f;
+    rx += draw::drawButtonChip(ren, rx, hintY, "+", pal, m_fonts) + 6.f;
+    ren.drawText("Power", {rx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4-TAB GAME DETAILS (INFO / ACHIEVEMENTS / ACTIVITY LOG / MANAGE)
+// ═════════════════════════════════════════════════════════════════════════════
+
+void CocoonApp::renderGameDetails(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const LibraryEntry* sel = selectedEntry();
+
+    drawHeroLayer(ren, {0.f, 0.f, kScreenW, kScreenH}, sel, 0.f);
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.28f));
+    ren.captureToOffscreen();
+    ren.applyBlur(2.3f, 4);
+    ren.drawOffscreen(0, {0.f, 0.f, kScreenW, kScreenH});
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.24f));
+
+    const nxui::Texture* dcAv = (m_cachedDcOnline && !m_cachedDcAvatarUrl.empty())
+                                    ? m_social.getAvatarTexture(m_cachedDcAvatarUrl) : nullptr;
+    const nxui::Texture* topAv = dcAv ? dcAv : m_sys.profileAvatar();
+    draw::drawTopStatusPills(ren, m_sys.status(), m_sys.profileName(), topAv,
+                             m_lib.totalSwitchCount() + m_lib.totalTicoCount(),
+                             m_cachedRaPoints, pal, m_fonts, 0,
+                             m_cachedDcOnline, m_cachedDcFriends, m_cachedDcUnread,
+                             m_cfg.showSocTempPill);
+
+    const nxui::Rect leftZone{32.f, 110.f, 386.f, 500.f};
+    const nxui::Texture* curLogo = sel ? m_sgdb.currentLogoFor(sel->key) : nullptr;
+    if (sel && curLogo && curLogo->valid() && sel->kind != EntryKind::Folder) {
+        draw::drawTextureContain(ren, curLogo,
+                                 {leftZone.x + 12.f, leftZone.y + 90.f, leftZone.width - 24.f, 300.f},
+                                 false);
+    } else if (sel && (sel->kind == EntryKind::Folder || !m_sgdb.isFocusedArtPending())) {
+        const float ic = 200.f;
+        const nxui::Rect ir{leftZone.center().x - ic * 0.5f, leftZone.center().y - ic * 0.65f, ic, ic};
+        if (sel->kind == EntryKind::Folder) {
+            draw::drawCocoonFolder(ren, ir, *sel, false, m_time, pal, m_fonts, 0);
+        } else {
+            draw::drawCocoonGameTile(ren, ir, *sel, false, m_time, pal, m_fonts,
+                                     m_cfg.isFavorite(sel->titleId), 0);
+        }
+        auto lines = draw::wrapLines(LibraryManager::displayTitle(*sel, m_cfg), m_fonts.heading, leftZone.width - 16.f, 2);
+        float ty = ir.bottom() + 20.f;
+        for (const auto& ln : lines) {
+            nxui::Vec2 sz = m_fonts.heading.measure(ln);
+            ren.drawText(ln, {leftZone.center().x - sz.x * 0.5f, ty}, &m_fonts.heading, nxui::Color::white());
+            ty += 28.f;
+        }
+    }
+
+    LibraryEntry dummy{};
+    dummy.title = "Console Overview";
+    dummy.platform = "Nintendo Switch";
+    dummy.publisher = m_sys.profileName();
+    const LibraryEntry& active = sel ? *sel : dummy;
+
+    const nxui::Rect mainCard{446.f, 96.f, 798.f, 514.f};
+
+    switch (m_detailsTab) {
+        case DetailsTab::Info:
+            renderDetailsInfoTab(ren, mainCard, active);
+            break;
+        case DetailsTab::Achievements:
+            renderDetailsAchievementsTab(ren, mainCard, active);
+            break;
+        case DetailsTab::ActivityLog:
+            renderDetailsActivityTab(ren, mainCard, active);
+            break;
+        case DetailsTab::Manage:
+            renderDetailsManageTab(ren, mainCard, active);
+            break;
+    }
+
+    // Bottom Floating 4-Tab Switcher Pill using H9-cached RA progress (ZERO per-frame mutex/copy!)
+    const auto stats = m_sys.getGameActivity(active.titleId);
+    const RaGameProgress& raProg = m_detailsGlobalRa ? m_cachedGlobalRaProg : m_cachedDetailsRaProg;
+    const bool raMatched = m_detailsGlobalRa ? (raProg.gameId > 0) : m_cachedDetailsRaMatched;
+
+    const std::string achText = (raMatched && raProg.numTotal > 0)
+        ? (std::to_string(raProg.numUnlocked) + "/" + std::to_string(raProg.numTotal))
+        : "None";
+    const std::string timeText = SystemInfo::formatDuration(stats.totalPlaySec);
+
+    const float infoW = (m_detailsTab == DetailsTab::Info) ? 106.f : 44.f;
+    const float achW  = (m_detailsTab == DetailsTab::Achievements)
+                            ? std::max(106.f, m_fonts.small.measure(achText).x + 56.f) : 44.f;
+    const float logW  = (m_detailsTab == DetailsTab::ActivityLog)
+                            ? std::max(114.f, m_fonts.small.measure(timeText).x + 56.f) : 44.f;
+    const float mngW  = (m_detailsTab == DetailsTab::Manage) ? 124.f : 44.f;
+    const float backW = 44.f;
+    const float totalW = 14.f + backW + 8.f + infoW + 8.f + achW + 8.f + logW + 8.f + mngW + 14.f;
+    const nxui::Rect tabPill{1244.f - totalW, 634.f, totalW, 56.f};
+    draw::drawSurface(ren, tabPill, 28.f, pal, 0);
+
+    float tx = tabPill.x + 14.f;
+    const float ty = tabPill.y + 7.f;
+    const float th = 42.f;
+
+    m_detailsTabRects[0] = {tx, ty, backW, th};
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kBack,
+                            m_detailsTabRects[0].center(), pal.textSecondary, 22.f);
+    tx += backW + 8.f;
+
+    m_detailsTabRects[1] = {tx, ty, infoW, th};
+    if (m_detailsTab == DetailsTab::Info) {
+        ren.drawRoundedRect(m_detailsTabRects[1], nxui::Color(0x636B7BFFu), th * 0.5f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kInfo,
+                                {tx + 24.f, ty + th * 0.5f}, nxui::Color::white(), 21.f);
+        ren.drawText("Info", {tx + 44.f, ty + 11.f}, &m_fonts.small, nxui::Color::white());
+    } else {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kInfo,
+                                m_detailsTabRects[1].center(), pal.textMuted, 22.f);
+    }
+    tx += infoW + 8.f;
+
+    m_detailsTabRects[2] = {tx, ty, achW, th};
+    if (m_detailsTab == DetailsTab::Achievements) {
+        ren.drawRoundedRect(m_detailsTabRects[2], pal.badgeTrophy, th * 0.5f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy,
+                                {tx + 24.f, ty + th * 0.5f}, nxui::Color::white(), 21.f);
+        ren.drawText(achText, {tx + 44.f, ty + 11.f}, &m_fonts.small, nxui::Color::white());
+    } else {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy,
+                                m_detailsTabRects[2].center(),
+                                raMatched ? pal.badgeTrophy.withAlpha(0.85f) : pal.textMuted, 22.f);
+    }
+    tx += achW + 8.f;
+
+    m_detailsTabRects[3] = {tx, ty, logW, th};
+    if (m_detailsTab == DetailsTab::ActivityLog) {
+        ren.drawRoundedRect(m_detailsTabRects[3], pal.badgeTime, th * 0.5f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kClock,
+                                {tx + 24.f, ty + th * 0.5f}, nxui::Color::white(), 21.f);
+        ren.drawText(timeText, {tx + 44.f, ty + 11.f}, &m_fonts.small, nxui::Color::white());
+    } else {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kClock,
+                                m_detailsTabRects[3].center(), pal.badgeTime.withAlpha(0.75f), 22.f);
+    }
+    tx += logW + 8.f;
+
+    m_detailsTabRects[4] = {tx, ty, mngW, th};
+    if (m_detailsTab == DetailsTab::Manage) {
+        ren.drawRoundedRect(m_detailsTabRects[4], nxui::Color(0xE85D75FFu), th * 0.5f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSettings,
+                                {tx + 24.f, ty + th * 0.5f}, nxui::Color::white(), 21.f);
+        ren.drawText("Manage", {tx + 44.f, ty + 11.f}, &m_fonts.small, nxui::Color::white());
+    } else {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSettings,
+                                m_detailsTabRects[4].center(), pal.textSecondary, 22.f);
+    }
+}
+
+void CocoonApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+    const auto& pal = m_theme.palette();
+
+    const nxui::Rect infoCard{area.x, area.y, area.width, 344.f};
+    draw::drawShadow(ren, infoCard, pal.cardRadius, 0.22f);
+    ren.drawRoundedRect(infoCard, pal.cardBg, pal.cardRadius);
+    ren.drawRoundedRectOutline(infoCard, pal.surfacePillBorder, pal.cardRadius, 1.f);
+
+    const auto stats = m_sys.getGameActivity(ent.titleId);
+
+    std::string shortTitle = draw::ellipsize(LibraryManager::displayTitle(ent, m_cfg), m_fonts.title, 440.f);
+    ren.drawText(shortTitle, {infoCard.x + 28.f, infoCard.y + 24.f}, &m_fonts.title, pal.accentMint);
+
+    auto drawMiniPill = [&](float rightX, uint32_t cp, const nxui::Color& icCol, const std::string& txt) -> float {
+        nxui::Vec2 sz = m_fonts.small.measure(txt);
+        float w = sz.x + 48.f;
+        nxui::Rect r{rightX - w, infoCard.y + 24.f, w, 36.f};
+        ren.drawRoundedRect(r, pal.cardSubtle, 18.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, cp, {r.x + 20.f, r.center().y}, icCol, 18.f);
+        ren.drawText(txt, {r.x + 36.f, r.center().y - sz.y * 0.5f - 1.f}, &m_fonts.small, pal.textPrimary);
+        return r.x - 10.f;
+    };
+    float pillRight = infoCard.right() - 24.f;
+    pillRight = drawMiniPill(pillRight, draw::icon::kSparkle, pal.badgeTrophy,
+                             ent.kind == EntryKind::TicoRom ? ent.platform : ("v" + ent.version));
+    if (ent.titleId != 0)
+        drawMiniPill(pillRight, draw::icon::kClock, pal.badgeSessions, SystemInfo::formatDuration(stats.totalPlaySec));
+
+    char metaBuf[256]{};
+    if (ent.titleId != 0) {
+        std::snprintf(metaBuf, sizeof(metaBuf), "%s   •   %s   •   %016lX",
+                      ent.platform.c_str(), ent.publisher.c_str(),
+                      static_cast<unsigned long>(ent.titleId));
+    } else {
+        std::snprintf(metaBuf, sizeof(metaBuf), "%s   •   %s",
+                      ent.platform.c_str(), ent.publisher.c_str());
+    }
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGamepad,
+                            {infoCard.x + 38.f, infoCard.y + 82.f}, pal.textPrimary, 19.f);
+    ren.drawText(draw::ellipsize(metaBuf, m_fonts.body, infoCard.width - 84.f),
+                 {infoCard.x + 56.f, infoCard.y + 72.f}, &m_fonts.body, pal.textSecondary);
+
+    ren.drawRect({infoCard.x + 28.f, infoCard.y + 106.f, infoCard.width - 56.f, 1.f}, pal.cardDivider);
+
+    std::string desc;
+    if (ent.kind == EntryKind::SwitchTitle) {
+        desc = "Installed Nintendo Switch title";
+        if (m_cachedSoftInfo.valid && m_cachedSoftInfoKey == ent.key) {
+            desc += " (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + " on " +
+                    m_cachedSoftInfo.location + (m_cachedSoftInfo.hasSaveData ? ", Save Data present" : "") + "). ";
+        } else {
+            desc += " managed by Horizon OS. ";
+        }
+        if (stats.hasData) {
+            desc += "Played for " + SystemInfo::formatDuration(stats.totalPlaySec) + " across " +
+                    std::to_string(stats.timesPlayed) + " sessions (last played " +
+                    SystemInfo::formatDate(stats.lastPlayedPosix) + ").\n\n";
+        } else {
+            desc += "Ready to play — Horizon Activity Log tracks playtime and daily sessions automatically.\n\n";
+        }
+        desc += "Switch tabs with [L]/[R] for Achievements, Activity Log & Manage Software (Move, Rename, Alternate Art, Crop).";
+    } else if (ent.kind == EntryKind::TicoRom) {
+        desc = "Tico " + ent.platform + " game";
+        if (m_cachedSoftInfo.valid && m_cachedSoftInfoKey == ent.key) {
+            desc += " (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + " on " + m_cachedSoftInfo.location + ")";
+        }
+        desc += " at " + ent.romPath + ".\n\n"
+                "Launches through Tico's native " + ent.ticoSystem + " emulator core with Full RAM. Switch to Manage with [L]/[R] for options.";
+    } else if (ent.kind == EntryKind::HomebrewNro) {
+        desc = "Homebrew application at " + ent.nroPath;
+        if (m_cachedSoftInfo.valid && m_cachedSoftInfoKey == ent.key) {
+            desc += " (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + ")";
+        }
+        desc += ".\n\nAuthor: " + ent.publisher + " (v" + ent.version + "). Press [A] to launch or use the Manage tab for options.";
+    } else {
+        desc = "Chrysalis Folder containing " + std::to_string(ent.folderItemCount) + " titles.";
+    }
+
+    auto lines = draw::wrapLines(desc, m_fonts.body, infoCard.width - 56.f, 6);
+    float ly = infoCard.y + 122.f;
+    for (const auto& ln : lines) {
+        ren.drawText(ln, {infoCard.x + 28.f, ly}, &m_fonts.body, pal.textPrimary);
+        ly += 25.f;
+    }
+
+    float ax = infoCard.x + 28.f;
+    const float ay = infoCard.bottom() - 48.f;
+    const bool isSus = (ent.titleId != 0 && m_daemon.suspendedAppId() == ent.titleId);
+    ax += draw::drawStatPill(ren, ax, ay, 34.f, pal.accentMint,
+                             isSus ? draw::icon::kPlay : draw::icon::kGamepad,
+                             isSus ? "A  Resume" : "A  Launch", m_fonts) + 10.f;
+    ax += draw::drawStatPill(ren, ax, ay, 34.f, pal.badgeSessions, draw::icon::kRefresh,
+                             "X  Refresh Art", m_fonts) + 10.f;
+    if (ent.titleId != 0) {
+        const bool fav = m_cfg.isFavorite(ent.titleId);
+        draw::drawStatPill(ren, ax, ay, 34.f, fav ? nxui::Color(0xFF5A7EFFu) : pal.badgeTrophy,
+                           draw::icon::kFavorite, fav ? "+  Favorited" : "+  Favorite", m_fonts);
+    }
+
+    const nxui::Rect stripCard{area.x, infoCard.bottom() + 18.f, area.width, 152.f};
+    draw::drawShadow(ren, stripCard, pal.cardRadius, 0.20f);
+    ren.drawRoundedRect(stripCard, pal.cardBg, pal.cardRadius);
+
+    auto gameShots = (ent.titleId != 0) ? m_album.shotIndicesForTitle(ent.titleId) : std::vector<int>{};
+    for (auto& r : m_infoShotRects) r = {};
+
+    if (gameShots.empty()) {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic,
+                                {stripCard.center().x, stripCard.y + 52.f}, pal.textMuted, 34.f);
+        std::string emptyMsg = (ent.titleId != 0)
+            ? "No Switch Album screenshots captured for this game yet"
+            : "Switch Album screenshots are tracked per Nintendo Switch title";
+        nxui::Vec2 sz = m_fonts.body.measure(emptyMsg);
+        ren.drawText(emptyMsg, {stripCard.center().x - sz.x * 0.5f, stripCard.y + 88.f},
+                     &m_fonts.body, pal.textSecondary);
+        return;
+    }
+
+    constexpr float pad = 14.f;
+    constexpr float gap = 12.f;
+    const float thumbW = (stripCard.width - pad * 2.f - gap * 3.f) / 4.f;
+    const float thumbH = stripCard.height - pad * 2.f;
+
+    const int showN = std::min(4, static_cast<int>(gameShots.size()));
+    m_infoShotIdx = std::clamp(m_infoShotIdx, 0, showN - 1);
+
+    for (int i = 0; i < 4; ++i) {
+        const nxui::Rect tr{stripCard.x + pad + i * (thumbW + gap), stripCard.y + pad, thumbW, thumbH};
+        if (i < showN) {
+            m_infoShotRects[i] = tr;
+            if (const auto* tex = m_album.getTexture(gameShots[i], false)) {
+                draw::drawTextureCoverRounded(ren, tex, tr, 14.f);
+            } else {
+                ren.drawRoundedRect(tr, pal.cardSubtle, 14.f);
+                draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic, tr.center(), pal.textMuted, 26.f);
+            }
+            if (i == m_infoShotIdx) {
+                ren.drawRoundedRectOutline(tr.expanded(1.5f), pal.accentMint, 15.5f, 3.2f);
+                const nxui::Rect exPill{tr.right() - 48.f, tr.bottom() - 28.f, 40.f, 22.f};
+                ren.drawRoundedRect(exPill, nxui::Color(0x14171EC8u), 11.f);
+                ren.drawText("ZR", {exPill.x + 11.f, exPill.y + 3.f}, &m_fonts.micro, nxui::Color::white());
+            }
+        } else {
+            ren.drawRoundedRect(tr, pal.cardSubtle.withAlpha(0.55f), 14.f);
+        }
+    }
+}
+
+void CocoonApp::renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+    const auto& pal = m_theme.palette();
+
+    draw::drawShadow(ren, area, pal.cardRadius, 0.22f);
+    ren.drawRoundedRect(area, pal.cardBg, pal.cardRadius);
+    ren.drawRoundedRectOutline(area, pal.surfacePillBorder, pal.cardRadius, 1.f);
+
+    // H9 Fix: use cached RaGameProgress — zero per-frame deep copies!
+    const RaGameProgress& gp = m_detailsGlobalRa ? m_cachedGlobalRaProg : m_cachedDetailsRaProg;
+    const bool matched = m_detailsGlobalRa ? (gp.gameId > 0) : m_cachedDetailsRaMatched;
+
+    std::string header = m_detailsGlobalRa
+        ? (gp.title.empty() ? ("RetroAchievements • " + m_cfg.raUsername) : gp.title)
+        : "Achievements";
+    ren.drawText(draw::ellipsize(header, m_fonts.title, 540.f),
+                 {area.x + 28.f, area.y + 24.f}, &m_fonts.title, pal.accentMint);
+
+    if (!m_cfg.raUsername.empty()) {
+        std::string tLbl = m_detailsGlobalRa ? "X  This Game" : ("X  " + m_cfg.raUsername + " RA");
+        nxui::Vec2 tsz = m_fonts.small.measure(tLbl);
+        nxui::Rect tr{area.right() - tsz.x - 52.f, area.y + 26.f, tsz.x + 26.f, 32.f};
+        ren.drawRoundedRect(tr, pal.cardSubtle, 16.f);
+        ren.drawText(tLbl, {tr.x + 13.f, tr.y + 7.f}, &m_fonts.small, pal.textSecondary);
+    }
+
+    if (!matched) {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy,
+                                {area.center().x, area.center().y - 54.f}, pal.textMuted, 56.f);
+        const bool unconfigured = m_cfg.raUsername.empty() || m_cfg.raApiKey.empty();
+        const bool loading = !unconfigured && m_ra.isFetching();
+        std::string h = unconfigured ? "RetroAchievements Not Linked"
+                      : (loading ? "Syncing RetroAchievements..." : "No RetroAchievements");
+        nxui::Vec2 hsz = m_fonts.heading.measure(h);
+        ren.drawText(h, {area.center().x - hsz.x * 0.5f, area.center().y - 6.f},
+                     &m_fonts.heading, pal.textPrimary);
+
+        std::string sub = unconfigured
+            ? "Add your RetroAchievements Username & API Key in Settings → Chrysalis & Home"
+            : (loading
+                ? ("Loading " + m_cfg.raUsername + "'s RetroAchievements library...")
+                : (LibraryManager::displayTitle(ent, m_cfg) + " does not have a RetroAchievements set."));
+        sub = draw::ellipsize(sub, m_fonts.body, area.width - 80.f);
+        nxui::Vec2 ssz = m_fonts.body.measure(sub);
+        ren.drawText(sub, {area.center().x - ssz.x * 0.5f, area.center().y + 28.f},
+                     &m_fonts.body, pal.textSecondary);
+
+        if (!unconfigured) {
+            std::string hint = "Press [X] to browse your " + m_cfg.raUsername + " RetroAchievements profile";
+            nxui::Vec2 xsz = m_fonts.small.measure(hint);
+            ren.drawText(hint, {area.center().x - xsz.x * 0.5f, area.center().y + 68.f},
+                         &m_fonts.small, pal.accentMint);
+        }
+        return;
+    }
+
+    if (m_detailsGlobalRa && m_cachedGlobalRaCount > 1) {
+        std::string sub = gp.consoleName + "   •   Game " + std::to_string(m_globalRaGameIdx + 1) +
+                          "/" + std::to_string(m_cachedGlobalRaCount) + "   •   ZL / ZR: Switch Game";
+        ren.drawText(sub, {area.x + 28.f, area.y + 62.f}, &m_fonts.small, pal.textSecondary);
+    }
+
+    if (gp.achievements.empty()) {
+        std::string msg = m_ra.isFetching()
+            ? ("Loading badges for " + gp.title + "...")
+            : ("No achievements earned yet for " + gp.title + ".");
+        nxui::Vec2 sz = m_fonts.body.measure(msg);
+        ren.drawText(msg, {area.center().x - sz.x * 0.5f, area.center().y - 12.f},
+                     &m_fonts.body, pal.textSecondary);
+        return;
+    }
+
+    const int n = static_cast<int>(gp.achievements.size());
+    m_achFocusIdx = std::clamp(m_achFocusIdx, 0, n - 1);
+
+    const float padX = 32.f;
+    const float startY = area.y + 88.f;
+    const float cell = 82.f;
+    const float gap = 16.f;
+
+    const auto& foc = gp.achievements[m_achFocusIdx];
+    const nxui::Rect focusCard{area.x + padX, startY, area.width - padX * 2.f, 90.f};
+    draw::drawShadow(ren, focusCard, 18.f, 0.14f);
+    ren.drawRoundedRect(focusCard, pal.isDark ? pal.cardSubtle : nxui::Color(0xF6F8FBFFu), 18.f);
+    ren.drawRoundedRectOutline(focusCard, foc.unlocked ? pal.badgeTrophy : pal.accentMint, 18.f, 2.2f);
+
+    const nxui::Rect fBadge{focusCard.x + 12.f, focusCard.y + 11.f, 68.f, 68.f};
+    if (const auto* tex = m_ra.getBadgeTexture(foc.badgeName, foc.unlocked)) {
+        draw::drawTextureCoverRounded(ren, tex, fBadge, 12.f);
+    } else {
+        ren.drawRoundedRect(fBadge, pal.cardDivider, 12.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy, fBadge.center(),
+                                foc.unlocked ? pal.badgeTrophy : pal.textMuted, 28.f);
+    }
+    if (foc.unlocked) {
+        ren.drawRoundedRectOutline(fBadge, pal.badgeTrophy, 12.f, 2.5f);
+    }
+
+    ren.drawText(draw::ellipsize(foc.title, m_fonts.heading, focusCard.width - 175.f),
+                 {fBadge.right() + 16.f, focusCard.y + 15.f}, &m_fonts.heading, pal.textPrimary);
+    ren.drawText(draw::ellipsize(foc.description, m_fonts.body, focusCard.width - 175.f),
+                 {fBadge.right() + 16.f, focusCard.y + 47.f}, &m_fonts.body, pal.textSecondary);
+
+    std::string fp = std::to_string(foc.points) + " pts";
+    draw::drawStatPill(ren, focusCard.right() - 96.f, focusCard.y + 28.f, 32.f,
+                       foc.unlocked ? pal.badgeTrophy : pal.textMuted,
+                       draw::icon::kStar, fp, m_fonts);
+
+    constexpr int kCols = 7;
+    const float gridY = focusCard.bottom() + 18.f;
+    const int focusRow = m_achFocusIdx / kCols;
+    if (focusRow < m_achScrollRow) m_achScrollRow = focusRow;
+    if (focusRow >= m_achScrollRow + 3) m_achScrollRow = focusRow - 2;
+
+    const float gridW = kCols * cell + (kCols - 1) * gap;
+    const float gx0 = area.x + (area.width - gridW) * 0.5f;
+
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            int idx = (m_achScrollRow + r) * kCols + c;
+            if (idx >= n) break;
+            const auto& ach = gp.achievements[idx];
+            const nxui::Rect br{gx0 + c * (cell + gap), gridY + r * (cell + gap), cell, cell};
+            const bool isFoc = (idx == m_achFocusIdx);
+
+            if (isFoc) draw::drawMintGlowRing(ren, br, 16.f, m_time, pal);
+            else draw::drawShadow(ren, br, 16.f, 0.12f);
+
+            ren.drawRoundedRect(br, pal.isDark ? pal.cardSubtle : nxui::Color::white(), 16.f);
+            const nxui::Rect inner = br.shrunk(6.f);
+            if (const auto* tex = m_ra.getBadgeTexture(ach.badgeName, ach.unlocked)) {
+                draw::drawTextureCoverRounded(ren, tex, inner, 10.f,
+                                              ach.unlocked ? nxui::Color::white()
+                                                           : nxui::Color(0.75f, 0.75f, 0.78f, 0.55f));
+            } else {
+                ren.drawRoundedRect(inner, pal.cardSubtle, 10.f);
+                draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy, inner.center(),
+                                        ach.unlocked ? pal.badgeTrophy : pal.textMuted, 26.f);
+            }
+            if (ach.unlocked) {
+                ren.drawRoundedRectOutline(inner, pal.badgeTrophy, 10.f, 2.2f);
+            }
+        }
+    }
+}
+
+void CocoonApp::renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+    const auto& pal = m_theme.palette();
+
+    draw::drawShadow(ren, area, pal.cardRadius, 0.22f);
+    ren.drawRoundedRect(area, pal.cardBg, pal.cardRadius);
+    ren.drawRoundedRectOutline(area, pal.surfacePillBorder, pal.cardRadius, 1.f);
+
+    const GameActivityStats stats = m_detailsGlobalActivity
+        ? m_sys.getOverallActivity()
+        : m_sys.getGameActivity(ent.titleId);
+
+    ren.drawText(m_detailsGlobalActivity ? "Activity Log  •  All Games" : "Activity Log",
+                 {area.x + 32.f, area.y + 28.f}, &m_fonts.title, pal.accentMint);
+
+    {
+        std::string toggleLbl = m_detailsGlobalActivity ? "X  This Game" : "X  All Games";
+        nxui::Vec2 sz = m_fonts.small.measure(toggleLbl);
+        nxui::Rect tr{area.right() - sz.x - 52.f, area.y + 30.f, sz.x + 28.f, 32.f};
+        ren.drawRoundedRect(tr, pal.cardSubtle, 16.f);
+        ren.drawText(toggleLbl, {tr.x + 14.f, tr.y + 7.f}, &m_fonts.small, pal.textSecondary);
+    }
+
+    const float tblX = area.x + 32.f;
+    const float tblW = 340.f;
+    float rowY = area.y + 130.f;
+    constexpr float rowStep = 58.f;
+
+    struct StatRow { const char* label; std::string value; };
+    const StatRow rows[5] = {
+        {"Play Time",         SystemInfo::formatDuration(stats.totalPlaySec)},
+        {"Times Played",      stats.timesPlayed > 0
+                                  ? (std::to_string(stats.timesPlayed) + (stats.timesPlayed == 1 ? " time" : " times"))
+                                  : "0 times"},
+        {"Average Play Time", SystemInfo::formatDuration(stats.avgPlaySec)},
+        {"First Played",      SystemInfo::formatDate(stats.firstPlayedPosix)},
+        {"Last Played",       SystemInfo::formatDate(stats.lastPlayedPosix)},
+    };
+
+    for (int i = 0; i < 5; ++i) {
+        ren.drawText(rows[i].label, {tblX, rowY}, &m_fonts.body, pal.textSecondary);
+        nxui::Vec2 vsz = m_fonts.body.measure(rows[i].value);
+        ren.drawText(rows[i].value, {tblX + tblW - vsz.x, rowY}, &m_fonts.body, pal.textPrimary);
+        if (i < 4) {
+            ren.drawRect({tblX, rowY + 36.f, tblW, 1.5f}, pal.cardDivider);
+        }
+        rowY += rowStep;
+    }
+
+    const float chartX = tblX + tblW + 52.f;
+    const float chartY = area.y + 116.f;
+    const float chartW = area.right() - chartX - 36.f;
+    const float chartH = 290.f;
+
+    float maxHr = 1.f;
+    for (float h : stats.dailyHours) maxHr = std::max(maxHr, h);
+    const int maxTick = std::max(3, static_cast<int>(std::ceil(maxHr)));
+
+    for (int t = 0; t <= maxTick; ++t) {
+        float frac = static_cast<float>(t) / static_cast<float>(maxTick);
+        float gy = chartY + chartH * (1.f - frac);
+        ren.drawRect({chartX, gy, chartW, (t == 0) ? 2.f : 1.2f}, pal.cardDivider);
+        if (t > 0) {
+            std::string lbl = std::to_string(t) + "h";
+            nxui::Vec2 lsz = m_fonts.small.measure(lbl);
+            ren.drawText(lbl, {chartX - lsz.x - 10.f, gy - lsz.y * 0.5f}, &m_fonts.small, pal.textMuted);
+        }
+    }
+
+    const float slotW = chartW / 7.f;
+    const float barW = std::min(30.f, slotW * 0.54f);
+    const auto& dayLabels = m_sys.status().dayLabels;
+
+    for (int d = 0; d < 7; ++d) {
+        const float cx = chartX + slotW * (d + 0.5f);
+        const float hrs = stats.dailyHours[d];
+        const float barH = std::clamp((hrs / static_cast<float>(maxTick)) * chartH, 0.f, chartH);
+
+        if (barH > 4.f) {
+            const nxui::Rect br{cx - barW * 0.5f, chartY + chartH - barH, barW, barH};
+            ren.drawRoundedRect(br, nxui::Color(0x36E896FFu), 7.f);
+            ren.drawRoundedRect({br.x, br.y + br.height * 0.45f, br.width, br.height * 0.55f},
+                                nxui::Color(0x16BFA0B0u), 7.f);
+        } else {
+            ren.drawRoundedRect({cx - barW * 0.5f, chartY + chartH - 5.f, barW, 5.f},
+                                pal.cardDivider, 2.5f);
+        }
+
+        const bool isToday = (d == 6);
+        nxui::Vec2 dsz = m_fonts.small.measure(dayLabels[d]);
+        ren.drawText(dayLabels[d], {cx - dsz.x * 0.5f, chartY + chartH + 12.f},
+                     &m_fonts.small, isToday ? pal.accentMint : pal.textSecondary);
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// PICNIC SCREENSHOT & VIDEO CLIP VIEWER
+// ═════════════════════════════════════════════════════════════════════════════
+
+void CocoonApp::renderPicnic(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const int n = m_album.totalCount();
+
+    AlbumShot curShot{};
+    const bool hasShot = (n > 0) && m_album.getShot(m_picnicIndex, curShot);
+    const LibraryEntry* gameEnt = hasShot ? m_lib.findByTitleId(curShot.titleId) : nullptr;
+    const std::string gameTitle = gameEnt ? LibraryManager::displayTitle(*gameEnt, m_cfg) : "Switch Capture";
+
+    if (m_picnicFullscreen && hasShot) {
+        ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color::black());
+        if (const auto* tex = m_album.getTexture(m_picnicIndex, true)) {
+            draw::drawTextureContain(ren, tex, {0.f, 0.f, kScreenW, kScreenH}, false);
+        }
+        // Subtle top-left back pill matching touch hitbox (M6)
+        const nxui::Rect bp{24.f, 22.f, 98.f, 40.f};
+        ren.drawRoundedRect(bp, nxui::Color(0x14171EC8u), 20.f);
+        draw::drawButtonChip(ren, bp.x + 10.f, bp.center().y, "B", pal, m_fonts);
+        ren.drawText("Back", {bp.x + 42.f, bp.y + 10.f}, &m_fonts.small, nxui::Color::white());
+
+        std::string info = gameTitle + "  •  " + curShot.dateLabel +
+                           (curShot.timeLabel.empty() ? "" : (" " + curShot.timeLabel)) +
+                           "  (" + std::to_string(m_picnicIndex + 1) + "/" + std::to_string(n) + ")  •  X: Delete";
+        nxui::Vec2 sz = m_fonts.body.measure(info);
+        const float w = std::min(960.f, sz.x + 44.f);
+        const nxui::Rect pill{(kScreenW - w) * 0.5f, kScreenH - 64.f, w, 44.f};
+        ren.drawRoundedRect(pill, nxui::Color(0x14171ED8u), 22.f);
+        ren.drawText(draw::ellipsize(info, m_fonts.body, w - 36.f),
+                     {pill.x + 22.f, pill.y + 11.f}, &m_fonts.body, nxui::Color::white());
+        return;
+    }
+
+    draw::drawPicnicGinghamBg(ren, pal.isDark);
+
+    const nxui::Rect backPill{28.f, 22.f, 92.f, 44.f};
+    ren.drawRoundedRect(backPill, pal.isDark ? nxui::Color(0x2E323DFFu) : nxui::Color(0xD8DCE4FFu), 22.f);
+    draw::drawButtonChip(ren, backPill.x + 12.f, backPill.center().y, "B", pal, m_fonts);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHome,
+                            {backPill.x + 62.f, backPill.center().y}, pal.textPrimary, 22.f);
+    ren.drawText("Picnic", {backPill.right() + 14.f, 28.f}, &m_fonts.title, pal.textPrimary);
+
+    std::string cntText = !hasShot
+        ? "No Captures"
+        : (std::to_string(m_picnicIndex + 1) + " / " + std::to_string(n));
+    draw::drawStatPill(ren, kScreenW - 190.f, 24.f, 42.f, nxui::Color(0xFF6B8BFFu),
+                       draw::icon::kFullscreen, cntText, m_fonts);
+
+    if (!hasShot) {
+        const std::string emptyMsg = m_album.scanning()
+            ? "Scanning Switch Album screenshots & videos..."
+            : "No captures found in Switch Album yet!";
+        nxui::Vec2 sz = m_fonts.body.measure(emptyMsg);
+        const nxui::Rect card{(kScreenW - 720.f) * 0.5f, 260.f, 720.f, 180.f};
+        draw::drawShadow(ren, card, 24.f, 0.16f);
+        ren.drawRoundedRect(card, pal.cardBg, 24.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic,
+                                {card.center().x, card.y + 62.f}, nxui::Color(0xFF6B8BFFu), 44.f);
+        ren.drawText(emptyMsg, {card.center().x - sz.x * 0.5f, card.y + 114.f},
+                     &m_fonts.body, pal.textSecondary);
+        return;
+    }
+
+    for (int offset = 2; offset >= 1; --offset) {
+        if (offset >= n) continue;
+        int idx = (m_picnicIndex + offset) % n;
+        const float w = 520.f - offset * 52.f;
+        const float h = w * 9.f / 16.f;
+        const nxui::Rect fr{560.f + offset * 175.f, 195.f + offset * 34.f, w, h};
+        draw::drawShadow(ren, fr, 22.f, 0.18f);
+        ren.drawRoundedRect(fr, nxui::Color::white(), 22.f);
+        if (const auto* tex = m_album.getTexture(idx, false)) {
+            draw::drawTextureCoverRounded(ren, tex, fr.shrunk(9.f), 14.f);
+        } else {
+            ren.drawRoundedRect(fr.shrunk(9.f), pal.cardSubtle, 14.f);
+        }
+    }
+
+    const nxui::Rect mainFrame{74.f, 128.f, 736.f, 434.f};
+    draw::drawShadow(ren, mainFrame, 24.f, 0.24f);
+    ren.drawRoundedRect(mainFrame, nxui::Color::white(), 24.f);
+    if (const auto* tex = m_album.getTexture(m_picnicIndex, false)) {
+        draw::drawTextureCoverRounded(ren, tex, mainFrame.shrunk(11.f), 15.f);
+    } else {
+        ren.drawRoundedRect(mainFrame.shrunk(11.f), pal.cardSubtle, 15.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons,
+                                curShot.isVideo ? draw::icon::kVideocam : draw::icon::kPicnic,
+                                mainFrame.center(), pal.textMuted, 48.f);
+    }
+
+    // Playable Video Clip badge overlay on MP4 captures!
+    if (curShot.isVideo) {
+        ren.drawCircle(mainFrame.center(), 38.f, nxui::Color(0x121620CCu));
+        ren.drawRoundedRectOutline({mainFrame.center().x - 38.f, mainFrame.center().y - 38.f, 76.f, 76.f},
+                                   pal.accentMint, 38.f, 2.5f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPlay,
+                                mainFrame.center(), nxui::Color::white(), 40.f);
+        draw::drawStatPill(ren, mainFrame.x + 26.f, mainFrame.y + 26.f, 32.f,
+                           nxui::Color(0xFF4258FFu), draw::icon::kVideocam, "VIDEO  •  A Play", m_fonts);
+    }
+
+    const nxui::Rect metaPill{mainFrame.x + 56.f, mainFrame.bottom() - 44.f, 590.f, 94.f};
+    draw::drawShadow(ren, metaPill, 22.f, 0.20f);
+    ren.drawRoundedRect(metaPill, pal.cardBg, 22.f);
+
+    const nxui::Rect badgeRect{metaPill.x + 20.f, metaPill.y + 18.f, 58.f, 58.f};
+    if (gameEnt && gameEnt->iconTex && gameEnt->iconTex->valid()) {
+        draw::drawTextureCoverRounded(ren, gameEnt->iconTex.get(), badgeRect, 14.f);
+    } else {
+        ren.drawRoundedRect(badgeRect, nxui::Color(0xFF6B8BFFu), 14.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic, badgeRect.center(),
+                                nxui::Color::white(), 30.f);
+    }
+
+    ren.drawText(draw::ellipsize(gameTitle, m_fonts.heading, metaPill.width - 114.f),
+                 {badgeRect.right() + 16.f, metaPill.y + 18.f}, &m_fonts.heading, pal.textPrimary);
+    std::string dtStr = curShot.dateLabel + (curShot.timeLabel.empty() ? "" : ("   •   " + curShot.timeLabel)) +
+                        (curShot.isVideo ? "   •   A: Play   •   X: Delete" : "   •   A: Fullscreen   •   X: Delete");
+    ren.drawText(draw::ellipsize(dtStr, m_fonts.small, metaPill.width - 114.f),
+                 {badgeRect.right() + 16.f, metaPill.y + 54.f}, &m_fonts.small, pal.textSecondary);
+}
+
+void CocoonApp::renderFloatingStatusPills(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const float availW = kScreenW;
+    float pillY = 74.f;
+
+    // 1. Live USB MTP Pill
+    const auto snap = m_mtp.snapshot();
+    if (snap.active) {
+        std::string label;
+        nxui::Color badgeCol = snap.usbConnected ? pal.accentMint : pal.badgeTrophy;
+        if (snap.op == MtpTransferOp::Receive) {
+            std::string fn = snap.currentFile.empty() ? "file" : snap.currentFile;
+            if (snap.totalBytes > 0) {
+                int pct = static_cast<int>((snap.doneBytes * 100ULL) / snap.totalBytes);
+                label = "MTP Receiving " + fn + " (" + std::to_string(std::clamp(pct, 0, 100)) + "%)";
+            } else {
+                label = "MTP Receiving " + fn;
+            }
+        } else if (snap.op == MtpTransferOp::Send) {
+            label = "MTP Sending " + (snap.currentFile.empty() ? "file" : snap.currentFile);
+        } else if (snap.usbConnected) {
+            label = "USB MTP Connected";
+            if (snap.receivedCount > 0 || snap.sentCount > 0) {
+                label += "  •  " + std::to_string(snap.receivedCount) + " in / " + std::to_string(snap.sentCount) + " out";
+            }
+        } else {
+            label = "USB MTP Ready  •  Connect Cable";
+        }
+
+        label = draw::ellipsize(label, m_fonts.small, 390.f);
+        nxui::Vec2 sz = m_fonts.small.measure(label);
+        const float w = sz.x + 56.f;
+        const nxui::Rect pill{(availW - w) * 0.5f, pillY, w, 36.f};
+        draw::drawShadow(ren, pill, 18.f, 0.22f);
+        ren.drawRoundedRect(pill, nxui::Color(0x161B24EBu), 18.f);
+        ren.drawRoundedRectOutline(pill, badgeCol, 18.f, 1.8f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kUsb,
+                                {pill.x + 22.f, pill.center().y}, badgeCol, 18.f);
+        ren.drawText(label, {pill.x + 38.f, pill.center().y - sz.y * 0.5f - 1.f},
+                     &m_fonts.small, nxui::Color::white());
+        pillY += 44.f;
+    }
+
+    // 2. Live Bulk SteamGridDB Fetch Progress Pill
+    const auto bulk = m_sgdb.bulkStatus();
+    if (bulk.active) {
+        std::string label = "SteamGridDB " + std::to_string(bulk.done) + "/" +
+                            std::to_string(bulk.total) + "  •  " + bulk.currentTitle;
+        label = draw::ellipsize(label, m_fonts.small, 420.f);
+        nxui::Vec2 sz = m_fonts.small.measure(label);
+        const float w = sz.x + 56.f;
+        const nxui::Rect pill{(availW - w) * 0.5f, pillY, w, 36.f};
+        draw::drawShadow(ren, pill, 18.f, 0.22f);
+        ren.drawRoundedRect(pill, nxui::Color(0x161B24EBu), 18.f);
+        ren.drawRoundedRectOutline(pill, pal.badgeTime, 18.f, 1.8f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView,
+                                {pill.x + 22.f, pill.center().y}, pal.badgeTime, 18.f);
+        ren.drawText(label, {pill.x + 38.f, pill.center().y - sz.y * 0.5f - 1.f},
+                     &m_fonts.small, nxui::Color::white());
+        pillY += 44.f;
+    }
+
+    // 3. Live YouTube Music Mini Now-Playing Pill (H9: lightweight nowPlayingSummary() — zero vector copy!)
+    if (!m_musicOpen && m_ytMusic.isActive()) {
+        const auto yt = m_ytMusic.nowPlayingSummary();
+        std::string label = yt.title.empty() ? "YouTube Music" : yt.title;
+        if (!yt.artist.empty()) label += "  •  " + yt.artist;
+        if (yt.offline) label += "  •  Offline";
+        if (yt.repeatMode == YtRepeatMode::One) label += "  •  Repeat 1";
+        else if (yt.repeatMode == YtRepeatMode::All) label += "  •  Repeat All";
+        if (yt.shuffle) label += "  •  Shuffle";
+        label = draw::ellipsize(label, m_fonts.small, 430.f);
+        nxui::Vec2 sz = m_fonts.small.measure(label);
+        const float w = sz.x + 62.f;
+        const nxui::Rect pill{(availW - w) * 0.5f, pillY, w, 36.f};
+        draw::drawShadow(ren, pill, 18.f, 0.22f);
+        ren.drawRoundedRect(pill, nxui::Color(0x161B24EBu), 18.f);
+        ren.drawRoundedRectOutline(pill, nxui::Color(0xFF4258DDu), 18.f, 1.6f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
+                                {pill.x + 22.f, pill.center().y}, nxui::Color(0xFF4258FFu), 18.f);
+        ren.drawText(label, {pill.x + 38.f, pill.center().y - sz.y * 0.5f - 1.f},
+                     &m_fonts.small, nxui::Color::white());
+    }
+}
+
+void CocoonApp::renderToast(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const float alpha = std::clamp(m_toastTimer * 2.5f, 0.f, 1.f);
+    nxui::Vec2 sz = m_fonts.body.measure(m_toastMsg);
+    const float w = std::min(760.f, sz.x + 44.f);
+    const nxui::Rect r{(kScreenW - w) * 0.5f, 122.f, w, 44.f};
+
+    ren.drawRoundedRect(r, nxui::Color(0x161A22E6u).withAlpha(0.90f * alpha), 22.f);
+    ren.drawRoundedRectOutline(r, pal.accentMint.withAlpha(0.85f * alpha), 22.f, 1.5f);
+    ren.drawText(draw::ellipsize(m_toastMsg, m_fonts.body, w - 36.f),
+                 {r.center().x - std::min(sz.x, w - 36.f) * 0.5f, r.center().y - sz.y * 0.5f - 1.f},
+                 &m_fonts.body, nxui::Color::white().withAlpha(alpha));
+}
+
+} // namespace cocoon

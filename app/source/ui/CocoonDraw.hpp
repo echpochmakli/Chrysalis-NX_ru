@@ -1,0 +1,215 @@
+#pragma once
+#include "core/CocoonTheme.hpp"
+#include "services/LibraryManager.hpp"
+#include "services/SystemInfo.hpp"
+#include <nxui/core/Font.hpp>
+#include <nxui/core/Renderer.hpp>
+#include <nxui/core/Texture.hpp>
+#include <nxui/core/Types.hpp>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace cocoon {
+
+struct CocoonFonts {
+    nxui::Font title;     // 30pt Bold
+    nxui::Font heading;   // 21pt SemiBold
+    nxui::Font body;      // 16pt Medium
+    nxui::Font small;     // 13pt SemiBold
+    nxui::Font micro;     // 11pt Bold
+    nxui::Font icons;     // 26pt MaterialIcons
+    nxui::Font swGlyphs;  // 22pt switch_icons
+};
+
+namespace draw {
+
+// Verified Material Icons codepoints
+namespace icon {
+    constexpr uint32_t kHome        = 0xE88A;
+    constexpr uint32_t kApps        = 0xE5C3;
+    constexpr uint32_t kGridView    = 0xE8F0;
+    constexpr uint32_t kHeroView    = 0xE3F4;
+    constexpr uint32_t kPicnic      = 0xE413;
+    constexpr uint32_t kClock       = 0xE8B5;
+    constexpr uint32_t kHistory     = 0xE889;
+    constexpr uint32_t kBarChart    = 0xE85C;
+    constexpr uint32_t kTrophy      = 0xEA23;
+    constexpr uint32_t kStar        = 0xE838;
+    constexpr uint32_t kInfo        = 0xE88E;
+    constexpr uint32_t kSettings    = 0xE8B8;
+    constexpr uint32_t kPalette     = 0xE40A;
+    constexpr uint32_t kFolder      = 0xE2C7;
+    constexpr uint32_t kGamepad     = 0xEA28;
+    constexpr uint32_t kRetro       = 0xE338;
+    constexpr uint32_t kWifi        = 0xE63E;
+    constexpr uint32_t kWifiOff     = 0xE648;
+    constexpr uint32_t kBattery     = 0xE1A4;
+    constexpr uint32_t kBatteryChg  = 0xE1A3;
+    constexpr uint32_t kPerson      = 0xE7FD;
+    constexpr uint32_t kCheckCircle = 0xE86C;
+    constexpr uint32_t kRefresh     = 0xE5D5;
+    constexpr uint32_t kPower       = 0xE8AC;
+    constexpr uint32_t kBrightness  = 0xE3A9;
+    constexpr uint32_t kVolume      = 0xE050;
+    constexpr uint32_t kMusic       = 0xE405;
+    constexpr uint32_t kFavorite    = 0xE87D;
+    constexpr uint32_t kCode        = 0xE86F;
+    constexpr uint32_t kBack        = 0xE5C4;
+    constexpr uint32_t kChevron     = 0xE5CC;
+    constexpr uint32_t kFullscreen  = 0xE5D0;
+    constexpr uint32_t kSun         = 0xE430;
+    constexpr uint32_t kMoon        = 0xEA46;
+    constexpr uint32_t kBlur        = 0xE3A5;
+    constexpr uint32_t kSparkle     = 0xE65F;
+    constexpr uint32_t kUsb         = 0xE1E0;
+    constexpr uint32_t kChat        = 0xE0B7;
+    constexpr uint32_t kForum       = 0xE0BF;
+    constexpr uint32_t kGroup       = 0xE7EF;
+    constexpr uint32_t kCast        = 0xE307;
+    constexpr uint32_t kSend        = 0xE163;
+    constexpr uint32_t kFilter      = 0xE152;
+    constexpr uint32_t kHeadset     = 0xE311;
+    constexpr uint32_t kRepeat      = 0xE040;
+    constexpr uint32_t kRepeatOne   = 0xE041;
+    constexpr uint32_t kDelete      = 0xE872;
+    constexpr uint32_t kBluetooth   = 0xE1A7;
+    constexpr uint32_t kSdStorage   = 0xE623;
+    constexpr uint32_t kTv          = 0xE333;
+    constexpr uint32_t kWarning     = 0xE002;
+    constexpr uint32_t kBedtime     = 0xEF44;
+    constexpr uint32_t kNfc         = 0xE1BB;
+    constexpr uint32_t kVibration   = 0xE62D;
+    constexpr uint32_t kStorage     = 0xE1DB;
+    constexpr uint32_t kTune        = 0xE429;
+    constexpr uint32_t kTouchApp    = 0xE913;
+    constexpr uint32_t kSave        = 0xE161;
+    constexpr uint32_t kAirplane    = 0xE195;
+    constexpr uint32_t kQueueMusic  = 0xE03D;
+    constexpr uint32_t kPlaylistAdd = 0xE03B;
+    constexpr uint32_t kPlaylistOk  = 0xE065;
+    constexpr uint32_t kBookmark    = 0xE866;
+    constexpr uint32_t kAdd         = 0xE145;
+    constexpr uint32_t kSearch      = 0xE8B6;
+    constexpr uint32_t kSort        = 0xE164;
+    constexpr uint32_t kShuffle     = 0xE043;
+    constexpr uint32_t kDownload    = 0xF090;
+    constexpr uint32_t kLock        = 0xE897;
+    constexpr uint32_t kPlay        = 0xE037;
+    constexpr uint32_t kPause       = 0xE034;
+    constexpr uint32_t kClose       = 0xE5CD;
+    constexpr uint32_t kEdit        = 0xE3C9;
+    constexpr uint32_t kHide        = 0xE8F5;
+    constexpr uint32_t kMoveFolder  = 0xE2CC;
+    constexpr uint32_t kCrop        = 0xE3BE;
+    constexpr uint32_t kVideocam    = 0xE04B;
+    constexpr uint32_t kGift        = 0xE8F6;
+    constexpr uint32_t kRestart     = 0xE5D5;
+    constexpr uint32_t kKey         = 0xE73C;
+    constexpr uint32_t kSpeed       = 0xE9E4;
+    constexpr uint32_t kEshop       = 0xE54C; // local_mall (Switch eShop bag)
+    constexpr uint32_t kBrowser     = 0xE80B; // public (Web Browser globe)
+}
+
+// Verified switch_icons.ttf codepoints
+namespace btn {
+    constexpr uint32_t kA     = 0xE0E0;
+    constexpr uint32_t kB     = 0xE0E1;
+    constexpr uint32_t kX     = 0xE0E2;
+    constexpr uint32_t kY     = 0xE0E3;
+    constexpr uint32_t kL     = 0xE0E4;
+    constexpr uint32_t kR     = 0xE0E5;
+    constexpr uint32_t kZL    = 0xE0E6;
+    constexpr uint32_t kZR    = 0xE0E7;
+    constexpr uint32_t kPlus  = 0xE0F1;
+    constexpr uint32_t kMinus = 0xE0F2;
+}
+
+std::string utf8(uint32_t cp);
+
+void drawGlyphCentered(nxui::Renderer& ren, nxui::Font& font, uint32_t cp,
+                       nxui::Vec2 center, const nxui::Color& color, float pxSize);
+
+std::string ellipsize(const std::string& text, nxui::Font& font, float maxWidth);
+std::vector<std::string> wrapLines(const std::string& text, nxui::Font& font, float maxWidth, int maxLines);
+
+// Soft Cocoon ambient shadow + pill surface (supports real deko3d Liquid Glass!)
+void drawShadow(nxui::Renderer& ren, const nxui::Rect& r, float radius, float alpha = 0.16f);
+void drawSurface(nxui::Renderer& ren, const nxui::Rect& r, float radius,
+                 const CocoonPalette& pal, int glassTarget = -1,
+                 const nxui::Color* overrideBg = nullptr);
+
+// Signature Cocoon glowing mint ring around focused tile
+void drawMintGlowRing(nxui::Renderer& ren, const nxui::Rect& r, float radius,
+                      float pulseTime, const CocoonPalette& pal);
+
+// Aspect-fill (cover) texture inside rounded rect (no stretching!)
+void drawTextureCoverRounded(nxui::Renderer& ren, const nxui::Texture* tex,
+                             const nxui::Rect& dest, float radius,
+                             const nxui::Color& tint = nxui::Color::white());
+
+// Aspect-fill with user HeroCrop (panX, panY, zoom) clamped safely within source bounds
+void drawTextureCoverRoundedCropped(nxui::Renderer& ren, const nxui::Texture* tex,
+                                    const nxui::Rect& dest, float radius,
+                                    const HeroCrop& crop,
+                                    const nxui::Color& tint = nxui::Color::white());
+
+// Aspect-fit (contain) texture inside bounds (for transparent game logos!)
+void drawTextureContain(nxui::Renderer& ren, const nxui::Texture* tex,
+                        const nxui::Rect& bounds, bool alignLeft,
+                        const nxui::Color& tint = nxui::Color::white());
+
+// Cocoon subtle diagonal pattern background (when no hero/wallpaper)
+void drawCocoonPatternBg(nxui::Renderer& ren, const CocoonPalette& pal, float time);
+
+// Cocoon Picnic diagonal gingham checkered background
+void drawPicnicGinghamBg(nxui::Renderer& ren, bool isDark);
+
+// Colored hero stat pill (Trophy / Playtime / Sessions / Platform) -> returns rendered width
+float drawStatPill(nxui::Renderer& ren, float x, float y, float height,
+                   const nxui::Color& bgColor, uint32_t glyphCp,
+                   const std::string& text, CocoonFonts& fonts);
+
+// Small [L] / [R] / [A] rounded button keycap badge inside pills
+float drawButtonChip(nxui::Renderer& ren, float x, float centerY,
+                     const std::string& label, const CocoonPalette& pal, CocoonFonts& fonts);
+
+// Cocoon layered tabbed folder tile
+void drawCocoonFolder(nxui::Renderer& ren, const nxui::Rect& r,
+                      const LibraryEntry& entry, bool focused, float pulseTime,
+                      const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget = -1);
+
+// Cocoon squircle game tile
+void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
+                        const LibraryEntry& entry, bool focused, float pulseTime,
+                        const CocoonPalette& pal, CocoonFonts& fonts,
+                        bool isFavorite, int glassTarget = -1,
+                        bool isPlaying = false, bool showGiftWrap = false);
+
+// Floating Top-Left [L] Profile + Live Discord Social Pill & Top-Right [R] Status Pill
+void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
+                        const std::string& profileName, const nxui::Texture* avatar,
+                        int totalGames, int raPoints,
+                        const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget = -1,
+                        bool discordOnline = false, int friendsOnline = 0, int unreadDms = 0,
+                        bool showSocTemp = false);
+
+// Centered Floating Bottom Dock Pill (8 authentic Nintendo 3DS icon pods)
+struct DockIconSet {
+    // 0=Home, 1=Grid, 2=Hero, 3=Picnic/Camera, 4=Activity, 5=Trophy, 6=Theme, 7=Settings, 8=YouTube Music (3DS Sound)
+    std::unique_ptr<nxui::Texture> tex[9];
+};
+struct DockLayout {
+    nxui::Rect pillRect;
+    nxui::Rect itemRects[8];
+};
+DockLayout computeDockLayout(float screenW, float screenH);
+void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
+                    int focusedIdx, bool dockFocused,
+                    HomeLayoutMode layoutMode, VisualMode visualMode,
+                    const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget = -1,
+                    const DockIconSet* dockIcons = nullptr);
+
+} // namespace draw
+} // namespace cocoon

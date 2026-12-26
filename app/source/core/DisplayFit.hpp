@@ -1,0 +1,16 @@
+#pragma once
+#include <cstdint>
+
+namespace cocoon::display {
+
+bool applyScreenFit(int operationMode = -1);
+bool notifyOmmTvSettingsChanged();
+bool readTvUnderscan(uint32_t& outUnderscan);
+bool setTvUnderscanAndApply(uint32_t underscan);
+
+// Set true by CocoonApp::onDestroy() if Discord background threads were still
+// lingering on exit so main() skips curl_global_cleanup()/socketExit() (C5 fix).
+void setLingeringNetworkThreads(bool lingering);
+bool hasLingeringNetworkThreads();
+
+} // namespace cocoon::display

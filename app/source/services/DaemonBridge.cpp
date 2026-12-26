@@ -1,0 +1,277 @@
+#include "services/DaemonBridge.hpp"
+#include <switchu/smi_helpers.hpp>
+#include <cstring>
+
+namespace cocoon {
+
+void DaemonBridge::initialize() {
+    if (m_initialized) return;
+    m_initialized = true;
+#ifdef COCOON_QLAUNCH
+    // Pop startup InData #1: LibAppletArgs (args.LaVersion carries MenuStartMode!)
+    {
+        AppletStorage st{};
+        if (R_SUCCEEDED(appletPopInData(&st))) {
+            s64 sz = 0;
+            appletStorageGetSize(&st, &sz);
+            if (sz >= static_cast<s64>(sizeof(LibAppletArgs))) {
+                LibAppletArgs args{};
+                if (R_SUCCEEDED(appletStorageRead(&st, 0, &args, sizeof(args)))) {
+                    m_startMode = static_cast<switchu::smi::MenuStartMode>(args.LaVersion);
+                }
+            } else if (sz >= static_cast<s64>(sizeof(uint32_t))) {
+                uint32_t mode = 0;
+                if (R_SUCCEEDED(appletStorageRead(&st, 0, &mode, sizeof(mode)))) {
+                    m_startMode = static_cast<switchu::smi::MenuStartMode>(mode);
+                }
+            }
+            appletStorageClose(&st);
+        }
+    }
+    // Pop startup InData #2: SystemStatus (56 bytes)
+    {
+        AppletStorage st{};
+        if (R_SUCCEEDED(appletPopInData(&st))) {
+            s64 sz = 0;
+            appletStorageGetSize(&st, &sz);
+            if (sz >= static_cast<s64>(sizeof(switchu::smi::SystemStatus))) {
+                switchu::smi::SystemStatus status{};
+                if (R_SUCCEEDED(appletStorageRead(&st, 0, &status, sizeof(status)))) {
+                    m_suspendedAppId = status.app_running ? status.suspended_app_id : 0;
+                    m_lockWake       = (status.lock_wake != 0) ||
+                                       (m_startMode == switchu::smi::MenuStartMode::LockScreen);
+                    m_parentalLock   = (status.parental_lock != 0);
+                    m_lastFailure    = status.last_failure;
+                }
+            }
+            appletStorageClose(&st);
+        }
+    }
+    // Pop startup InData #3: MenuTimeSeed (16 bytes)
+    {
+        AppletStorage st{};
+        if (R_SUCCEEDED(appletPopInData(&st))) {
+            s64 sz = 0;
+            appletStorageGetSize(&st, &sz);
+            if (sz >= static_cast<s64>(sizeof(switchu::smi::MenuTimeSeed))) {
+                appletStorageRead(&st, 0, &m_timeSeed, sizeof(m_timeSeed));
+            }
+            appletStorageClose(&st);
+        }
+    }
+#endif
+}
+
+bool DaemonBridge::sendRawCommand(uint32_t msgId, const void* payload, size_t payloadSize) {
+#ifdef COCOON_QLAUNCH
+    switchu::smi::StorageWriter w(static_cast<switchu::smi::SystemMessage>(msgId));
+    if (payload && payloadSize > 0) {
+        w.pushBytes(payload, payloadSize);
+    }
+    AppletStorage st{};
+    if (R_FAILED(w.createStorage(st))) return false;
+    Result rc = appletPushInteractiveOutData(&st);
+    if (R_FAILED(rc)) {
+        appletStorageClose(&st);
+        return false;
+    }
+    return true;
+#else
+    (void)msgId; (void)payload; (void)payloadSize;
+    return false;
+#endif
+}
+
+void DaemonBridge::notifyMenuReady() {
+    if (m_readySent) return;
+    m_readySent = true;
+    sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::MenuReady));
+}
+
+void DaemonBridge::notifyMenuClosing() {
+    sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::MenuClosing));
+}
+
+void DaemonBridge::setLockScreenConfig(bool enabled, uint8_t powerButtonMode) {
+    switchu::smi::LockScreenArgs args{};
+    args.enabled = enabled ? 1 : 0;
+    args.power_button = powerButtonMode;
+    sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::SetLockScreen),
+                   &args, sizeof(args));
+}
+
+std::vector<switchu::smi::DaemonNotification> DaemonBridge::pollNotifications() {
+    std::vector<switchu::smi::DaemonNotification> out;
+#ifdef COCOON_QLAUNCH
+    for (int i = 0; i < 16; ++i) {
+        AppletStorage st{};
+        if (R_FAILED(appletPopInteractiveInData(&st))) break;
+        s64 sz = 0;
+        appletStorageGetSize(&st, &sz);
+        if (sz >= static_cast<s64>(sizeof(switchu::smi::DaemonNotification))) {
+            switchu::smi::DaemonNotification notif{};
+            if (R_SUCCEEDED(appletStorageRead(&st, 0, &notif, sizeof(notif))) &&
+                notif.magic == switchu::smi::kNotifyMagic) {
+                if (notif.msg == switchu::smi::MenuMessage::ApplicationSuspended) {
+                    m_suspendedAppId = notif.app_id;
+                } else if (notif.msg == switchu::smi::MenuMessage::ApplicationExited) {
+                    if (m_suspendedAppId == notif.app_id || notif.app_id == 0)
+                        m_suspendedAppId = 0;
+                }
+                out.push_back(notif);
+            }
+        }
+        appletStorageClose(&st);
+    }
+#endif
+    return out;
+}
+
+bool DaemonBridge::launchApplication(uint64_t titleId, const AccountUid& uid) {
+    switchu::smi::LaunchAppArgs args{};
+    args.title_id = titleId;
+    std::memcpy(args.user_uid, &uid, sizeof(args.user_uid));
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchApplication),
+                          &args, sizeof(args));
+}
+
+bool DaemonBridge::resumeApplication() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::ResumeApplication));
+}
+
+bool DaemonBridge::terminateApplication(bool fastClose) {
+    switchu::smi::TerminateApplicationArgs args{};
+    args.fast_close = fastClose ? 1 : 0;
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::TerminateApplication),
+                          &args, sizeof(args));
+}
+
+bool DaemonBridge::launchHomebrewNro(const std::string& nroPath) {
+    switchu::smi::LaunchHomebrewArgs args{};
+    std::snprintf(args.path, sizeof(args.path), "%s", nroPath.c_str());
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchHomebrewNro),
+                          &args, sizeof(args));
+}
+
+bool DaemonBridge::launchHomebrewFullRam(const std::string& nroPath) {
+    const std::string target = nroPath.empty() ? "sdmc:/hbmenu.nro" : nroPath;
+    return launchHomebrewWithArgs(target, "\"" + target + "\"", true);
+}
+
+bool DaemonBridge::launchHomebrewWithArgs(const std::string& nroPath, const std::string& argv, bool fullRam, bool use39Bit) {
+    LaunchHomebrewWithArgsPayload p{};
+    std::snprintf(p.path, sizeof(p.path), "%s", nroPath.c_str());
+    std::snprintf(p.argv, sizeof(p.argv), "%s", argv.c_str());
+    p.full_ram = fullRam ? (use39Bit ? 2 : 1) : 0;
+    return sendRawCommand(kCocoonCmdLaunchHomebrewWithArgs, &p, sizeof(p));
+}
+
+bool DaemonBridge::launchNetConnect() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchNetConnect));
+}
+
+bool DaemonBridge::launchControllers() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchControllers));
+}
+
+bool DaemonBridge::launchControllerRemapping() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchControllerRemapping));
+}
+
+bool DaemonBridge::launchNativeAlbum() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchNativeAlbum));
+}
+
+bool DaemonBridge::launchMiiEditor() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchMiiEditor));
+}
+
+bool DaemonBridge::launchUserPage(const AccountUid& uid) {
+    switchu::smi::UserArgs args{};
+    std::memcpy(args.user_uid, &uid, sizeof(args.user_uid));
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchUserPage),
+                          &args, sizeof(args));
+}
+
+bool DaemonBridge::launchUserCreator() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::LaunchUserCreator));
+}
+
+bool DaemonBridge::launchShop(const AccountUid& uid) {
+#ifdef COCOON_QLAUNCH
+    switchu::smi::UserArgs args{};
+    std::memcpy(args.user_uid, &uid, sizeof(args.user_uid));
+    return sendRawCommand(kCocoonCmdLaunchShop, &args, sizeof(args));
+#else
+    const AppletType at = appletGetAppletType();
+    if (at != AppletType_Application && at != AppletType_SystemApplication) return false;
+    WebCommonConfig cfg{};
+    Result rc = webPageCreate(&cfg, "https://bugyo.hac.lp1.eshop.nintendo.net/ashigaru/");
+    if (R_FAILED(rc)) return false;
+    if (accountUidIsValid(&uid)) webConfigSetUid(&cfg, uid);
+    WebArgHeader hdr{};
+    std::memcpy(&hdr, cfg.arg.data, sizeof(hdr));
+    hdr.shimKind = WebShimKind_Shop;
+    std::memcpy(cfg.arg.data, &hdr, sizeof(hdr));
+    cfg.appletid = AppletId_LibraryAppletShop;
+    return R_SUCCEEDED(webConfigShow(&cfg, nullptr));
+#endif
+}
+
+bool DaemonBridge::launchWebBrowser(const std::string& url) {
+    const std::string target = url.empty() ? "https://www.google.com" : url;
+#ifdef COCOON_QLAUNCH
+    LaunchWebBrowserPayload p{};
+    std::snprintf(p.url, sizeof(p.url), "%s", target.c_str());
+    return sendRawCommand(kCocoonCmdLaunchWebBrowser, &p, sizeof(p));
+#else
+    WebWifiConfig cfg{};
+    webWifiCreate(&cfg, nullptr, target.c_str(), Uuid{}, 0);
+    WebWifiReturnValue out{};
+    return R_SUCCEEDED(webWifiShow(&cfg, &out));
+#endif
+}
+
+bool DaemonBridge::setBrightness(float b) {
+    switchu::smi::BrightnessArgs args{};
+    args.brightness = b;
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::SetBrightness),
+                          &args, sizeof(args));
+}
+
+bool DaemonBridge::setBluetoothAudioDiscovering(bool enable) {
+    return sendRawCommand(static_cast<uint32_t>(
+        enable ? switchu::smi::SystemMessage::StartAudioDiscovery
+               : switchu::smi::SystemMessage::StopAudioDiscovery));
+}
+
+bool DaemonBridge::setManualDateTime(uint32_t year, uint32_t month, uint32_t day,
+                                     uint32_t hour, uint32_t minute) {
+    switchu::smi::ManualDateTimeArgs args{year, month, day, hour, minute};
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::SetManualDateTime),
+                          &args, sizeof(args));
+}
+
+bool DaemonBridge::setPosixNetworkTime(uint64_t posixUtc) {
+    switchu::smi::PosixTimeArgs args{posixUtc};
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::SetPosixNetworkTime),
+                          &args, sizeof(args));
+}
+
+bool DaemonBridge::enterSleep() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::EnterSleep));
+}
+
+bool DaemonBridge::shutdownConsole() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::Shutdown));
+}
+
+bool DaemonBridge::rebootConsole() {
+    return sendRawCommand(static_cast<uint32_t>(switchu::smi::SystemMessage::Reboot));
+}
+
+bool DaemonBridge::rebootToHekate() {
+    return sendRawCommand(kCocoonCmdRebootToHekate);
+}
+
+} // namespace cocoon

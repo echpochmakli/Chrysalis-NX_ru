@@ -1,0 +1,1638 @@
+#include "ui/CocoonApp.hpp"
+#include "third_party/qrcodegen.hpp"
+#include <nxui/Application.hpp>
+#include <nxui/core/Input.hpp>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace cocoon {
+
+namespace {
+constexpr float kScreenW = 1280.f;
+constexpr float kScreenH = 720.f;
+
+constexpr const char* kQuickReplies[5] = {
+    "On Switch rn!",
+    "Hop on!",
+    "Be right there!",
+    "GG!",
+    "One sec!"
+};
+
+std::string normSearch(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c)) out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+nxui::Color statusColor(const std::string& st, const CocoonPalette& pal) {
+    if (st == "online") return pal.accentMint;
+    if (st == "dnd")    return nxui::Color(0xF25C68FFu);
+    if (st == "idle")   return nxui::Color(0xF6B338FFu);
+    return pal.textMuted;
+}
+
+// UTF-8 safe single-character initial (H5 fix: never slices multi-byte characters mid-codepoint!)
+std::string utf8Initial(const std::string& s) {
+    if (s.empty()) return "?";
+    const unsigned char c = static_cast<unsigned char>(s[0]);
+    size_t len = 1;
+    if ((c & 0xE0u) == 0xC0u) len = 2;
+    else if ((c & 0xF0u) == 0xE0u) len = 3;
+    else if ((c & 0xF8u) == 0xF0u) len = 4;
+    if (len > s.size()) len = 1;
+    return s.substr(0, len);
+}
+
+// Native Cocoon On-Screen Keyboard layout (zero Horizon swkbdShow!)
+struct KbdRowSpec {
+    const char* keys[10];
+    int count;
+};
+
+const KbdRowSpec* kbdRowsFor(bool shift, bool symbols) {
+    static constexpr KbdRowSpec kLower[4] = {
+        {{"q","w","e","r","t","y","u","i","o","p"}, 10},
+        {{"a","s","d","f","g","h","j","k","l","'"}, 10},
+        {{"SHF","z","x","c","v","b","n","m",",","."}, 10},
+        {{"123","SPACE","BACK","SEND","","","","","",""}, 4}
+    };
+    static constexpr KbdRowSpec kUpper[4] = {
+        {{"Q","W","E","R","T","Y","U","I","O","P"}, 10},
+        {{"A","S","D","F","G","H","J","K","L","\""}, 10},
+        {{"SHF","Z","X","C","V","B","N","M","!","?"}, 10},
+        {{"123","SPACE","BACK","SEND","","","","","",""}, 4}
+    };
+    static constexpr KbdRowSpec kSym[4] = {
+        {{"1","2","3","4","5","6","7","8","9","0"}, 10},
+        {{"@","#","$","%","&","-","+","(",")","/"}, 10},
+        {{"ABC","*","\"",":",";","!","?","_","=","~"}, 10},
+        {{"ABC","SPACE","BACK","SEND","","","","","",""}, 4}
+    };
+    if (symbols) return kSym;
+    return shift ? kUpper : kLower;
+}
+
+} // namespace
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+const LibraryEntry* CocoonApp::findLibraryEntryMatchingActivity(const std::string& activity) const {
+    if (activity.size() < 3) return nullptr;
+    const std::string na = normSearch(activity);
+    if (na.size() < 3) return nullptr;
+    for (const auto& up : m_lib.allItems()) {
+        if (!up || up->kind == EntryKind::Folder) continue;
+        const std::string nt = normSearch(up->title);
+        if (nt.size() < 3) continue;
+        if (nt == na || (na.size() >= 5 && nt.find(na) != std::string::npos) ||
+            (nt.size() >= 5 && na.find(nt) != std::string::npos)) {
+            return up.get();
+        }
+    }
+    return nullptr;
+}
+
+void CocoonApp::refreshSocialCaches() {
+    const bool dcReady = (m_discord.state() == DiscordService::State::Ready);
+    const uint64_t ver = m_discord.version();
+    if (!dcReady) {
+        if (!m_cachedSocialFriends.empty() || !m_cachedSocialServers.empty() || !m_cachedChatLines.empty()) {
+            m_cachedSocialFriends.clear();
+            m_cachedFriendPlayingEnt.clear();
+            m_cachedSocialServers.clear();
+            m_cachedSocialChannels.clear();
+            m_cachedChatLines.clear();
+            m_cachedSocialUiVer = ~0ULL;
+        }
+        return;
+    }
+
+    if (ver != m_cachedSocialUiVer) {
+        m_cachedSocialUiVer = ver;
+        m_cachedSocialFriends = m_discord.socialList(50);
+        m_cachedFriendPlayingEnt.resize(m_cachedSocialFriends.size(), nullptr);
+        for (size_t i = 0; i < m_cachedSocialFriends.size(); ++i) {
+            m_cachedFriendPlayingEnt[i] = !m_cachedSocialFriends[i].activity.empty()
+                ? findLibraryEntryMatchingActivity(m_cachedSocialFriends[i].activity) : nullptr;
+        }
+        m_cachedSocialServers = m_discord.servers();
+        if (m_selectedGuildId != 0) {
+            m_cachedSocialGuildId = m_selectedGuildId;
+            m_cachedSocialChannels = m_discord.channels(m_selectedGuildId);
+        } else {
+            m_cachedSocialGuildId = 0;
+            m_cachedSocialChannels.clear();
+        }
+        if (m_activeChannelId != 0) {
+            m_cachedChatLinesChan = m_activeChannelId;
+            m_cachedChatLines = m_discord.lines(m_activeChannelId, 40);
+        } else {
+            m_cachedChatLinesChan = 0;
+            m_cachedChatLines.clear();
+        }
+        return;
+    }
+
+    if (m_selectedGuildId != m_cachedSocialGuildId) {
+        m_cachedSocialGuildId = m_selectedGuildId;
+        m_cachedSocialChannels = (m_selectedGuildId != 0) ? m_discord.channels(m_selectedGuildId)
+                                                          : std::vector<DiscordService::ChannelRow>{};
+    }
+    if (m_activeChannelId != m_cachedChatLinesChan) {
+        m_cachedChatLinesChan = m_activeChannelId;
+        m_cachedChatLines = (m_activeChannelId != 0) ? m_discord.lines(m_activeChannelId, 40)
+                                                     : std::vector<DiscordService::Line>{};
+    }
+}
+
+void CocoonApp::openSocialDrawer(bool jumpToAlert) {
+    m_socialOpen = true;
+    m_socialQrModal = false;
+    m_quickReplyOpen = false;
+    m_social.refreshNow();
+    if (!m_discord.started()) {
+        m_discord.activate();
+    }
+    refreshSocialCaches();
+    if (jumpToAlert && m_discordAlert.channelId != 0) {
+        m_discordAlertTimer = 0.f;
+        m_socialTab = (m_discordAlert.guildId != 0) ? 1 : 0;
+        openDiscordChat(m_discordAlert.channelId,
+                        m_discordAlert.chat.empty() ? m_discordAlert.title : m_discordAlert.chat,
+                        m_discordAlert.chatAvatar.empty() ? m_discordAlert.avatarUrl : m_discordAlert.chatAvatar,
+                        m_discordAlert.guildId != 0 ? "Server Channel" : "Direct Message");
+        m_audio.play(SoundId::OpenModal);
+        return;
+    }
+    m_audio.play(SoundId::OpenModal);
+}
+
+void CocoonApp::openDiscordChat(Snowflake channelId, const std::string& title,
+                                const std::string& avatarUrl, const std::string& subtitle) {
+    if (!channelId) return;
+    m_activeChannelId = channelId;
+    m_activeChatTitle = title;
+    m_activeChatAvatar = avatarUrl;
+    m_activeChatSubtitle = subtitle;
+    m_chatOpen = true;
+    m_socialFocus = 1;
+    m_chatScrollLines = 0;
+    m_quickReplyOpen = false;
+    m_discord.openChannel(channelId);
+}
+
+void CocoonApp::openKeyboard(const std::string& prompt,
+                             std::function<void(const std::string&)> onSubmit,
+                             bool allowEmpty) {
+    m_kbdOpen = true;
+    m_kbdPrompt = prompt;
+    m_kbdText.clear();
+    m_kbdOnSubmit = std::move(onSubmit);
+    m_kbdAllowEmpty = allowEmpty;
+    m_kbdRow = 0;
+    m_kbdCol = 0;
+    m_kbdShift = false;
+    m_kbdSymbols = false;
+    m_audio.play(SoundId::OpenModal);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Input: [L] Social & Live Discord Drawer + Right-Side Chat Card
+// ─────────────────────────────────────────────────────────────────────────────
+
+void CocoonApp::handleSocialInput(const NavDirs& nav, float dt) {
+    (void)dt;
+    auto& in = app().input();
+
+    // Quick-Reply strip modal inside chat
+    if (m_quickReplyOpen) {
+        if (in.isDown(nxui::Button::B) || in.isDown(nxui::Button::X)) {
+            m_quickReplyOpen = false;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (nav.left && m_quickReplyCursor > 0) { --m_quickReplyCursor; m_audio.play(SoundId::Move); }
+        else if (nav.right && m_quickReplyCursor < 4) { ++m_quickReplyCursor; m_audio.play(SoundId::Move); }
+        if (in.isDown(nxui::Button::A) && m_activeChannelId != 0) {
+            m_discord.send(m_activeChannelId, kQuickReplies[m_quickReplyCursor]);
+            m_quickReplyOpen = false;
+            m_chatScrollLines = 0;
+            m_audio.play(SoundId::Select);
+            return;
+        }
+        if (in.touchUp() && in.touchDuration() < 0.35f) {
+            const float tx = in.touchX(), ty = in.touchY();
+            if (ty >= 566.f && ty <= 616.f && tx >= 514.f && tx <= 1246.f) {
+                int idx = std::clamp(static_cast<int>((tx - 514.f) / ((1246.f - 514.f) / 5.f)), 0, 4);
+                m_discord.send(m_activeChannelId, kQuickReplies[idx]);
+                m_quickReplyOpen = false;
+                m_chatScrollLines = 0;
+                m_audio.play(SoundId::Select);
+            } else {
+                m_quickReplyOpen = false;
+                m_audio.play(SoundId::Back);
+            }
+        }
+        return;
+    }
+
+    // Account / Multi-Account Switcher / QR & Token Login modal inside left drawer
+    if (m_socialQrModal) {
+        const auto& accs = m_discord.accounts();
+        const int accN = static_cast<int>(accs.size());
+        if (in.isDown(nxui::Button::B)) {
+            if (m_discord.state() == DiscordService::State::QrLogin)
+                m_discord.cancelQrLogin();
+            m_socialQrModal = false;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (accN > 0 && m_discord.state() != DiscordService::State::QrLogin) {
+            m_socialAccCursor = std::clamp(m_socialAccCursor, 0, accN - 1);
+            if (nav.up && m_socialAccCursor > 0) { --m_socialAccCursor; m_audio.play(SoundId::Move); return; }
+            if (nav.down && m_socialAccCursor + 1 < accN) { ++m_socialAccCursor; m_audio.play(SoundId::Move); return; }
+        }
+        if (in.isDown(nxui::Button::A)) {
+            if (m_discord.state() != DiscordService::State::QrLogin) {
+                if (accN > 1 && m_socialAccCursor >= 0 && m_socialAccCursor < accN &&
+                    accs[m_socialAccCursor].id != m_discord.currentAccount()) {
+                    std::string switchName = accs[m_socialAccCursor].name();
+                    m_discord.switchAccount(accs[m_socialAccCursor].id);
+                    m_chatOpen = false;
+                    m_activeChannelId = 0;
+                    m_socialQrModal = false;
+                    showToast("Switched Discord account to " + switchName, 2.2f);
+                    m_audio.play(SoundId::Select);
+                } else {
+                    m_discord.startQrLogin();
+                    m_audio.play(SoundId::Select);
+                }
+            }
+            return;
+        }
+        if (in.isDown(nxui::Button::Y)) {
+            m_discord.startQrLogin();
+            m_audio.play(SoundId::Select);
+            return;
+        }
+        if (in.isDown(nxui::Button::X)) {
+            // Token Sign-In using native Cocoon On-Screen Keyboard (Tier B!)
+            m_socialQrModal = false;
+            openKeyboard("Enter Discord User Session Token...", [this](const std::string& tok) {
+                m_discord.signInWithUserToken(tok);
+                showToast("Signing in with Discord token...", 2.4f);
+            });
+            return;
+        }
+        if (in.isDown(nxui::Button::R)) {
+            m_discord.retry();
+            m_socialQrModal = false;
+            m_audio.play(SoundId::Select);
+            return;
+        }
+        if (in.isDown(nxui::Button::Minus)) {
+            m_discord.signOut();
+            m_chatOpen = false;
+            m_activeChannelId = 0;
+            showToast("Signed out of Discord", 2.0f);
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        return;
+    }
+
+    // Global [L] closes the entire drawer cleanly
+    if (in.isDown(nxui::Button::L)) {
+        m_socialOpen = false;
+        m_audio.play(SoundId::Back);
+        return;
+    }
+
+    // [-] opens Quick Switch Main User Profile Picker right over the [L] drawer!
+    if (in.isDown(nxui::Button::Minus)) {
+        openAccountPickerForSwitch();
+        return;
+    }
+
+    // [Y] opens Account / QR Code Login view (matches the circular filter/account button on right!)
+    if (in.isDown(nxui::Button::Y)) {
+        m_socialQrModal = true;
+        if (m_discord.state() == DiscordService::State::SignedOut ||
+            m_discord.state() == DiscordService::State::Failed) {
+            m_discord.startQrLogin();
+        }
+        m_audio.play(SoundId::OpenModal);
+        return;
+    }
+
+    refreshSocialCaches();
+
+    // Helper: pick next/prev non-category channel index in a server (M6 fix!)
+    auto nextNonCategory = [&](int start, int step) -> int {
+        const int n = static_cast<int>(m_cachedSocialChannels.size());
+        int idx = start;
+        while (idx >= 0 && idx < n) {
+            if (!m_cachedSocialChannels[idx].category) return idx;
+            idx += step;
+        }
+        return -1;
+    };
+
+    // Touch handling across both Left Cocoon Rail and Right Chat Card
+    if (in.touchUp() && in.touchDuration() < 0.35f) {
+        const float tx = in.touchX(), ty = in.touchY();
+        // Tap outside both cards -> close
+        if ((!m_chatOpen && tx > 492.f) || tx > 1268.f) {
+            m_socialOpen = false;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        // Tap Switch Profile pill in top-right header of [L] drawer -> Switch Main Profile!
+        if (m_socialSwitchUserRect.width > 0.f && m_socialSwitchUserRect.expanded(4.f).contains(tx, ty)) {
+            openAccountPickerForSwitch();
+            return;
+        }
+        // Tap inside Right Chat Card
+        if (m_chatOpen && tx >= 496.f) {
+            m_socialFocus = 1;
+            if (ty >= 624.f && ty <= 694.f) {
+                if (!m_discord.canSend(m_activeChannelId)) {
+                    showToast("Read-only channel (no permission to send)", 2.0f);
+                    m_audio.play(SoundId::Back);
+                    return;
+                }
+                if (tx >= 1110.f) {
+                    m_quickReplyOpen = true;
+                    m_quickReplyCursor = 0;
+                    m_audio.play(SoundId::Tab);
+                } else {
+                    openKeyboard("Message " + m_activeChatTitle);
+                }
+                return;
+            }
+            if (ty <= 78.f && tx >= 1150.f) {
+                m_chatOpen = false;
+                m_socialFocus = 0;
+                m_audio.play(SoundId::Back);
+                return;
+            }
+            return;
+        }
+        // Tap inside Left Drawer: Pill Tab Bar + Circular [Y] Account Button
+        const bool hasAvStrip = !m_cachedSocialFriends.empty();
+        const float barY = hasAvStrip ? 156.f : 98.f;
+        if (ty >= barY - 6.f && ty <= barY + 50.f && tx >= 24.f && tx <= 478.f) {
+            if (tx >= 420.f) {
+                m_socialQrModal = true;
+                if (m_discord.state() == DiscordService::State::SignedOut) m_discord.startQrLogin();
+                m_audio.play(SoundId::OpenModal);
+                return;
+            }
+            int tappedTab = std::clamp(static_cast<int>((tx - 32.f) / 128.f), 0, 2);
+            if (tappedTab != m_socialTab) {
+                m_socialTab = tappedTab;
+                m_socialCursor = 0;
+                m_selectedGuildId = 0;
+                m_socialFocus = 0;
+                m_audio.play(SoundId::Tab);
+            }
+            return;
+        }
+        // Tap a friend / server / channel row inside Left List Box (M6 fix!)
+        const float listTop = barY + 58.f;
+        const float listBottom = kScreenH - 54.f;
+        if (tx >= 34.f && tx <= 464.f && ty >= listTop && ty <= listBottom) {
+            m_socialFocus = 0;
+            if (m_socialTab == 0 && !m_cachedSocialFriends.empty()) {
+                constexpr float rowH = 68.f;
+                const int maxVis = std::max(1, static_cast<int>((listBottom - listTop) / rowH));
+                const int startIdx = std::clamp(m_socialCursor - maxVis + 2, 0,
+                                                std::max(0, static_cast<int>(m_cachedSocialFriends.size()) - maxVis));
+                int idx = startIdx + static_cast<int>((ty - listTop - 6.f) / rowH);
+                if (idx >= 0 && idx < static_cast<int>(m_cachedSocialFriends.size())) {
+                    m_socialCursor = idx;
+                    const auto& item = m_cachedSocialFriends[idx];
+                    std::string sub = !item.activity.empty()
+                        ? (item.activityIsGame ? ("Playing " + item.activity) : item.activity)
+                        : (item.members > 0 ? (std::to_string(item.members) + " members")
+                        : (item.status.empty() ? "Offline" : item.status));
+                    if (item.channelId != 0) openDiscordChat(item.channelId, item.name, item.avatarUrl, sub);
+                    else if (item.recipientId != 0) {
+                        std::string nm = item.name, av = item.avatarUrl;
+                        m_discord.openDmWithUser(item.recipientId, [this, nm, av, sub](Snowflake cid) {
+                            if (!m_socialOpen) return;
+                            openDiscordChat(cid, nm, av, sub);
+                        });
+                    }
+                    m_audio.play(SoundId::Select);
+                }
+                return;
+            } else if (m_socialTab == 1) {
+                if (m_selectedGuildId == 0 && !m_cachedSocialServers.empty()) {
+                    constexpr float rowH = 58.f;
+                    const int maxVis = std::max(1, static_cast<int>((listBottom - listTop) / rowH));
+                    const int startIdx = std::clamp(m_socialCursor - maxVis + 2, 0,
+                                                    std::max(0, static_cast<int>(m_cachedSocialServers.size()) - maxVis));
+                    int idx = startIdx + static_cast<int>((ty - listTop - 6.f) / rowH);
+                    if (idx >= 0 && idx < static_cast<int>(m_cachedSocialServers.size())) {
+                        m_selectedGuildId = m_cachedSocialServers[idx].id;
+                        m_selectedGuildName = m_cachedSocialServers[idx].name;
+                        refreshSocialCaches();
+                        int firstCh = nextNonCategory(0, 1);
+                        m_socialCursor = (firstCh >= 0) ? firstCh : 0;
+                        m_audio.play(SoundId::Folder);
+                    }
+                    return;
+                } else if (m_selectedGuildId != 0) {
+                    if (ty <= listTop + 46.f) {
+                        m_selectedGuildId = 0;
+                        m_selectedGuildName.clear();
+                        m_socialCursor = 0;
+                        m_audio.play(SoundId::Back);
+                        return;
+                    }
+                    constexpr float rowH = 42.f;
+                    const float bodyTop = listTop + 50.f;
+                    const int maxVis = std::max(1, static_cast<int>((listBottom - bodyTop) / rowH));
+                    const int startIdx = std::clamp(m_socialCursor - maxVis + 2, 0,
+                                                    std::max(0, static_cast<int>(m_cachedSocialChannels.size()) - maxVis));
+                    int idx = startIdx + static_cast<int>((ty - bodyTop) / rowH);
+                    if (idx >= 0 && idx < static_cast<int>(m_cachedSocialChannels.size())) {
+                        const auto& ch = m_cachedSocialChannels[idx];
+                        if (!ch.category) {
+                            m_socialCursor = idx;
+                            if (ch.voice) {
+                                showToast("Voice channels aren't supported on Switch", 2.0f);
+                                m_audio.play(SoundId::Back);
+                            } else {
+                                openDiscordChat(ch.id, "#" + ch.name, "", m_selectedGuildName);
+                                m_audio.play(SoundId::Select);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // ── Focus 1: Right-Side Live Discord Chat Card ───────────────────────────
+    if (m_chatOpen && m_socialFocus == 1) {
+        if (in.isDown(nxui::Button::B) || nav.left) {
+            m_socialFocus = 0;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (nav.up) {
+            m_chatScrollLines = std::min(m_chatScrollLines + 3, std::max(0, m_chatMaxScrollLines));
+            m_audio.play(SoundId::Move);
+            return;
+        }
+        if (nav.down) {
+            m_chatScrollLines = std::max(m_chatScrollLines - 3, 0);
+            m_audio.play(SoundId::Move);
+            return;
+        }
+        if (in.isDown(nxui::Button::A)) {
+            if (!m_discord.canSend(m_activeChannelId)) {
+                showToast("Read-only channel (no permission to send)", 2.0f);
+                m_audio.play(SoundId::Back);
+                return;
+            }
+            openKeyboard("Message " + m_activeChatTitle);
+            return;
+        }
+        if (in.isDown(nxui::Button::X)) {
+            if (!m_discord.canSend(m_activeChannelId)) {
+                showToast("Read-only channel (no permission to send)", 2.0f);
+                m_audio.play(SoundId::Back);
+                return;
+            }
+            m_quickReplyOpen = true;
+            m_quickReplyCursor = 0;
+            m_audio.play(SoundId::Tab);
+            return;
+        }
+        return;
+    }
+
+    // ── Focus 0: Left Cocoon Social Rail ─────────────────────────────────────
+    if (in.isDown(nxui::Button::B)) {
+        if (m_socialTab == 1 && m_selectedGuildId != 0) {
+            m_selectedGuildId = 0;
+            m_selectedGuildName.clear();
+            m_socialCursor = 0;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (m_chatOpen) {
+            m_chatOpen = false;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        m_socialOpen = false;
+        m_audio.play(SoundId::Back);
+        return;
+    }
+
+    if (in.isDown(nxui::Button::ZL) || (nav.left && !m_chatOpen)) {
+        m_socialTab = (m_socialTab + 2) % 3;
+        m_socialCursor = 0;
+        m_selectedGuildId = 0;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (in.isDown(nxui::Button::ZR)) {
+        m_socialTab = (m_socialTab + 1) % 3;
+        m_socialCursor = 0;
+        m_selectedGuildId = 0;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (nav.right) {
+        if (m_chatOpen) {
+            m_socialFocus = 1;
+            m_audio.play(SoundId::Move);
+        } else {
+            m_socialTab = (m_socialTab + 1) % 3;
+            m_socialCursor = 0;
+            m_selectedGuildId = 0;
+            m_audio.play(SoundId::Tab);
+        }
+        return;
+    }
+
+    // Handle SignedOut / Failed quick connect right from [A]
+    const auto st = m_discord.state();
+    if (m_socialTab != 2 && (st == DiscordService::State::SignedOut || st == DiscordService::State::Failed)) {
+        if (in.isDown(nxui::Button::A)) {
+            if (st == DiscordService::State::Failed && m_discord.hasSavedAccount()) {
+                m_discord.retry();
+            } else {
+                m_socialQrModal = true;
+                m_discord.startQrLogin();
+            }
+            m_audio.play(SoundId::Select);
+        }
+        return;
+    }
+
+    if (m_socialTab == 0) {
+        // Discord Friends & DMs (uses cached list!)
+        const auto& list = m_cachedSocialFriends;
+        const int n = static_cast<int>(list.size());
+        if (n > 0) {
+            m_socialCursor = std::clamp(m_socialCursor, 0, n - 1);
+            if (nav.up && m_socialCursor > 0) { --m_socialCursor; m_audio.play(SoundId::Move); }
+            else if (nav.down && m_socialCursor + 1 < n) { ++m_socialCursor; m_audio.play(SoundId::Move); }
+
+            if (in.isDown(nxui::Button::A)) {
+                const auto& item = list[m_socialCursor];
+                std::string sub = !item.activity.empty()
+                                    ? (item.activityIsGame ? ("Playing " + item.activity) : item.activity)
+                                : (item.members > 0 ? (std::to_string(item.members) + " members")
+                                : (item.status.empty() ? "Offline" : item.status));
+                if (item.channelId != 0) {
+                    openDiscordChat(item.channelId, item.name, item.avatarUrl, sub);
+                } else if (item.recipientId != 0) {
+                    std::string nm = item.name, av = item.avatarUrl;
+                    m_discord.openDmWithUser(item.recipientId, [this, nm, av, sub](Snowflake cid) {
+                        if (!m_socialOpen) return;
+                        openDiscordChat(cid, nm, av, sub);
+                    });
+                }
+                m_audio.play(SoundId::Select);
+                return;
+            }
+        }
+    } else if (m_socialTab == 1) {
+        // Discord Servers & Channels (uses cached vectors + skips categories + guards voice!)
+        if (m_selectedGuildId == 0) {
+            const auto& svs = m_cachedSocialServers;
+            const int n = static_cast<int>(svs.size());
+            if (n > 0) {
+                m_socialCursor = std::clamp(m_socialCursor, 0, n - 1);
+                if (nav.up && m_socialCursor > 0) { --m_socialCursor; m_audio.play(SoundId::Move); }
+                else if (nav.down && m_socialCursor + 1 < n) { ++m_socialCursor; m_audio.play(SoundId::Move); }
+                if (in.isDown(nxui::Button::A)) {
+                    m_selectedGuildId = svs[m_socialCursor].id;
+                    m_selectedGuildName = svs[m_socialCursor].name;
+                    refreshSocialCaches();
+                    int firstCh = nextNonCategory(0, 1);
+                    m_socialCursor = (firstCh >= 0) ? firstCh : 0;
+                    m_audio.play(SoundId::Folder);
+                    return;
+                }
+            }
+        } else {
+            const auto& chs = m_cachedSocialChannels;
+            const int n = static_cast<int>(chs.size());
+            if (n > 0) {
+                m_socialCursor = std::clamp(m_socialCursor, 0, n - 1);
+                if (chs[m_socialCursor].category) {
+                    int firstCh = nextNonCategory(m_socialCursor, 1);
+                    if (firstCh >= 0) m_socialCursor = firstCh;
+                }
+                if (nav.up) {
+                    int prev = nextNonCategory(m_socialCursor - 1, -1);
+                    if (prev >= 0) { m_socialCursor = prev; m_audio.play(SoundId::Move); }
+                } else if (nav.down) {
+                    int nxt = nextNonCategory(m_socialCursor + 1, 1);
+                    if (nxt >= 0) { m_socialCursor = nxt; m_audio.play(SoundId::Move); }
+                }
+                if (in.isDown(nxui::Button::A)) {
+                    const auto& ch = chs[m_socialCursor];
+                    if (!ch.category) {
+                        if (ch.voice) {
+                            showToast("Voice channels aren't supported on Switch", 2.0f);
+                            m_audio.play(SoundId::Back);
+                        } else {
+                            openDiscordChat(ch.id, "#" + ch.name, "", m_selectedGuildName);
+                            m_audio.play(SoundId::Select);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    } else {
+        // RA Friends
+        const auto snap = m_social.snapshot();
+        const int n = static_cast<int>(snap.raFriends.size());
+        if (n > 0) {
+            m_socialCursor = std::clamp(m_socialCursor, 0, n - 1);
+            if (nav.up && m_socialCursor > 0) { --m_socialCursor; m_audio.play(SoundId::Move); }
+            else if (nav.down && m_socialCursor + 1 < n) { ++m_socialCursor; m_audio.play(SoundId::Move); }
+        }
+        if (in.isDown(nxui::Button::X)) {
+            m_social.refreshNow();
+            showToast("Refreshing RA Friends...", 1.8f);
+            m_audio.play(SoundId::Select);
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Input & Render: Native Cocoon On-Screen Keyboard (ZERO swkbdShow!)
+// ─────────────────────────────────────────────────────────────────────────────
+
+void CocoonApp::handleKeyboardInput(const NavDirs& nav, float dt) {
+    (void)dt;
+    auto& in = app().input();
+    const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols);
+
+    auto submitMessage = [&]() {
+        if (!m_kbdText.empty() || (m_kbdAllowEmpty && m_kbdOnSubmit)) {
+            std::string submitted = m_kbdText;
+            auto cb = std::move(m_kbdOnSubmit);
+            m_kbdOnSubmit = nullptr;
+            m_kbdAllowEmpty = false;
+            m_kbdOpen = false;
+            m_kbdText.clear();
+            if (cb) {
+                cb(submitted);
+                m_audio.play(SoundId::Select);
+            } else if (m_activeChannelId != 0) {
+                m_discord.send(m_activeChannelId, submitted);
+                m_chatScrollLines = 0;
+                m_audio.play(SoundId::Select);
+            }
+            return;
+        }
+        m_kbdOnSubmit = nullptr;
+        m_kbdAllowEmpty = false;
+        m_kbdOpen = false;
+        m_kbdText.clear();
+    };
+
+    auto triggerKey = [&](int r, int c) {
+        if (r < 0 || r >= 4 || c < 0 || c >= rows[r].count) return;
+        std::string k = rows[r].keys[c];
+        if (k == "SHF") {
+            m_kbdShift = !m_kbdShift;
+            m_audio.play(SoundId::Tab);
+        } else if (k == "123") {
+            m_kbdSymbols = true;
+            m_kbdShift = false;
+            m_audio.play(SoundId::Tab);
+        } else if (k == "ABC") {
+            m_kbdSymbols = false;
+            m_audio.play(SoundId::Tab);
+        } else if (k == "SPACE") {
+            if (m_kbdText.size() < 4096) m_kbdText.push_back(' ');
+            m_audio.play(SoundId::Move);
+        } else if (k == "BACK") {
+            while (!m_kbdText.empty() &&
+                   (static_cast<unsigned char>(m_kbdText.back()) & 0xC0u) == 0x80u) {
+                m_kbdText.pop_back();
+            }
+            if (!m_kbdText.empty()) m_kbdText.pop_back();
+            m_audio.play(SoundId::Back);
+        } else if (k == "SEND") {
+            submitMessage();
+        } else {
+            if (m_kbdText.size() < 4096) m_kbdText += k;
+            if (m_kbdShift) m_kbdShift = false; // Auto-unshift after one capital letter!
+            m_audio.play(SoundId::Move);
+        }
+    };
+
+    if (in.isDown(nxui::Button::B)) {
+        m_kbdOpen = false;
+        m_kbdOnSubmit = nullptr;
+        m_kbdAllowEmpty = false;
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    if (in.isDown(nxui::Button::Plus)) {
+        submitMessage();
+        return;
+    }
+    if (in.isDown(nxui::Button::X)) {
+        while (!m_kbdText.empty() &&
+               (static_cast<unsigned char>(m_kbdText.back()) & 0xC0u) == 0x80u) {
+            m_kbdText.pop_back();
+        }
+        if (!m_kbdText.empty()) m_kbdText.pop_back();
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    if (in.isDown(nxui::Button::Y)) {
+        if (m_kbdText.size() < 4096) m_kbdText.push_back(' ');
+        m_audio.play(SoundId::Move);
+        return;
+    }
+    if (in.isDown(nxui::Button::L)) {
+        m_kbdShift = !m_kbdShift;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (in.isDown(nxui::Button::ZL)) {
+        m_kbdSymbols = !m_kbdSymbols;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+
+    if (nav.up) {
+        m_kbdRow = (m_kbdRow + 3) % 4;
+        m_kbdCol = std::clamp(m_kbdCol, 0, rows[m_kbdRow].count - 1);
+        m_audio.play(SoundId::Move);
+    } else if (nav.down) {
+        m_kbdRow = (m_kbdRow + 1) % 4;
+        m_kbdCol = std::clamp(m_kbdCol, 0, rows[m_kbdRow].count - 1);
+        m_audio.play(SoundId::Move);
+    } else if (nav.left) {
+        m_kbdCol = (m_kbdCol + rows[m_kbdRow].count - 1) % rows[m_kbdRow].count;
+        m_audio.play(SoundId::Move);
+    } else if (nav.right) {
+        m_kbdCol = (m_kbdCol + 1) % rows[m_kbdRow].count;
+        m_audio.play(SoundId::Move);
+    }
+
+    if (in.isDown(nxui::Button::A)) {
+        triggerKey(m_kbdRow, m_kbdCol);
+        return;
+    }
+
+    // Full touchscreen tap support on every key!
+    if (in.touchUp() && in.touchDuration() < 0.35f) {
+        const float tx = in.touchX(), ty = in.touchY();
+        const float kx = 110.f, ky = 374.f, kw = 1060.f;
+        if (ty < ky - 10.f) {
+            m_kbdOpen = false;
+            m_kbdOnSubmit = nullptr;
+            m_kbdAllowEmpty = false;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        // Top preview SEND button tap
+        if (ty >= ky + 14.f && ty <= ky + 66.f && tx >= kx + kw - 148.f && tx <= kx + kw - 18.f) {
+            submitMessage();
+            return;
+        }
+        // Key rows start at ky + 82, each 54px tall + 8px gap
+        const float gridTop = ky + 82.f;
+        const float rowStep = 60.f;
+        int r = static_cast<int>((ty - gridTop) / rowStep);
+        if (r >= 0 && r < 4 && tx >= kx + 18.f && tx <= kx + kw - 18.f) {
+            const float innerW = kw - 36.f;
+            if (r < 3) {
+                int c = std::clamp(static_cast<int>((tx - (kx + 18.f)) / (innerW / 10.f)), 0, 9);
+                m_kbdRow = r; m_kbdCol = c;
+                triggerKey(r, c);
+            } else {
+                // Row 3: 123 (16%), SPACE (46%), BACK (18%), SEND (20%)
+                float rel = (tx - (kx + 18.f)) / innerW;
+                int c = (rel < 0.16f) ? 0 : (rel < 0.62f) ? 1 : (rel < 0.80f) ? 2 : 3;
+                m_kbdRow = 3; m_kbdCol = c;
+                triggerKey(3, c);
+            }
+        }
+    }
+}
+
+void CocoonApp::renderKeyboardOverlay(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols);
+
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.45f));
+
+    const nxui::Rect card{110.f, 374.f, 1060.f, 332.f};
+    draw::drawShadow(ren, card, 26.f, 0.34f);
+    ren.drawRoundedRect(card, pal.cardBg, 26.f);
+    ren.drawRoundedRectOutline(card, pal.accentMint.withAlpha(0.7f), 26.f, 1.5f);
+
+    // Top input preview bar + SEND button
+    const nxui::Rect inp{card.x + 18.f, card.y + 14.f, card.width - 168.f, 52.f};
+    ren.drawRoundedRect(inp, pal.cardSubtle, 16.f);
+    ren.drawRoundedRectOutline(inp, pal.cardDivider, 16.f, 1.2f);
+
+    const bool blink = (static_cast<int>(m_time * 2.2f) % 2) == 0;
+    std::string shown = m_kbdText.empty() ? m_kbdPrompt : (m_kbdText + (blink ? "|" : ""));
+    if (!m_kbdText.empty() && m_fonts.body.measure(shown).x > inp.width - 32.f) {
+        // Keep rightmost tail visible while typing
+        size_t start = m_kbdText.size() > 54 ? m_kbdText.size() - 54 : 0;
+        shown = "..." + m_kbdText.substr(start) + (blink ? "|" : "");
+    }
+    ren.drawText(draw::ellipsize(shown, m_fonts.body, inp.width - 28.f),
+                 {inp.x + 16.f, inp.center().y - 10.f}, &m_fonts.body,
+                 m_kbdText.empty() ? pal.textMuted : pal.textPrimary);
+
+    const nxui::Rect sendBtn{inp.right() + 12.f, inp.y, 120.f, 52.f};
+    const bool canSend = !m_kbdText.empty() || m_kbdAllowEmpty;
+    ren.drawRoundedRect(sendBtn, canSend ? pal.accentMint : pal.cardSubtle, 16.f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSend,
+                            {sendBtn.x + 28.f, sendBtn.center().y},
+                            canSend ? nxui::Color::white() : pal.textMuted, 20.f);
+    ren.drawText("Send", {sendBtn.x + 48.f, sendBtn.center().y - 10.f}, &m_fonts.body,
+                 canSend ? nxui::Color::white() : pal.textMuted);
+
+    // 4 Rows of crisp rounded Cocoon keys
+    const float innerX = card.x + 18.f;
+    const float innerW = card.width - 36.f;
+    const float gridTop = card.y + 80.f;
+    const float rowH = 52.f;
+    const float gap = 8.f;
+
+    for (int r = 0; r < 4; ++r) {
+        const float y = gridTop + r * (rowH + gap);
+        if (r < 3) {
+            const float kw = (innerW - 9.f * gap) / 10.f;
+            for (int c = 0; c < 10; ++c) {
+                const nxui::Rect kr{innerX + c * (kw + gap), y, kw, rowH};
+                const bool sel = (m_kbdRow == r && m_kbdCol == c);
+                const std::string lbl = rows[r].keys[c];
+                const bool special = (lbl == "SHF" || lbl == "ABC");
+                nxui::Color bg = sel ? pal.accentMint
+                               : (special && m_kbdShift) ? pal.accentMint.withAlpha(0.28f)
+                               : pal.cardSubtle;
+                ren.drawRoundedRect(kr, bg, 13.f);
+                if (sel) ren.drawRoundedRectOutline(kr, nxui::Color::white().withAlpha(0.9f), 13.f, 2.f);
+                nxui::Vec2 sz = m_fonts.body.measure(lbl);
+                ren.drawText(lbl, {kr.center().x - sz.x * 0.5f, kr.center().y - sz.y * 0.5f - 1.f},
+                             &m_fonts.body, sel ? nxui::Color::white() : pal.textPrimary);
+            }
+        } else {
+            static constexpr float kFrac[4] = {0.16f, 0.46f, 0.18f, 0.20f};
+            float x = innerX;
+            for (int c = 0; c < 4; ++c) {
+                const float kw = innerW * kFrac[c] - (c < 3 ? gap : 0.f);
+                const nxui::Rect kr{x, y, kw, rowH};
+                const bool sel = (m_kbdRow == 3 && m_kbdCol == c);
+                const std::string lbl = rows[3].keys[c];
+                nxui::Color bg = sel ? pal.accentMint
+                               : (c == 3 && canSend) ? pal.accentMint.withAlpha(0.26f)
+                               : pal.cardSubtle;
+                ren.drawRoundedRect(kr, bg, 13.f);
+                if (sel) ren.drawRoundedRectOutline(kr, nxui::Color::white().withAlpha(0.9f), 13.f, 2.f);
+                nxui::Vec2 sz = m_fonts.body.measure(lbl);
+                ren.drawText(lbl, {kr.center().x - sz.x * 0.5f, kr.center().y - sz.y * 0.5f - 1.f},
+                             &m_fonts.body, sel ? nxui::Color::white() : pal.textPrimary);
+                x += kw + gap;
+            }
+        }
+    }
+
+    ren.drawText("A: Type   •   X: Backspace   •   Y: Space   •   L: Shift   •   +: Send   •   B: Cancel",
+                 {card.x + 26.f, card.bottom() - 19.f}, &m_fonts.micro, pal.textMuted);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Render: Live Incoming Discord DM / Mention Alert Banner right on HOME!
+// ─────────────────────────────────────────────────────────────────────────────
+
+void CocoonApp::renderDiscordAlertBanner(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const float alpha = std::clamp(m_discordAlertTimer * 2.2f, 0.f, 1.f);
+    const float slide = std::clamp((6.5f - m_discordAlertTimer) * 6.5f, 0.f, 1.f);
+
+    const float w = 470.f, h = 64.f;
+    const nxui::Rect r{(kScreenW - w) * 0.5f, 16.f + 56.f * slide, w, h};
+    m_discordAlertRect = r;
+
+    draw::drawShadow(ren, r, 22.f, 0.28f * alpha);
+    ren.drawRoundedRect(r, pal.cardBg.withAlpha(0.96f * alpha), 22.f);
+    ren.drawRoundedRectOutline(r, nxui::Color(0x5865F2FFu).withAlpha(0.85f * alpha), 22.f, 1.8f);
+
+    const nxui::Rect av{r.x + 12.f, r.center().y - 21.f, 42.f, 42.f};
+    if (const auto* tex = m_social.getAvatarTexture(m_discordAlert.avatarUrl)) {
+        draw::drawTextureCoverRounded(ren, tex, av, 21.f);
+    } else {
+        ren.drawCircle(av.center(), 21.f, nxui::Color(0x5865F2FFu).withAlpha(alpha));
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kChat, av.center(),
+                                nxui::Color::white().withAlpha(alpha), 20.f);
+    }
+
+    ren.drawText(draw::ellipsize(m_discordAlert.title, m_fonts.small, w - 156.f),
+                 {av.right() + 12.f, r.y + 11.f}, &m_fonts.small, pal.textPrimary.withAlpha(alpha));
+    ren.drawText(draw::ellipsize(m_discordAlert.text, m_fonts.small, w - 156.f),
+                 {av.right() + 12.f, r.y + 33.f}, &m_fonts.small, pal.textSecondary.withAlpha(alpha));
+
+    const nxui::Rect replyPill{r.right() - 88.f, r.center().y - 15.f, 76.f, 30.f};
+    ren.drawRoundedRect(replyPill, pal.badgeTrophy.withAlpha(0.92f * alpha), 15.f);
+    ren.drawText("L Reply", {replyPill.x + 12.f, replyPill.center().y - 8.5f},
+                 &m_fonts.micro, nxui::Color::white().withAlpha(alpha));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Render: [L] Cocoon Social & Live Discord Drawer (exact discord_social.png!)
+// ─────────────────────────────────────────────────────────────────────────────
+
+void CocoonApp::renderSocialDrawer(nxui::Renderer& ren) {
+    refreshSocialCaches();
+    const auto& pal = m_theme.palette();
+    const auto st = m_discord.state();
+    const bool dcReady = (st == DiscordService::State::Ready);
+
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.48f * m_socialSlide));
+
+    const float panelW = 466.f;
+    const float panelX = -panelW + (panelW + 16.f) * m_socialSlide;
+    const nxui::Rect panel{panelX, 14.f, panelW, kScreenH - 28.f};
+
+    draw::drawShadow(ren, panel, 28.f, 0.30f);
+    ren.drawRoundedRect(panel, pal.cardBg, 28.f);
+    ren.drawRoundedRectOutline(panel,
+        (m_chatOpen && m_socialFocus == 0) ? pal.accentMint.withAlpha(0.8f) : pal.surfacePillBorder,
+        28.f, 1.4f);
+
+    // 1. Top Header Row: [L] + Your Real Discord Avatar + Purple Friends + Orange Messages (exact discord_social.png!)
+    float hx = panel.x + 20.f;
+    const float hy = panel.y + 38.f;
+    hx += draw::drawButtonChip(ren, hx, hy, "L", pal, m_fonts) + 12.f;
+
+    const nxui::Rect myAv{hx, hy - 22.f, 44.f, 44.f};
+    ren.drawCircle(myAv.center(), 24.f, dcReady ? nxui::Color(0x5865F2CCu) : pal.accentMint.withAlpha(0.8f));
+    const nxui::Texture* myTex = dcReady ? m_social.getAvatarTexture(m_discord.myAvatarUrl()) : nullptr;
+    if (!myTex) myTex = m_sys.profileAvatar();
+    if (myTex && myTex->valid()) {
+        draw::drawTextureCoverRounded(ren, myTex, myAv, 22.f);
+    } else {
+        ren.drawCircle(myAv.center(), 22.f, pal.accentMint);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPerson, myAv.center(), nxui::Color::white(), 24.f);
+    }
+    if (dcReady) {
+        ren.drawCircle({myAv.right() - 5.f, myAv.bottom() - 5.f}, 7.f, pal.cardBg);
+        ren.drawCircle({myAv.right() - 5.f, myAv.bottom() - 5.f}, 5.f, statusColor(m_discord.myStatus(), pal));
+    }
+    hx += 56.f;
+
+    const int onlineCnt = dcReady ? m_discord.friendsOnline() : m_social.snapshot().onlineCount;
+    const int unreadCnt = dcReady ? std::max(m_discord.unreadDms(), m_discord.dmMentions()) : 0;
+
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGroup, {hx + 10.f, hy},
+                            nxui::Color(0x7A68F8FFu), 21.f);
+    hx += 26.f;
+    std::string onStr = std::to_string(onlineCnt);
+    ren.drawText(onStr, {hx, hy - 11.f}, &m_fonts.heading, nxui::Color(0x7A68F8FFu));
+    hx += m_fonts.heading.measure(onStr).x + 18.f;
+
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kChat, {hx + 10.f, hy},
+                            pal.badgeTrophy, 20.f);
+    hx += 26.f;
+    ren.drawText(std::to_string(unreadCnt), {hx, hy - 11.f}, &m_fonts.heading, pal.badgeTrophy);
+
+    // Interactive Switch Main Profile Pill (top-right of [L] header — press [-] or tap!)
+    {
+        const std::string swName = draw::ellipsize(m_sys.profileName(), m_fonts.small, 94.f);
+        const nxui::Vec2 nsz = m_fonts.small.measure(swName);
+        const float pillW = std::clamp(nsz.x + 76.f, 124.f, 178.f);
+        const nxui::Rect pill{panel.right() - pillW - 18.f, hy - 18.f, pillW, 36.f};
+        m_socialSwitchUserRect = pill;
+        ren.drawRoundedRect(pill, pal.cardSubtle, 18.f);
+        ren.drawRoundedRectOutline(pill, pal.accentMint.withAlpha(0.55f), 18.f, 1.2f);
+
+        const nxui::Rect swAv{pill.x + 4.f, pill.center().y - 14.f, 28.f, 28.f};
+        if (const auto* avTex = m_sys.profileAvatar(); avTex && avTex->valid()) {
+            draw::drawTextureCoverRounded(ren, avTex, swAv, 14.f);
+        } else {
+            ren.drawCircle(swAv.center(), 14.f, pal.accentMint);
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPerson, swAv.center(), nxui::Color::white(), 16.f);
+        }
+        ren.drawText(swName, {swAv.right() + 7.f, pill.center().y - nsz.y * 0.5f - 0.5f},
+                     &m_fonts.small, pal.textPrimary);
+
+        // Compact [-] button hint circle on right of pill
+        const nxui::Rect minusChip{pill.right() - 26.f, pill.center().y - 10.f, 20.f, 20.f};
+        ren.drawCircle(minusChip.center(), 10.f, pal.accentMint.withAlpha(0.22f));
+        nxui::Vec2 msz = m_fonts.micro.measure("-");
+        ren.drawText("-", {minusChip.center().x - msz.x * 0.5f, minusChip.center().y - msz.y * 0.5f - 0.5f},
+                     &m_fonts.micro, pal.accentMint);
+    }
+
+    // 2. Active Friends Circular Avatar Strip with Mini Game Icon Badges (uses cached list + cached library matches!)
+    const auto& friendsList = m_cachedSocialFriends;
+    float avX = panel.x + 22.f;
+    const float avY = panel.y + 74.f;
+    int shownAv = 0;
+    for (size_t fi = 0; fi < friendsList.size(); ++fi) {
+        const auto& f = friendsList[fi];
+        if (shownAv >= 6) break;
+        const bool active = (f.status == "online" || f.status == "idle" || f.status == "dnd" || !f.activity.empty());
+        if (!active && shownAv >= 3) break;
+        const nxui::Rect cr{avX, avY, 54.f, 54.f};
+        draw::drawShadow(ren, cr, 27.f, 0.14f);
+        ren.drawCircle(cr.center(), 27.f, pal.cardSubtle);
+        if (const auto* tex = m_social.getAvatarTexture(f.avatarUrl)) {
+            draw::drawTextureCoverRounded(ren, tex, cr, 27.f);
+        } else {
+            ren.drawCircle(cr.center(), 26.f, nxui::Color(0x5865F2FFu));
+            std::string init = utf8Initial(f.name);
+            nxui::Vec2 isz = m_fonts.heading.measure(init);
+            ren.drawText(init, {cr.center().x - isz.x * 0.5f, cr.center().y - isz.y * 0.5f},
+                         &m_fonts.heading, nxui::Color::white());
+        }
+        const LibraryEntry* playingEnt = (fi < m_cachedFriendPlayingEnt.size()) ? m_cachedFriendPlayingEnt[fi] : nullptr;
+        if (playingEnt && playingEnt->iconTex && playingEnt->iconTex->valid()) {
+            const nxui::Rect mini{cr.right() - 22.f, cr.bottom() - 22.f, 24.f, 24.f};
+            ren.drawRoundedRect(mini.expanded(2.f), pal.cardBg, 7.f);
+            draw::drawTextureCoverRounded(ren, playingEnt->iconTex.get(), mini, 5.f);
+        } else {
+            ren.drawCircle({cr.right() - 8.f, cr.bottom() - 8.f}, 9.f, pal.cardBg);
+            ren.drawCircle({cr.right() - 8.f, cr.bottom() - 8.f}, 6.5f, statusColor(f.status, pal));
+        }
+        avX += 68.f;
+        ++shownAv;
+    }
+
+    // 3. Cocoon Pill Service Switcher Bar + Right Circular [Y] Account/QR Button (exact discord_social.png!)
+    const float barY = (shownAv > 0) ? (panel.y + 142.f) : (panel.y + 84.f);
+    const nxui::Rect tabBar{panel.x + 18.f, barY, panel.width - 88.f, 44.f};
+    ren.drawRoundedRect(tabBar, pal.cardSubtle, 22.f);
+
+    const float tabW = (tabBar.width - 12.f) / 3.f;
+    static constexpr const char* kTabLabels[3] = {"Friends", "Servers", "RA"};
+    static constexpr uint32_t kTabGlyphs[3] = {draw::icon::kHeadset, draw::icon::kForum, draw::icon::kTrophy};
+    for (int t = 0; t < 3; ++t) {
+        const nxui::Rect tr{tabBar.x + 6.f + t * tabW, tabBar.y + 5.f, tabW - 3.f, 34.f};
+        const bool act = (m_socialTab == t);
+        if (act) {
+            draw::drawShadow(ren, tr, 17.f, 0.14f);
+            ren.drawRoundedRect(tr, pal.isDark ? nxui::Color(0x2E333EFFu) : nxui::Color::white(), 17.f);
+        }
+        const nxui::Color gc = act
+            ? (t == 0 ? nxui::Color(0x5865F2FFu) : (t == 1 ? pal.accentMint : pal.badgeTrophy))
+            : pal.textMuted;
+        draw::drawGlyphCentered(ren, m_fonts.icons, kTabGlyphs[t], {tr.x + 21.f, tr.center().y}, gc, 18.f);
+        ren.drawText(kTabLabels[t], {tr.x + 36.f, tr.center().y - 8.5f}, &m_fonts.small,
+                     act ? pal.textPrimary : pal.textSecondary);
+    }
+
+    // Circular [Y] Account / QR button right beside the pill bar!
+    const nxui::Rect accBtn{tabBar.right() + 10.f, barY, 44.f, 44.f};
+    ren.drawCircle(accBtn.center(), 22.f, m_socialQrModal ? pal.accentMint : pal.cardSubtle);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSettings, accBtn.center(),
+                            m_socialQrModal ? nxui::Color::white() : pal.textPrimary, 21.f);
+
+    // 4. Main Content Area (Account/QR Modal OR Friends/Servers/RA List!)
+    const float listTop = tabBar.bottom() + 14.f;
+    const float listBottom = panel.bottom() - 40.f;
+    const nxui::Rect listBox{panel.x + 18.f, listTop, panel.width - 36.f, listBottom - listTop};
+    ren.drawRoundedRect(listBox, pal.isDark ? nxui::Color(0x1B1E24FFu) : nxui::Color(0xF5F7FAFFu), 20.f);
+    ren.drawRoundedRectOutline(listBox, pal.cardDivider, 20.f, 1.f);
+
+    if (m_socialQrModal || (m_socialTab != 2 && st == DiscordService::State::QrLogin)) {
+        // Cached QR Code Sign-In + Multi-Account Switcher + Token Login!
+        ren.drawText("Discord Accounts & Login", {listBox.x + 20.f, listBox.y + 16.f},
+                     &m_fonts.heading, pal.textPrimary);
+        const std::string qrUrl = m_discord.qrUrl();
+        if (st == DiscordService::State::QrLogin && !qrUrl.empty()) {
+            if (qrUrl != m_cachedQrUrl) {
+                const auto qr = qrcodegen::QrCode::encodeText(qrUrl.c_str(), qrcodegen::QrCode::Ecc::LOW);
+                m_cachedQrUrl = qrUrl;
+                m_cachedQrSize = qr.getSize();
+                m_cachedQrModules.assign(static_cast<size_t>(m_cachedQrSize * m_cachedQrSize), 0);
+                for (int y = 0; y < m_cachedQrSize; ++y)
+                    for (int x = 0; x < m_cachedQrSize; ++x)
+                        m_cachedQrModules[static_cast<size_t>(y * m_cachedQrSize + x)] = qr.getModule(x, y) ? 1 : 0;
+            }
+            const int sz = m_cachedQrSize;
+            const float box = 216.f;
+            const nxui::Rect qrCard{listBox.center().x - (box + 20.f) * 0.5f, listBox.y + 58.f, box + 20.f, box + 20.f};
+            ren.drawRoundedRect(qrCard, nxui::Color::white(), 18.f);
+            if (sz > 0) {
+                const float cell = box / static_cast<float>(sz);
+                const float ox = qrCard.x + 10.f, oy = qrCard.y + 10.f;
+                for (int y = 0; y < sz; ++y) {
+                    for (int x = 0; x < sz; ++x) {
+                        if (m_cachedQrModules[static_cast<size_t>(y * sz + x)]) {
+                            ren.drawRect({ox + x * cell, oy + y * cell, cell + 0.35f, cell + 0.35f},
+                                         nxui::Color(0x14171CFFu));
+                        }
+                    }
+                }
+            }
+            std::string qst = m_discord.qrStatus().empty() ? "Scan with Discord Mobile App" : m_discord.qrStatus();
+            nxui::Vec2 qsz = m_fonts.small.measure(qst);
+            ren.drawText(qst, {listBox.center().x - qsz.x * 0.5f, qrCard.bottom() + 16.f},
+                         &m_fonts.small, pal.accentMint);
+        } else {
+            const auto& accs = m_discord.accounts();
+            float ty = listBox.y + 54.f;
+            if (!accs.empty()) {
+                ren.drawText("Saved Accounts (Up/Down + A to Switch):",
+                             {listBox.x + 20.f, ty}, &m_fonts.micro, pal.textMuted);
+                ty += 22.f;
+                const int maxShow = std::min<int>(static_cast<int>(accs.size()), 4);
+                for (int i = 0; i < maxShow; ++i) {
+                    const auto& a = accs[i];
+                    const bool curAcc = (a.id == m_discord.currentAccount());
+                    const bool selAcc = (i == m_socialAccCursor);
+                    const nxui::Rect ar{listBox.x + 16.f, ty, listBox.width - 32.f, 44.f};
+                    ren.drawRoundedRect(ar, selAcc ? pal.accentMint.withAlpha(0.20f) : pal.cardSubtle, 14.f);
+                    if (selAcc) ren.drawRoundedRectOutline(ar, pal.accentMint, 14.f, 1.5f);
+                    const nxui::Rect aav{ar.x + 8.f, ar.center().y - 14.f, 28.f, 28.f};
+                    if (const auto* tex = m_social.getAvatarTexture(a.avatarUrl())) {
+                        draw::drawTextureCoverRounded(ren, tex, aav, 14.f);
+                    } else {
+                        ren.drawCircle(aav.center(), 14.f, nxui::Color(0x5865F2FFu));
+                    }
+                    ren.drawText(draw::ellipsize(a.name(), m_fonts.small, ar.width - 120.f),
+                                 {aav.right() + 10.f, ar.center().y - 8.f}, &m_fonts.small, pal.textPrimary);
+                    if (curAcc) {
+                        ren.drawText("ACTIVE", {ar.right() - 56.f, ar.center().y - 6.5f},
+                                     &m_fonts.micro, pal.accentMint);
+                    }
+                    ty += 50.f;
+                }
+            } else {
+                ren.drawText("Not signed in to Discord", {listBox.x + 20.f, ty + 10.f}, &m_fonts.body, pal.textPrimary);
+                ty += 42.f;
+            }
+
+            if (!m_alertHistory.empty() && ty < listBox.bottom() - 180.f) {
+                ren.drawText("Recent Notifications:", {listBox.x + 20.f, ty + 6.f}, &m_fonts.micro, pal.textMuted);
+                ty += 24.f;
+                int shownH = 0;
+                for (const auto& al : m_alertHistory) {
+                    if (shownH >= 2 || ty > listBox.bottom() - 154.f) break;
+                    std::string line = al.title + ": " + al.text;
+                    ren.drawText(draw::ellipsize(line, m_fonts.micro, listBox.width - 40.f),
+                                 {listBox.x + 20.f, ty}, &m_fonts.micro, pal.textSecondary);
+                    ty += 18.f;
+                    ++shownH;
+                }
+            }
+
+            const nxui::Rect btnQr{listBox.x + 20.f, listBox.bottom() - 142.f, listBox.width - 40.f, 40.f};
+            ren.drawRoundedRect(btnQr, nxui::Color(0x5865F2FFu), 15.f);
+            ren.drawText("Y / A: Add Account via QR Code",
+                         {btnQr.x + 20.f, btnQr.center().y - 8.f}, &m_fonts.small, nxui::Color::white());
+
+            const nxui::Rect btnTok{listBox.x + 20.f, listBox.bottom() - 94.f, listBox.width - 40.f, 38.f};
+            ren.drawRoundedRect(btnTok, pal.accentMint.withAlpha(0.18f), 15.f);
+            ren.drawRoundedRectOutline(btnTok, pal.accentMint.withAlpha(0.75f), 15.f, 1.2f);
+            ren.drawText("X: Sign In with User Token",
+                         {btnTok.x + 20.f, btnTok.center().y - 8.f}, &m_fonts.small, pal.textPrimary);
+
+            const nxui::Rect btnOut{listBox.x + 20.f, listBox.bottom() - 48.f, listBox.width - 40.f, 36.f};
+            ren.drawRoundedRect(btnOut, pal.cardSubtle, 14.f);
+            ren.drawText("R: Reconnect   •   -: Sign Out   •   B: Back",
+                         {btnOut.x + 18.f, btnOut.center().y - 7.f}, &m_fonts.micro, pal.textSecondary);
+        }
+    } else if (m_socialTab != 2 && !dcReady) {
+        // Connecting / Signed Out / Failed state
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeadset,
+                                {listBox.center().x, listBox.center().y - 54.f},
+                                nxui::Color(0x5865F2FFu), 44.f);
+        std::string title = (st == DiscordService::State::Connecting) ? "Connecting to Discord..."
+                          : (st == DiscordService::State::TokenLogin) ? "Verifying Discord Token..."
+                          : (st == DiscordService::State::Failed)     ? "Discord Connection Error"
+                                                                      : "Sign In to Discord";
+        nxui::Vec2 tsz = m_fonts.heading.measure(title);
+        ren.drawText(title, {listBox.center().x - tsz.x * 0.5f, listBox.center().y - 10.f},
+                     &m_fonts.heading, pal.textPrimary);
+
+        std::string desc = (st == DiscordService::State::Connecting || st == DiscordService::State::TokenLogin)
+            ? "Loading your live Friends, DMs, and Servers..."
+            : !m_discord.error().empty()
+                ? m_discord.error()
+                : "Press A to scan a Discord QR code with your phone (or press X to paste a session token).";
+        auto lines = draw::wrapLines(desc, m_fonts.small, listBox.width - 44.f, 4);
+        float ly = listBox.center().y + 24.f;
+        for (const auto& ln : lines) {
+            nxui::Vec2 lsz = m_fonts.small.measure(ln);
+            ren.drawText(ln, {listBox.center().x - lsz.x * 0.5f, ly}, &m_fonts.small, pal.textSecondary);
+            ly += 21.f;
+        }
+        if (st != DiscordService::State::Connecting) {
+            const nxui::Rect cta{listBox.center().x - 120.f, ly + 18.f, 240.f, 42.f};
+            ren.drawRoundedRect(cta, nxui::Color(0x5865F2FFu), 21.f);
+            std::string ctaLbl = (st == DiscordService::State::Failed) ? "A: Retry / Y: QR" : "A: Sign In with QR";
+            nxui::Vec2 csz = m_fonts.small.measure(ctaLbl);
+            ren.drawText(ctaLbl, {cta.center().x - csz.x * 0.5f, cta.center().y - csz.y * 0.5f},
+                         &m_fonts.small, nxui::Color::white());
+        }
+    } else if (m_socialTab == 0) {
+        // TAB 0: Live Discord Friends & DMs (exact discord_social.png card list!)
+        ren.pushClipRect(listBox);
+        constexpr float rowH = 68.f;
+        const int maxVis = std::max(1, static_cast<int>(listBox.height / rowH));
+        const int startIdx = std::clamp(m_socialCursor - maxVis + 2, 0,
+                                        std::max(0, static_cast<int>(friendsList.size()) - maxVis));
+        for (int i = 0; i < maxVis + 1; ++i) {
+            int idx = startIdx + i;
+            if (idx >= static_cast<int>(friendsList.size())) break;
+            const auto& f = friendsList[idx];
+            const nxui::Rect row{listBox.x + 8.f, listBox.y + 6.f + i * rowH, listBox.width - 16.f, rowH - 6.f};
+            const bool sel = (idx == m_socialCursor && m_socialFocus == 0);
+            const bool activeChat = (m_chatOpen && f.channelId != 0 && f.channelId == m_activeChannelId);
+            const bool playing = !f.activity.empty();
+            const bool isGame  = playing && f.activityIsGame;
+
+            if (sel) {
+                ren.drawRoundedRect(row, pal.accentMint.withAlpha(0.18f), 14.f);
+                ren.drawRoundedRectOutline(row, pal.accentMint, 14.f, 1.6f);
+            } else if (activeChat) {
+                ren.drawRoundedRect(row, nxui::Color(0x5865F228u), 14.f);
+                ren.drawRoundedRectOutline(row, nxui::Color(0x5865F299u), 14.f, 1.2f);
+            } else if (isGame) {
+                // Soft Cocoon tinted banner behind friends playing a game (matching discord_social.png!)
+                ren.drawGradientRect(row, pal.accentMint.withAlpha(0.08f), nxui::Color(0x5865F21Cu));
+            }
+
+            const nxui::Rect av{row.x + 10.f, row.center().y - 22.f, 44.f, 44.f};
+            if (const auto* tex = m_social.getAvatarTexture(f.avatarUrl)) {
+                draw::drawTextureCoverRounded(ren, tex, av, 22.f);
+            } else {
+                ren.drawCircle(av.center(), 22.f, nxui::Color(0x5865F2FFu));
+                std::string init = utf8Initial(f.name);
+                nxui::Vec2 isz = m_fonts.body.measure(init);
+                ren.drawText(init, {av.center().x - isz.x * 0.5f, av.center().y - isz.y * 0.5f},
+                             &m_fonts.body, nxui::Color::white());
+            }
+            ren.drawCircle({av.right() - 6.f, av.bottom() - 6.f}, 7.5f, pal.cardBg);
+            ren.drawCircle({av.right() - 6.f, av.bottom() - 6.f}, 5.5f, statusColor(f.status, pal));
+
+            ren.drawText(draw::ellipsize(f.name, m_fonts.body, row.width - 118.f),
+                         {av.right() + 12.f, row.y + 9.f}, &m_fonts.body, pal.textPrimary);
+
+            std::string sub;
+            if (playing) sub = f.activity;
+            else if (f.members > 0) sub = std::to_string(f.members) + " members";
+            else if (f.status == "online") sub = "Online";
+            else if (f.status == "idle")   sub = "Away";
+            else if (f.status == "dnd")    sub = "Do Not Disturb";
+            else sub = "Offline";
+
+            float subX = av.right() + 12.f;
+            if (isGame) {
+                draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGamepad,
+                                        {subX + 7.f, row.y + 42.f}, pal.accentMint, 15.f);
+                subX += 18.f;
+            }
+            ren.drawText(draw::ellipsize(sub, m_fonts.small, row.width - (subX - row.x) - 44.f),
+                         {subX, row.y + 33.f}, &m_fonts.small,
+                         isGame ? pal.accentMint : (playing ? pal.textPrimary : pal.textSecondary));
+
+            // Warm orange unread message badge (exact discord_social.png!)
+            if (f.unread || f.mentions > 0) {
+                const nxui::Rect b{row.right() - 36.f, row.center().y - 13.f, 26.f, 26.f};
+                ren.drawRoundedRect(b, pal.badgeTrophy, 8.f);
+                std::string mstr = f.mentions > 0 ? std::to_string(f.mentions) : "!";
+                nxui::Vec2 msz = m_fonts.micro.measure(mstr);
+                ren.drawText(mstr, {b.center().x - msz.x * 0.5f, b.center().y - msz.y * 0.5f - 0.5f},
+                             &m_fonts.micro, nxui::Color::white());
+            }
+            if (i + 1 < maxVis && idx + 1 < static_cast<int>(friendsList.size())) {
+                ren.drawRect({listBox.x + 18.f, row.bottom() + 2.f, listBox.width - 36.f, 1.f}, pal.cardDivider);
+            }
+        }
+        ren.popClipRect();
+    } else if (m_socialTab == 1) {
+        // TAB 1: Discord Servers -> Channels (uses cached vectors!)
+        ren.pushClipRect(listBox);
+        if (m_selectedGuildId == 0) {
+            const auto& svs = m_cachedSocialServers;
+            constexpr float rowH = 58.f;
+            const int maxVis = std::max(1, static_cast<int>(listBox.height / rowH));
+            const int startIdx = std::clamp(m_socialCursor - maxVis + 2, 0,
+                                            std::max(0, static_cast<int>(svs.size()) - maxVis));
+            for (int i = 0; i < maxVis + 1; ++i) {
+                int idx = startIdx + i;
+                if (idx >= static_cast<int>(svs.size())) break;
+                const auto& sv = svs[idx];
+                const nxui::Rect row{listBox.x + 8.f, listBox.y + 6.f + i * rowH, listBox.width - 16.f, rowH - 6.f};
+                const bool sel = (idx == m_socialCursor && m_socialFocus == 0);
+                if (sel) {
+                    ren.drawRoundedRect(row, pal.accentMint.withAlpha(0.18f), 14.f);
+                    ren.drawRoundedRectOutline(row, pal.accentMint, 14.f, 1.5f);
+                }
+                const nxui::Rect ic{row.x + 10.f, row.center().y - 19.f, 38.f, 38.f};
+                if (const auto* tex = m_social.getAvatarTexture(sv.iconUrl)) {
+                    draw::drawTextureCoverRounded(ren, tex, ic, 12.f);
+                } else {
+                    ren.drawRoundedRect(ic, nxui::Color(0x5865F2FFu), 12.f);
+                    nxui::Vec2 isz = m_fonts.small.measure(sv.initials);
+                    ren.drawText(sv.initials, {ic.center().x - isz.x * 0.5f, ic.center().y - isz.y * 0.5f},
+                                 &m_fonts.small, nxui::Color::white());
+                }
+                ren.drawText(draw::ellipsize(sv.name, m_fonts.body, row.width - 96.f),
+                             {ic.right() + 12.f, row.center().y - 10.f}, &m_fonts.body, pal.textPrimary);
+                if (sv.unread || sv.mentions > 0) {
+                    ren.drawCircle({row.right() - 20.f, row.center().y}, 6.f, pal.badgeTrophy);
+                }
+            }
+        } else {
+            // Server Header + Text Channels
+            const nxui::Rect hdr{listBox.x + 10.f, listBox.y + 8.f, listBox.width - 20.f, 36.f};
+            ren.drawRoundedRect(hdr, pal.cardSubtle, 12.f);
+            ren.drawText("B: Servers  •  " + draw::ellipsize(m_selectedGuildName, m_fonts.small, hdr.width - 110.f),
+                         {hdr.x + 12.f, hdr.center().y - 8.5f}, &m_fonts.small, pal.accentMint);
+
+            const auto& chs = m_cachedSocialChannels;
+            constexpr float rowH = 42.f;
+            const float bodyTop = hdr.bottom() + 6.f;
+            const int maxVis = std::max(1, static_cast<int>((listBox.bottom() - bodyTop) / rowH));
+            const int startIdx = std::clamp(m_socialCursor - maxVis + 2, 0,
+                                            std::max(0, static_cast<int>(chs.size()) - maxVis));
+            for (int i = 0; i < maxVis + 1; ++i) {
+                int idx = startIdx + i;
+                if (idx >= static_cast<int>(chs.size())) break;
+                const auto& ch = chs[idx];
+                const nxui::Rect row{listBox.x + 8.f, bodyTop + i * rowH, listBox.width - 16.f, rowH - 4.f};
+                const bool sel = (idx == m_socialCursor && m_socialFocus == 0);
+                if (ch.category) {
+                    ren.drawText(draw::ellipsize(ch.name, m_fonts.micro, row.width - 16.f),
+                                 {row.x + 12.f, row.center().y - 6.f}, &m_fonts.micro, pal.textMuted);
+                    continue;
+                }
+                if (sel) {
+                    ren.drawRoundedRect(row, pal.accentMint.withAlpha(0.18f), 11.f);
+                    ren.drawRoundedRectOutline(row, pal.accentMint, 11.f, 1.4f);
+                }
+                std::string label = (ch.voice ? "[Voice] " : "# ") + ch.name;
+                ren.drawText(draw::ellipsize(label, m_fonts.small, row.width - 42.f),
+                             {row.x + 14.f, row.center().y - 8.5f}, &m_fonts.small,
+                             ch.unread ? pal.textPrimary : pal.textSecondary);
+                if (ch.unread || ch.mentions > 0) {
+                    ren.drawCircle({row.right() - 16.f, row.center().y}, 5.f, pal.badgeTrophy);
+                }
+            }
+        }
+        ren.popClipRect();
+    } else {
+        // TAB 2: RetroAchievements Friends
+        const auto snap = m_social.snapshot();
+        if (snap.raFriends.empty()) {
+            ren.drawText("Follow players on RetroAchievements.org!",
+                         {listBox.x + 28.f, listBox.center().y - 10.f}, &m_fonts.small, pal.textSecondary);
+        } else {
+            ren.pushClipRect(listBox);
+            constexpr float rowH = 64.f;
+            const int maxVis = std::max(1, static_cast<int>(listBox.height / rowH));
+            const int startIdx = std::clamp(m_socialCursor - maxVis + 2, 0,
+                                            std::max(0, static_cast<int>(snap.raFriends.size()) - maxVis));
+            for (int i = 0; i < maxVis + 1; ++i) {
+                int idx = startIdx + i;
+                if (idx >= static_cast<int>(snap.raFriends.size())) break;
+                const auto& f = snap.raFriends[idx];
+                const nxui::Rect row{listBox.x + 8.f, listBox.y + 6.f + i * rowH, listBox.width - 16.f, rowH - 6.f};
+                const bool sel = (idx == m_socialCursor && m_socialFocus == 0);
+                if (sel) {
+                    ren.drawRoundedRect(row, pal.accentMint.withAlpha(0.18f), 14.f);
+                    ren.drawRoundedRectOutline(row, pal.accentMint, 14.f, 1.5f);
+                }
+                const nxui::Rect av{row.x + 10.f, row.center().y - 20.f, 40.f, 40.f};
+                if (const auto* tex = m_social.getAvatarTexture(f.avatarUrl)) {
+                    draw::drawTextureCoverRounded(ren, tex, av, 20.f);
+                } else {
+                    ren.drawCircle(av.center(), 20.f, pal.badgeTrophy);
+                }
+                ren.drawText(draw::ellipsize(f.name, m_fonts.body, row.width - 80.f),
+                             {av.right() + 12.f, row.y + 8.f}, &m_fonts.body, pal.textPrimary);
+                ren.drawText(draw::ellipsize(f.activity, m_fonts.small, row.width - 80.f),
+                             {av.right() + 12.f, row.y + 32.f}, &m_fonts.small,
+                             f.isPlaying ? pal.accentMint : pal.textSecondary);
+            }
+            ren.popClipRect();
+        }
+    }
+
+    ren.drawText("A: Chat  •  ZL/ZR: Tabs  •  -: Switch User  •  Y: Discord  •  L: Close",
+                 {panel.x + 18.f, panel.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
+
+    // 5. Right-Side Floating Cocoon Live Chat Card!
+    if (m_chatSlide > 0.01f && m_activeChannelId != 0) {
+        renderDiscordChatPane(ren, m_chatSlide);
+    }
+}
+
+void CocoonApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
+    const auto& pal = m_theme.palette();
+    const float w = 768.f;
+    const float x = 496.f + (1.f - slide) * 160.f;
+    const nxui::Rect card{x, 14.f, w, kScreenH - 28.f};
+
+    draw::drawShadow(ren, card, 28.f, 0.30f * slide);
+    ren.drawRoundedRect(card, pal.cardBg, 28.f);
+    ren.drawRoundedRectOutline(card,
+        (m_socialFocus == 1) ? pal.accentMint : pal.surfacePillBorder, 28.f, 1.6f);
+
+    // Chat Header
+    const nxui::Rect hdr{card.x + 18.f, card.y + 14.f, card.width - 36.f, 58.f};
+    const nxui::Rect av{hdr.x + 4.f, hdr.center().y - 22.f, 44.f, 44.f};
+    if (const auto* tex = m_social.getAvatarTexture(m_activeChatAvatar)) {
+        draw::drawTextureCoverRounded(ren, tex, av, 22.f);
+    } else {
+        ren.drawCircle(av.center(), 22.f, nxui::Color(0x5865F2FFu));
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kChat, av.center(), nxui::Color::white(), 20.f);
+    }
+    ren.drawText(draw::ellipsize(m_activeChatTitle, m_fonts.heading, hdr.width - 170.f),
+                 {av.right() + 14.f, hdr.y + 5.f}, &m_fonts.heading, pal.textPrimary);
+    ren.drawText(draw::ellipsize(m_activeChatSubtitle, m_fonts.small, hdr.width - 170.f),
+                 {av.right() + 14.f, hdr.y + 33.f}, &m_fonts.small, pal.accentMint);
+
+    // Back hint pill on right
+    const nxui::Rect backPill{hdr.right() - 94.f, hdr.center().y - 16.f, 90.f, 32.f};
+    ren.drawRoundedRect(backPill, pal.cardSubtle, 16.f);
+    ren.drawText("B: Rail", {backPill.x + 22.f, backPill.center().y - 8.5f}, &m_fonts.small, pal.textSecondary);
+
+    ren.drawRect({card.x + 20.f, hdr.bottom() + 4.f, card.width - 40.f, 1.f}, pal.cardDivider);
+
+    // Messages Feed Area (uses cached m_cachedChatLines -> ZERO 7,200 time* IPCs/sec! + Inline Images!)
+    const nxui::Rect msgArea{card.x + 18.f, hdr.bottom() + 12.f, card.width - 36.f, card.height - 166.f};
+    const auto& lines = m_cachedChatLines;
+    const bool loading = m_discord.loading(m_activeChannelId);
+
+    ren.pushClipRect(msgArea);
+    if (loading && lines.empty()) {
+        m_chatMaxScrollLines = 0;
+        ren.drawText("Loading messages...", {msgArea.center().x - 80.f, msgArea.center().y - 10.f},
+                     &m_fonts.body, pal.textSecondary);
+    } else if (lines.empty()) {
+        m_chatMaxScrollLines = 0;
+        ren.drawText("No messages yet — press A to say hi!",
+                     {msgArea.center().x - 140.f, msgArea.center().y - 10.f}, &m_fonts.body, pal.textSecondary);
+    } else {
+        float curY = msgArea.bottom() - 8.f + static_cast<float>(m_chatScrollLines) * 28.f;
+        const float maxBubbleW = msgArea.width * 0.72f;
+        float totalContentH = 0.f;
+
+        for (int i = static_cast<int>(lines.size()) - 1; i >= 0; --i) {
+            const auto& ln = lines[i];
+            const bool hasMedia = !ln.media.empty();
+            std::string body = ln.text;
+            if (body.empty() && !hasMedia) body = ln.emojis.empty() ? "[attachment]" : "[emoji]";
+            auto wrapped = body.empty() ? std::vector<std::string>{}
+                                        : draw::wrapLines(body, m_fonts.small, maxBubbleW - 28.f, 5);
+
+            float textW = 0.f;
+            for (const auto& wline : wrapped) textW = std::max(textW, m_fonts.small.measure(wline).x);
+            std::string hdrLine = ln.mine ? (ln.pending ? "Sending..." : (ln.failed ? "Failed" : ln.time))
+                                          : (ln.author + (ln.time.empty() ? "" : ("  •  " + ln.time)));
+            textW = std::max(textW, m_fonts.micro.measure(hdrLine).x);
+
+            // Compute inline media box dimensions (aspect-preserving, capped at 260x168)
+            float mediaW = 0.f, mediaH = 0.f;
+            if (hasMedia) {
+                const auto& md = ln.media[0];
+                float mw = (md.w > 0) ? static_cast<float>(md.w) : 220.f;
+                float mh = (md.h > 0) ? static_cast<float>(md.h) : 140.f;
+                const float sc = std::min(std::min(260.f / mw, 168.f / mh), 1.0f);
+                mediaW = std::max(84.f, mw * sc);
+                mediaH = std::max(64.f, mh * sc);
+                textW = std::max(textW, mediaW);
+            }
+
+            const float bw = std::clamp(textW + 30.f, 118.f, maxBubbleW);
+            const float bh = 28.f + static_cast<float>(wrapped.size()) * 20.f
+                           + (hasMedia ? (mediaH + 10.f) : 0.f) + 10.f;
+            curY -= bh;
+            totalContentH += bh + 10.f;
+
+            if (curY + bh >= msgArea.y - 20.f && curY <= msgArea.bottom() + 20.f) {
+                const float bx = ln.mine ? (msgArea.right() - bw - 6.f) : (msgArea.x + 48.f);
+                const nxui::Rect bub{bx, curY, bw, bh};
+
+                if (!ln.mine) {
+                    const nxui::Rect mav{msgArea.x + 4.f, curY + 4.f, 34.f, 34.f};
+                    if (const auto* tex = m_social.getAvatarTexture(ln.avatarUrl)) {
+                        draw::drawTextureCoverRounded(ren, tex, mav, 17.f);
+                    } else {
+                        ren.drawCircle(mav.center(), 17.f, nxui::Color(0x5865F2FFu));
+                    }
+                }
+
+                nxui::Color bubBg = ln.mine
+                    ? (ln.failed ? nxui::Color(0xE05252FFu) : pal.accentMint)
+                    : (pal.isDark ? nxui::Color(0x272C37FFu) : nxui::Color(0xEFF3F8FFu));
+                ren.drawRoundedRect(bub, bubBg, 16.f);
+
+                nxui::Color nameCol = ln.mine ? nxui::Color(0xFFFFFFCCu)
+                                    : (ln.color ? nxui::Color((ln.color << 8) | 0xFFu) : pal.accentMint);
+                ren.drawText(draw::ellipsize(hdrLine, m_fonts.micro, bw - 24.f),
+                             {bub.x + 14.f, bub.y + 8.f}, &m_fonts.micro, nameCol);
+
+                float ty = bub.y + 26.f;
+                const nxui::Color txtCol = ln.mine ? nxui::Color::white() : pal.textPrimary;
+                for (const auto& wl : wrapped) {
+                    ren.drawText(wl, {bub.x + 14.f, ty}, &m_fonts.small, txtCol);
+                    ty += 20.f;
+                }
+
+                // Inline Discord image / GIF preview / sticker!
+                if (hasMedia) {
+                    const auto& md = ln.media[0];
+                    const std::string& imgUrl = md.fallback.empty() ? md.url : md.fallback;
+                    const nxui::Rect imgR{bub.x + 14.f, ty + 4.f, mediaW, mediaH};
+                    if (const auto* mtex = m_social.getAvatarTexture(imgUrl, 320)) {
+                        draw::drawTextureCoverRounded(ren, mtex, imgR, 12.f);
+                    } else {
+                        ren.drawRoundedRect(imgR, pal.cardSubtle, 12.f);
+                        ren.drawText(md.animated ? "Loading GIF..." : "Loading image...",
+                                     {imgR.x + 12.f, imgR.center().y - 7.f}, &m_fonts.micro, pal.textMuted);
+                    }
+                    if (md.animated) {
+                        const nxui::Rect gBadge{imgR.x + 8.f, imgR.y + 8.f, 34.f, 18.f};
+                        ren.drawRoundedRect(gBadge, nxui::Color(0x000000B0u), 6.f);
+                        ren.drawText("GIF", {gBadge.x + 7.f, gBadge.y + 2.f}, &m_fonts.micro, nxui::Color::white());
+                    }
+                }
+            }
+            curY -= 10.f;
+        }
+        m_chatMaxScrollLines = (totalContentH > msgArea.height)
+            ? (static_cast<int>((totalContentH - msgArea.height) / 28.f) + 2)
+            : 0;
+        if (m_chatScrollLines > m_chatMaxScrollLines) m_chatScrollLines = m_chatMaxScrollLines;
+    }
+    ren.popClipRect();
+
+    // Optional 1-Tap Quick-Reply Strip right above composer
+    if (m_quickReplyOpen) {
+        const float qrY = card.bottom() - 134.f;
+        const float qrW = (card.width - 36.f - 32.f) / 5.f;
+        for (int i = 0; i < 5; ++i) {
+            const nxui::Rect qr{card.x + 18.f + i * (qrW + 8.f), qrY, qrW, 40.f};
+            const bool sel = (i == m_quickReplyCursor);
+            ren.drawRoundedRect(qr, sel ? pal.accentMint : pal.cardSubtle, 20.f);
+            if (sel) ren.drawRoundedRectOutline(qr, nxui::Color::white(), 20.f, 1.5f);
+            std::string ql = draw::ellipsize(kQuickReplies[i], m_fonts.micro, qrW - 14.f);
+            nxui::Vec2 qsz = m_fonts.micro.measure(ql);
+            ren.drawText(ql, {qr.center().x - qsz.x * 0.5f, qr.center().y - qsz.y * 0.5f},
+                         &m_fonts.micro, sel ? nxui::Color::white() : pal.textPrimary);
+        }
+    }
+
+    // Bottom Message Composer Bar (respects read-only channel permissions!)
+    const bool chanCanSend = m_discord.canSend(m_activeChannelId);
+    const nxui::Rect comp{card.x + 18.f, card.bottom() - 80.f,
+                          chanCanSend ? (card.width - 160.f) : (card.width - 36.f), 48.f};
+    ren.drawRoundedRect(comp, pal.cardSubtle, 24.f);
+    ren.drawRoundedRectOutline(comp,
+        (chanCanSend && m_socialFocus == 1) ? pal.accentMint.withAlpha(0.75f) : pal.cardDivider, 24.f, 1.3f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, chanCanSend ? draw::icon::kChat : draw::icon::kLock,
+                            {comp.x + 24.f, comp.center().y}, chanCanSend ? pal.accentMint : pal.textMuted, 19.f);
+    if (chanCanSend) {
+        ren.drawText("A: Type message to " + draw::ellipsize(m_activeChatTitle, m_fonts.small, comp.width - 190.f) + "...",
+                     {comp.x + 44.f, comp.center().y - 8.5f}, &m_fonts.small, pal.textSecondary);
+    } else {
+        ren.drawText("Read-only channel (no permission to send messages)",
+                     {comp.x + 44.f, comp.center().y - 8.5f}, &m_fonts.small, pal.textMuted);
+    }
+
+    if (chanCanSend) {
+        const nxui::Rect qrBtn{comp.right() + 10.f, comp.y, 114.f, 48.f};
+        ren.drawRoundedRect(qrBtn, m_quickReplyOpen ? pal.accentMint : nxui::Color(0x5865F2FFu), 24.f);
+        nxui::Vec2 qrsz = m_fonts.small.measure("X: Quick");
+        ren.drawText("X: Quick", {qrBtn.center().x - qrsz.x * 0.5f, qrBtn.center().y - qrsz.y * 0.5f - 0.5f},
+                     &m_fonts.small, nxui::Color::white());
+    }
+
+    ren.drawText(chanCanSend
+                     ? "Up/Down: Scroll   •   A: Keyboard   •   X: Quick Reply   •   B / Left: Back to Friends"
+                     : "Up/Down: Scroll   •   B / Left: Back to Friends",
+                 {card.x + 24.f, card.bottom() - 22.f}, &m_fonts.micro, pal.textMuted);
+}
+
+} // namespace cocoon

@@ -1,0 +1,41 @@
+# Third-Party Notices & Licenses
+
+**Chrysalis-NX** builds on top of the Nintendo Switch open-source homebrew ecosystem. Every third-party component, shader, loader, and font bundled or referenced by this repository is credited below along with its license.
+
+---
+
+## Core Libraries & Upstream Components
+
+| Component | Upstream Project | License | License Text |
+| --- | --- | --- | --- |
+| **libnxui** & deko3d GLSL shaders (`app/shaders/*.glsl`) | [PoloNX/SwitchU](https://github.com/PoloNX/SwitchU) | GPL-3.0 | `LICENSE` |
+| **QLaunch Daemon & SMI protocol** (`daemon/`, `third_party/common/`) | [PoloNX/SwitchU](https://github.com/PoloNX/SwitchU) & [CardsNX / HomeNX](https://github.com/HomeNX) | GPL-3.0 | `LICENSE` |
+| **Discord Client Stack** (`app/source/discord_stack/`) | SwitchCord / CardsNX / HomeNX | GPL-3.0 | `LICENSE` |
+| **YouTube Music Client & PCM Mixer** (`app/source/ytmusic_stack/`) | Switube / CardsNX | GPL-3.0 | `LICENSE` |
+| **Atmosphère-libs (`libstratosphere`, `libvapours`)** | [Atmosphere-NX/Atmosphere-libs](https://github.com/Atmosphere-NX/Atmosphere-libs) | GPL-2.0 | `licenses/GPL-2.0-Atmosphere.txt` |
+| **libhaze** (USB MTP responder) | [Atmosphere-NX/Atmosphere](https://github.com/Atmosphere-NX/Atmosphere) | GPL-2.0 | `licenses/GPL-2.0-Atmosphere.txt` |
+| **uLoader** (`loaders/loader/`) | [XorTroll/uLaunch](https://github.com/XorTroll/uLaunch) | GPL-2.0 | `loaders/loader/README.md` |
+| **nx-hbloader v2.4.5** (`loaders/loader_app/`, `loaders/loader_app_39bit/`) | [switchbrew/nx-hbloader](https://github.com/switchbrew/nx-hbloader) | ISC | `loaders/loader_app/README.md` |
+| **libnx & devkitA64 portlibs** (deko3d, FFmpeg, SDL2, SDL2_mixer, curl, mbedTLS, libwebp, libpng, FreeType) | [devkitPro](https://devkitpro.org/) / [switchbrew/libnx](https://github.com/switchbrew/libnx) | ISC / MIT / LGPL / GPL | Upstream portlibs |
+| **nlohmann/json** (`app/third_party/nlohmann/`) | [nlohmann/json](https://github.com/nlohmann/json) | MIT | Embedded in header |
+| **yyjson** (`app/source/discord_stack/third_party/`) | [ibireme/yyjson](https://github.com/ibireme/yyjson) | MIT | Embedded in source |
+| **QR Code Generator** (`app/source/discord_stack/third_party/`) | [nayuki/QR-Code-generator](https://github.com/nayuki/QR-Code-generator) | MIT | Embedded in source |
+| **stb_image / stb_image_resize** (`third_party/nxui/include/nxui/third_party/stb/`) | [nothings/stb](https://github.com/nothings/stb) | MIT / Public Domain | Embedded in headers |
+
+### License Compatibility Note (GPL-2.0 vs GPL-3.0)
+Like upstream SwitchU and CardsNX, Chrysalis-NX's QLaunch daemon links `libstratosphere` (GPL-2.0) and the UI binary links `libhaze` (GPL-2.0) alongside GPL-3.0 components (`libnxui`, SwitchU, Switube). Because GPL-2.0-only and GPL-3.0 are legally incompatible when distributed as combined binaries, please keep this in mind if redistributing compiled binaries; complete corresponding source code is provided in this repository and its submodules.
+
+---
+
+## Bundled Fonts & Root Certificates
+
+| Asset | Source | License | License Text |
+| --- | --- | --- | --- |
+| **Poppins** (`Poppins-{Regular,Medium,SemiBold,Bold}.ttf`) | [Indian Type Foundry / Google Fonts](https://github.com/itfoundry/Poppins) | SIL Open Font License 1.1 | `licenses/OFL-1.1.txt` |
+| **DejaVu Sans** (`DejaVuSans.ttf`) | [DejaVu Fonts](https://dejavu-fonts.github.io/) | Bitstream Vera / Arev / Public Domain | `licenses/DejaVu-LICENSE.txt` |
+| **Material Icons** (`MaterialIcons-Regular.ttf`) | [Google Material Design Icons](https://github.com/google/material-design-icons) | Apache License 2.0 | `licenses/Apache-2.0.txt` |
+| **TLS Root Certificates** (`app/romfs/certs/*.pem`) | ISRG Root X1/X2, Google Trust Services R1/R3/R4, GlobalSign R3 | Public CA Root Certificates | Mozilla / CA roots |
+| **Default UI Sound Effects** (`app/romfs/sounds/*.wav`) | Original procedurally synthesized clean-room WAVs | GPL-3.0 (Chrysalis-NX) | `LICENSE` |
+| **Nintendo Controller Button Glyphs** | Loaded at runtime from Horizon OS via `plGetSharedFontByType(PlSharedFontType_NintendoExt)` | Not distributed by this repository | Console firmware |
+
+No copyrighted Nintendo fonts, background music, sound effects, firmware files, or cryptographic keys are included in this repository.

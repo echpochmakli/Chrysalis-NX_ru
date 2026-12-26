@@ -1,0 +1,39 @@
+# Build artifacts & release archives
+build/
+build-*/
+dist/
+*.nro
+*.nso
+*.npdm
+*.nacp
+*.elf
+*.nsp
+*.dksh
+*.o
+*.a
+*.zip
+
+# Keep explicitly vendored loader binaries (documented in loaders/*/README.md)
+!loaders/loader/main
+!loaders/loader/main.npdm
+!loaders/loader_app/main
+!loaders/loader_app/main.npdm
+
+# Runtime logs, caches & personal credentials (never commit!)
+*.log
+*.log.old
+*.bak
+*.tmp
+config.json
+discord.json
+discord_accounts.json
+yt_auth.json
+yt_playlists.json
+yt_recent.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,439 @@
+#include "services/AlbumManager.hpp"
+#include "core/WorkerAffinity.hpp"
+#include <switchu/sd_commit.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+
+namespace fs = std::filesystem;
+
+namespace cocoon {
+
+namespace {
+const char* monthShort(int m) {
+    static constexpr const char* kM[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    return (m >= 1 && m <= 12) ? kM[m - 1] : "---";
+}
+
+// Find the real .mp4 file on SD for a caps:a movie entry by matching its YYYYMMDDHHMMSS prefix.
+std::string findAlbumMovieOnSd(const CapsAlbumFileId& fid) {
+    const auto& dt = fid.datetime;
+    char prefix[24]{};
+    std::snprintf(prefix, sizeof(prefix), "%04u%02u%02u%02u%02u%02u%02u",
+                  dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.id);
+    char subDir[32]{};
+    std::snprintf(subDir, sizeof(subDir), "/%04u/%02u/%02u", dt.year, dt.month, dt.day);
+
+    std::error_code ec;
+    const char* roots[] = {
+        "sdmc:/Nintendo/Album",
+        "sdmc:/emuMMC/RAW1/Nintendo/Album",
+        "sdmc:/emuMMC/SD00/Nintendo/Album",
+    };
+    for (const char* root : roots) {
+        fs::path dir = std::string(root) + subDir;
+        if (!fs::is_directory(dir, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string fn = entry.path().filename().string();
+            auto ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext == ".mp4" && fn.rfind(prefix, 0) == 0) {
+                return entry.path().string();
+            }
+        }
+    }
+    return {};
+}
+} // namespace
+
+AlbumShot AlbumManager::makeCapsaShot(const CapsAlbumEntry& ent, bool isVideo) {
+    AlbumShot s;
+    s.useCapsa = true;
+    s.isVideo = isVideo;
+    s.fileId = ent.file_id;
+    s.titleId = ent.file_id.application_id;
+
+    const auto& dt = ent.file_id.datetime;
+    char sortBuf[24]{};
+    std::snprintf(sortBuf, sizeof(sortBuf), "%04u%02u%02u%02u%02u%02u%02u",
+                  dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.id);
+    s.sortKey = sortBuf;
+
+    char uniqBuf[64]{};
+    std::snprintf(uniqBuf, sizeof(uniqBuf), "capsa:%u:%u:%016lX:%s",
+                  static_cast<unsigned>(ent.file_id.storage),
+                  static_cast<unsigned>(ent.file_id.content),
+                  static_cast<unsigned long>(s.titleId),
+                  sortBuf);
+    s.uniqueKey = uniqBuf;
+
+    char dBuf[32]{};
+    std::snprintf(dBuf, sizeof(dBuf), "%s %u, %04u", monthShort(dt.month), dt.day, dt.year);
+    s.dateLabel = dBuf;
+
+    int hr12 = dt.hour % 12;
+    if (hr12 == 0) hr12 = 12;
+    char tBuf[24]{};
+    std::snprintf(tBuf, sizeof(tBuf), "%d:%02u %s", hr12, dt.minute, (dt.hour >= 12) ? "PM" : "AM");
+    s.timeLabel = tBuf;
+    return s;
+}
+
+AlbumShot AlbumManager::parseFsShotPath(const std::string& path, bool isVideo) {
+    AlbumShot s;
+    s.useCapsa = false;
+    s.isVideo = isVideo;
+    s.path = path;
+    s.uniqueKey = "fs:" + path;
+    std::string fname = fs::path(path).filename().string();
+
+    if (fname.size() >= 14) {
+        bool allDigits = true;
+        for (int i = 0; i < 14; ++i) {
+            if (fname[i] < '0' || fname[i] > '9') { allDigits = false; break; }
+        }
+        if (allDigits) {
+            s.sortKey = fname.substr(0, 14);
+            int yr = std::stoi(fname.substr(0, 4));
+            int mo = std::stoi(fname.substr(4, 2));
+            int dy = std::stoi(fname.substr(6, 2));
+            int hr = std::stoi(fname.substr(8, 2));
+            int mn = std::stoi(fname.substr(10, 2));
+
+            char dBuf[32]{};
+            std::snprintf(dBuf, sizeof(dBuf), "%s %d, %04d", monthShort(mo), dy, yr);
+            s.dateLabel = dBuf;
+
+            int hr12 = hr % 12;
+            if (hr12 == 0) hr12 = 12;
+            char tBuf[24]{};
+            std::snprintf(tBuf, sizeof(tBuf), "%d:%02d %s", hr12, mn, (hr >= 12) ? "PM" : "AM");
+            s.timeLabel = tBuf;
+            return s;
+        }
+    }
+
+    s.sortKey = fname;
+    s.dateLabel = isVideo ? "Switch Video" : "Switch Capture";
+    return s;
+}
+
+void AlbumManager::rebuildTitleIndexLocked() {
+    m_byTitleId.clear();
+    for (int i = 0; i < static_cast<int>(m_shots.size()); ++i) {
+        if (m_shots[i].titleId != 0) {
+            m_byTitleId[m_shots[i].titleId].push_back(i);
+        }
+    }
+}
+
+void AlbumManager::startScan() {
+    if (m_scanning.exchange(true)) return;
+    m_stop.store(false);
+
+    if (m_scanThread.joinable()) m_scanThread.join();
+    m_scanThread = std::thread([this]() {
+        moveToWorkerCores();
+        std::vector<AlbumShot> found;
+
+        // 1. Primary: Horizon OS caps:a service (gives exact ApplicationId per screenshot & movie!)
+        for (CapsAlbumStorage stor : {CapsAlbumStorage_Sd, CapsAlbumStorage_Nand}) {
+            if (m_stop.load()) break;
+            u64 count = 0;
+            if (R_FAILED(capsaGetAlbumFileCount(stor, &count)) || count == 0)
+                continue;
+            const u64 cap = std::min<u64>(count, 2000);
+            std::vector<CapsAlbumEntry> entries(cap);
+            u64 outCount = 0;
+            if (R_SUCCEEDED(capsaGetAlbumFileList(stor, &outCount, entries.data(), cap))) {
+                for (u64 i = 0; i < outCount && !m_stop.load(); ++i) {
+                    const u8 c = entries[i].file_id.content;
+                    if (c == CapsAlbumFileContents_ScreenShot ||
+                        c == CapsAlbumFileContents_ExtraScreenShot) {
+                        found.push_back(makeCapsaShot(entries[i], false));
+                    } else if (c == CapsAlbumFileContents_Movie ||
+                               c == CapsAlbumFileContents_ExtraMovie) {
+                        found.push_back(makeCapsaShot(entries[i], true));
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: filesystem scan if caps:a returned nothing
+        if (found.empty() && !m_stop.load()) {
+            std::error_code ec;
+            const char* roots[] = {
+                "sdmc:/Nintendo/Album",
+                "sdmc:/emuMMC/RAW1/Nintendo/Album",
+                "sdmc:/emuMMC/SD00/Nintendo/Album"
+            };
+            for (const char* root : roots) {
+                if (!fs::is_directory(root, ec)) continue;
+                for (const auto& entry : fs::recursive_directory_iterator(
+                         root, fs::directory_options::skip_permission_denied, ec)) {
+                    if (m_stop.load()) break;
+                    if (!entry.is_regular_file(ec)) continue;
+                    auto ext = entry.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") {
+                        found.push_back(parseFsShotPath(entry.path().string(), false));
+                    } else if (ext == ".mp4") {
+                        found.push_back(parseFsShotPath(entry.path().string(), true));
+                    }
+                    if (found.size() >= 600) break;
+                }
+                if (!found.empty()) break;
+            }
+        }
+
+        std::sort(found.begin(), found.end(),
+                  [](const AlbumShot& a, const AlbumShot& b) {
+                      return a.sortKey > b.sortKey;
+                  });
+
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            bool changed = (found.size() != m_shots.size());
+            if (!changed) {
+                for (size_t i = 0; i < found.size(); ++i) {
+                    if (found[i].uniqueKey != m_shots[i].uniqueKey) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed || m_shots.empty()) {
+                m_shots = std::move(found);
+                m_failedKeys.clear();
+                rebuildTitleIndexLocked();
+            }
+        }
+        m_scanning.store(false);
+    });
+
+    if (!m_decodeThread.joinable()) {
+        m_decodeThread = std::thread(&AlbumManager::workerLoop, this);
+    }
+}
+
+void AlbumManager::shutdown() {
+    m_stop.store(true);
+    m_decodeCv.notify_all();
+    if (m_scanThread.joinable()) m_scanThread.join();
+    if (m_decodeThread.joinable()) m_decodeThread.join();
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_jobs.clear();
+        m_ready.clear();
+        m_inFlight.clear();
+    }
+    m_previewMap.clear();
+    m_previewLru.clear();
+    m_fullMap.clear();
+    m_fullLru.clear();
+}
+
+std::vector<AlbumShot> AlbumManager::shotsSnapshot() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return m_shots;
+}
+
+int AlbumManager::totalCount() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return static_cast<int>(m_shots.size());
+}
+
+bool AlbumManager::getShot(int index, AlbumShot& out) const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    if (index < 0 || index >= static_cast<int>(m_shots.size())) return false;
+    out = m_shots[index];
+    return true;
+}
+
+std::vector<int> AlbumManager::shotIndicesForTitle(uint64_t titleId) const {
+    if (titleId == 0) return {};
+    std::lock_guard<std::mutex> lk(m_mutex);
+    auto it = m_byTitleId.find(titleId);
+    if (it == m_byTitleId.end()) return {};
+    return it->second;
+}
+
+std::string AlbumManager::deleteShot(int index) {
+    AlbumShot target;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (index < 0 || index >= static_cast<int>(m_shots.size()))
+            return "Invalid album capture index.";
+        target = m_shots[index];
+    }
+
+    if (target.useCapsa) {
+        Result rc = capsaDeleteAlbumFile(&target.fileId);
+        if (R_FAILED(rc)) {
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), "Delete failed (0x%08X)", rc);
+            return buf;
+        }
+    } else if (!target.path.empty()) {
+        std::error_code ec;
+        if (!fs::remove(target.path, ec) || ec) {
+            return "Could not delete file from microSD.";
+        }
+    } else {
+        return "Nothing to delete.";
+    }
+
+    switchu::commitSdCard("album_delete");
+
+    const std::string pKey = "P:" + target.uniqueKey;
+    const std::string fKey = "F:" + target.uniqueKey;
+    if (auto it = m_previewMap.find(pKey); it != m_previewMap.end()) {
+        m_previewLru.erase(it->second);
+        m_previewMap.erase(it);
+    }
+    if (auto it = m_fullMap.find(fKey); it != m_fullMap.end()) {
+        m_fullLru.erase(it->second);
+        m_fullMap.erase(it);
+    }
+
+    std::lock_guard<std::mutex> lk(m_mutex);
+    if (index >= 0 && index < static_cast<int>(m_shots.size()) &&
+        m_shots[index].uniqueKey == target.uniqueKey) {
+        m_shots.erase(m_shots.begin() + index);
+        rebuildTitleIndexLocked();
+    }
+    return {};
+}
+
+std::string AlbumManager::resolveVideoPath(int index) const {
+    AlbumShot shot;
+    if (!getShot(index, shot) || !shot.isVideo) return {};
+    if (!shot.path.empty()) return shot.path;
+    if (shot.useCapsa) return findAlbumMovieOnSd(shot.fileId);
+    return {};
+}
+
+void AlbumManager::workerLoop() {
+    moveToWorkerCores();
+
+    while (!m_stop.load()) {
+        DecodeJob job;
+        {
+            std::unique_lock<std::mutex> lk(m_mutex);
+            m_decodeCv.wait(lk, [this] { return m_stop.load() || !m_jobs.empty(); });
+            if (m_stop.load()) break;
+            job = std::move(m_jobs.front());
+            m_jobs.pop_front();
+        }
+
+        img::DecodedImage decoded;
+        if (job.useCapsa) {
+            // Allocate JPEG scratch lazily only during decode (frees 1 MiB when idle!)
+            std::vector<uint8_t> capsaBuf(1024 * 1024);
+            u64 outSize = 0;
+            Result rc = job.isVideo
+                ? capsaLoadAlbumFileThumbnail(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size())
+                : capsaLoadAlbumFile(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
+            if (R_SUCCEEDED(rc) && outSize > 32 && outSize <= capsaBuf.size()) {
+                decoded = img::decodeMemory(capsaBuf.data(), static_cast<size_t>(outSize), job.maxSide);
+            }
+        } else if (!job.isVideo) {
+            decoded = img::decodeFile(job.path, job.maxSide);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            if (decoded.valid() && !m_stop.load()) {
+                m_ready.push_back({job.key, job.maxSide > 640, std::move(decoded)});
+            } else {
+                m_inFlight.erase(job.key);
+                m_failedKeys[job.key] = true; // Never re-attempt broken/unsupported local media at 60 FPS!
+            }
+        }
+    }
+}
+
+void AlbumManager::pumpUploads(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxPerFrame) {
+    for (int i = 0; i < maxPerFrame; ++i) {
+        DecodedReady item;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            if (m_ready.empty()) break;
+            item = std::move(m_ready.front());
+            m_ready.pop_front();
+            m_inFlight.erase(item.key);
+        }
+
+        auto tex = std::make_unique<nxui::Texture>();
+        if (!tex->loadFromPixels(gpu, ren, item.img.rgba.data(), item.img.width, item.img.height))
+            continue;
+
+        auto& lru = item.fullRes ? m_fullLru : m_previewLru;
+        auto& map = item.fullRes ? m_fullMap : m_previewMap;
+        const size_t maxKeep = item.fullRes ? kMaxFullCached : kMaxPreviewCached;
+
+        auto it = map.find(item.key);
+        if (it != map.end()) {
+            it->second->tex = std::move(tex);
+            lru.splice(lru.begin(), lru, it->second);
+        } else {
+            lru.push_front({item.key, std::move(tex)});
+            map[item.key] = lru.begin();
+            while (lru.size() > maxKeep) {
+                map.erase(lru.back().key);
+                lru.pop_back();
+            }
+        }
+    }
+}
+
+const nxui::Texture* AlbumManager::getTexture(int index, bool fullRes) {
+    AlbumShot shot;
+    if (!getShot(index, shot)) return nullptr;
+
+    const int maxSide = fullRes ? 1280 : 640;
+    const std::string key = (fullRes ? "F:" : "P:") + shot.uniqueKey;
+    auto& lru = fullRes ? m_fullLru : m_previewLru;
+    auto& map = fullRes ? m_fullMap : m_previewMap;
+
+    auto it = map.find(key);
+    if (it != map.end()) {
+        lru.splice(lru.begin(), lru, it->second);
+        return it->second->tex.get();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (m_failedKeys.find(key) == m_failedKeys.end() &&
+            m_inFlight.find(key) == m_inFlight.end() && m_jobs.size() < 14) {
+            m_inFlight[key] = true;
+            m_jobs.push_back({key, shot.useCapsa, shot.isVideo, shot.fileId, shot.path, maxSide});
+            m_decodeCv.notify_one();
+        }
+    }
+
+    // Never flash black in fullscreen while full-res decodes: return preview texture as fallback!
+    if (fullRes) {
+        const std::string pKey = "P:" + shot.uniqueKey;
+        auto pit = m_previewMap.find(pKey);
+        if (pit != m_previewMap.end()) {
+            m_previewLru.splice(m_previewLru.begin(), m_previewLru, pit->second);
+            return pit->second->tex.get();
+        }
+    }
+    return nullptr;
+}
+
+void AlbumManager::trimTextures() {
+    m_fullMap.clear();
+    m_fullLru.clear();
+    m_previewMap.clear();
+    m_previewLru.clear();
+}
+
+} // namespace cocoon

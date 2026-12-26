@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b></i>
+  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b></i><br/>
+  <i>Inspired by <b>Cocoon</b>, <b>CardsNX / HomeNX</b>, <b>SwitchU</b>, <b>uLaunch</b>, <b>Switube</b>, <b>SwitchCord</b> &amp; <b>Tico</b>.</i>
 </p>
 
 ---
@@ -106,13 +107,15 @@ cd Chrysalis-NX
 # Build all Switch binaries inside the devkitPro Switch container (Podman or Docker):
 podman run --rm -v "$PWD":/work:Z -w /work ghcr.io/autorunhq/switch-dev:2026.10.05 ./build.sh
 
-# Package drop-in SD card release ZIP (dist/Chrysalis-NX-v1.0.0.zip):
-./scripts/package_release.sh 1.0.0
+# Package drop-in SD card release ZIP (dist/Chrysalis-NX-v1.1.1.zip):
+./scripts/package_release.sh 1.1.1
 ```
 
 ---
 
-## Credits & License
+## Inspiration, Credits & License
+
+Chrysalis-NX was heavily inspired by the visual polish of **Cocoon** and the amazing Switch custom HOME & homebrew community — especially **CardsNX / HomeNX**, **SwitchU**, **uLaunch**, **Switube**, **SwitchCord**, and **Tico**.
 
 Chrysalis-NX is released under the **GNU General Public License v3.0** (`LICENSE`).  
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `licenses/` for full attribution and license details for `libnxui` (PoloNX/SwitchU), CardsNX/HomeNX, Switube, SwitchCord, Atmosphère (`libstratosphere`, `libhaze`), `uLoader` (XorTroll/uLaunch), `nx-hbloader` (switchbrew), Poppins, DejaVu Sans, and Material Icons.

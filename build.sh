@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
 TOOLCHAIN="${DEVKITPRO}/cmake/Switch.cmake"
 JOBS="${JOBS:-$(nproc)}"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.1.0}"
 
 export DEVKITPRO
 export PATH="${DEVKITPRO}/tools/bin:${DEVKITPRO}/devkitA64/bin:${PATH}"
@@ -27,6 +27,14 @@ if [ ! -f "${STRATO_LIB}" ]; then
         exit 1
     fi
     echo "Building libstratosphere (first build only)..."
+    if ! grep -q "pglGetHostContentMetaInfo" "${DEVKITPRO}/libnx/include/switch/services/pgl.h" 2>/dev/null; then
+        if command -v dkp-pacman >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
+            echo "Updating libnx via dkp-pacman for Atmosphere-libs compatibility..."
+            dkp-pacman -Sy --noconfirm libnx
+        else
+            echo "WARNING: libnx pgl.h appears outdated for Atmosphere-libs. Run: dkp-pacman -Sy --noconfirm libnx" >&2
+        fi
+    fi
     make -C "${ROOT}/third_party/Atmosphere-libs/libstratosphere" -j"${JOBS}" nx_release
 else
     echo "Using existing ${STRATO_LIB}"

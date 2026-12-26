@@ -16,7 +16,7 @@
 | **libhaze** (USB MTP responder) | [Atmosphere-NX/Atmosphere](https://github.com/Atmosphere-NX/Atmosphere) | GPL-2.0 | `licenses/GPL-2.0-Atmosphere.txt` |
 | **uLoader** (`loaders/loader/`) | [XorTroll/uLaunch](https://github.com/XorTroll/uLaunch) | GPL-2.0 | `loaders/loader/README.md` |
 | **nx-hbloader v2.4.5** (`loaders/loader_app/`, `loaders/loader_app_39bit/`) | [switchbrew/nx-hbloader](https://github.com/switchbrew/nx-hbloader) | ISC | `loaders/loader_app/README.md` |
-| **libnx & devkitA64 portlibs** (deko3d, FFmpeg, SDL2, SDL2_mixer, curl, mbedTLS, libwebp, libpng, FreeType) | [devkitPro](https://devkitpro.org/) / [switchbrew/libnx](https://github.com/switchbrew/libnx) | ISC / MIT / LGPL / GPL | Upstream portlibs |
+| **libnx & devkitA64 portlibs** (deko3d, FFmpeg, SDL2, SDL2_mixer, curl, mbedTLS, minizip, libwebp, libpng, FreeType) | [devkitPro](https://devkitpro.org/) / [switchbrew/libnx](https://github.com/switchbrew/libnx) | ISC / MIT / LGPL / GPL | Upstream portlibs |
 | **nlohmann/json** (`app/third_party/nlohmann/`) | [nlohmann/json](https://github.com/nlohmann/json) | MIT | Embedded in header |
 | **yyjson** (`app/source/discord_stack/third_party/`) | [ibireme/yyjson](https://github.com/ibireme/yyjson) | MIT | Embedded in source |
 | **QR Code Generator** (`app/source/discord_stack/third_party/`) | [nayuki/QR-Code-generator](https://github.com/nayuki/QR-Code-generator) | MIT | Embedded in source |
@@ -34,7 +34,7 @@ Like upstream SwitchU and CardsNX, Chrysalis-NX's QLaunch daemon links `libstrat
 | **Poppins** (`Poppins-{Regular,Medium,SemiBold,Bold}.ttf`) | [Indian Type Foundry / Google Fonts](https://github.com/itfoundry/Poppins) | SIL Open Font License 1.1 | `licenses/OFL-1.1.txt` |
 | **DejaVu Sans** (`DejaVuSans.ttf`) | [DejaVu Fonts](https://dejavu-fonts.github.io/) | Bitstream Vera / Arev / Public Domain | `licenses/DejaVu-LICENSE.txt` |
 | **Material Icons** (`MaterialIcons-Regular.ttf`) | [Google Material Design Icons](https://github.com/google/material-design-icons) | Apache License 2.0 | `licenses/Apache-2.0.txt` |
-| **TLS Root Certificates** (`app/romfs/certs/*.pem`) | ISRG Root X1/X2, Google Trust Services R1/R3/R4, GlobalSign R3 | Public CA Root Certificates | Mozilla / CA roots |
+| **TLS Root Certificates** (`app/romfs/certs/*.pem`) | ISRG Root X1/X2, Google Trust Services R1/R3/R4, GlobalSign R3, Sectigo Root E46, USERTrust ECC | Public CA Root Certificates | Mozilla / CA roots |
 | **Default UI Sound Effects** (`app/romfs/sounds/*.wav`) | Original procedurally synthesized clean-room WAVs | GPL-3.0 (Chrysalis-NX) | `LICENSE` |
 | **Nintendo Controller Button Glyphs** | Loaded at runtime from Horizon OS via `plGetSharedFontByType(PlSharedFontType_NintendoExt)` | Not distributed by this repository | Console firmware |
 

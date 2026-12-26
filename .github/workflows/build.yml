@@ -25,6 +25,9 @@ jobs:
           path: third_party/Atmosphere-libs/libstratosphere/lib
           key: stratosphere-${{ hashFiles('.gitmodules') }}
 
+      - name: Update libnx for Atmosphere-libs
+        run: dkp-pacman -Sy --noconfirm libnx
+
       - name: Build all Chrysalis-NX Switch binaries
         run: |
           chmod +x build.sh scripts/package_release.sh

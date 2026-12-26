@@ -1133,11 +1133,11 @@ void CocoonApp::onUpdate(float dt) {
             }
         }
     }
-    if (!m_albumScanStarted && m_time >= 4.0f && m_lib.ready()) {
+    if (!m_albumScanStarted && m_time >= 1.5f && m_lib.ready()) {
         m_albumScanStarted = true;
         m_album.startScan();
     }
-    m_album.pumpUploads(gpu, ren, 2);
+    m_album.pumpUploads(gpu, ren, (m_screen == ActiveScreen::Picnic) ? 4 : 2);
 
     // CardsNX 3-texture deko3d ring buffer + in-place uploadTexture() (zero flicker / zero VRAM thrashing!)
     if (m_picnicVideoOpen && m_videoPlayer.isOpen()) {
@@ -3048,7 +3048,7 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
     const nxui::Rect mainFrame{74.f, 128.f, 736.f, 434.f};
     draw::drawShadow(ren, mainFrame, 24.f, 0.24f);
     ren.drawRoundedRect(mainFrame, nxui::Color::white(), 24.f);
-    if (const auto* tex = m_album.getTexture(m_picnicIndex, false)) {
+    if (const auto* tex = m_album.getTexture(m_picnicIndex, !curShot.isVideo)) {
         draw::drawTextureCoverRounded(ren, tex, mainFrame.shrunk(11.f), 15.f);
     } else {
         ren.drawRoundedRect(mainFrame.shrunk(11.f), pal.cardSubtle, 15.f);

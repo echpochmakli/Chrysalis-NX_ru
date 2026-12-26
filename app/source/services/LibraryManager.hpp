@@ -143,6 +143,7 @@ private:
         std::string key;
         uint64_t titleId = 0;
         std::string filePath;
+        std::string nroPath;
         std::vector<uint8_t> rawBytes;
     };
     struct IconReady {
@@ -156,7 +157,8 @@ private:
     void rebuildCustomFolders(const Config& cfg);
     void rebuildIndices();
 
-    static bool parseNroEntry(const std::string& path, LibraryEntry& out);
+    static bool parseNroEntry(const std::string& path, LibraryEntry& out, bool readIcon = false);
+    static bool readNroIconBytes(const std::string& path, std::vector<uint8_t>& outBytes);
     static void scanTicoRoms(std::vector<std::unique_ptr<LibraryEntry>>& out,
                              const std::atomic<bool>& stop);
     static bool isRetroOrPort(const LibraryEntry& e);

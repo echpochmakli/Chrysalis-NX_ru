@@ -195,6 +195,147 @@ std::string iconRawCachePath(uint64_t titleId) {
     return buf;
 }
 
+uint64_t extraIconCacheId(const std::string& key) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : key) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h | (1ULL << 63); // Bit 63 avoids any collision with Switch retail Title IDs
+}
+
+struct CachedExtraRecord {
+    uint8_t kind = 0;
+    uint8_t hasForwarder = 0;
+    uint64_t fileSize = 0;
+    int64_t fileMtime = 0;
+    std::string key;
+    std::string title;
+    std::string publisher;
+    std::string version;
+    std::string platform;
+    std::string ticoSystem;
+    std::string nroPath;
+    std::string romPath;
+    std::string customIconPath;
+    std::string customHeroPath;
+    std::string customLogoPath;
+
+    bool operator==(const CachedExtraRecord& o) const {
+        return kind == o.kind && hasForwarder == o.hasForwarder &&
+               fileSize == o.fileSize && fileMtime == o.fileMtime &&
+               key == o.key && title == o.title && publisher == o.publisher &&
+               version == o.version && platform == o.platform &&
+               ticoSystem == o.ticoSystem && nroPath == o.nroPath &&
+               romPath == o.romPath && customIconPath == o.customIconPath &&
+               customHeroPath == o.customHeroPath && customLogoPath == o.customLogoPath;
+    }
+};
+
+constexpr const char* kExtrasCachePath = "sdmc:/config/ChrysalisNX/extras_cache.bin";
+constexpr uint32_t kExtrasCacheMagic = 0x58454843u; // "CHEX"
+constexpr uint32_t kExtrasCacheVer   = 1u;
+
+bool writeBinStr(FILE* f, const std::string& s) {
+    const uint32_t len = static_cast<uint32_t>(std::min<size_t>(s.size(), 4096));
+    if (std::fwrite(&len, sizeof(len), 1, f) != 1) return false;
+    return len == 0 || std::fwrite(s.data(), 1, len, f) == len;
+}
+
+bool readBinStr(FILE* f, std::string& s) {
+    uint32_t len = 0;
+    if (std::fread(&len, sizeof(len), 1, f) != 1 || len > 4096) return false;
+    s.resize(len);
+    return len == 0 || std::fread(s.data(), 1, len, f) == len;
+}
+
+bool loadExtrasCache(std::vector<CachedExtraRecord>& out) {
+    out.clear();
+    FILE* f = std::fopen(kExtrasCachePath, "rb");
+    if (!f) return false;
+    uint32_t hdr[3]{};
+    if (std::fread(hdr, sizeof(uint32_t), 3, f) != 3 ||
+        hdr[0] != kExtrasCacheMagic || hdr[1] != kExtrasCacheVer || hdr[2] > 4096) {
+        std::fclose(f);
+        return false;
+    }
+    const uint32_t count = hdr[2];
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        CachedExtraRecord r{};
+        uint8_t flags[2]{};
+        if (std::fread(flags, 1, 2, f) != 2 ||
+            std::fread(&r.fileSize, sizeof(r.fileSize), 1, f) != 1 ||
+            std::fread(&r.fileMtime, sizeof(r.fileMtime), 1, f) != 1 ||
+            !readBinStr(f, r.key) || !readBinStr(f, r.title) ||
+            !readBinStr(f, r.publisher) || !readBinStr(f, r.version) ||
+            !readBinStr(f, r.platform) || !readBinStr(f, r.ticoSystem) ||
+            !readBinStr(f, r.nroPath) || !readBinStr(f, r.romPath) ||
+            !readBinStr(f, r.customIconPath) || !readBinStr(f, r.customHeroPath) ||
+            !readBinStr(f, r.customLogoPath)) {
+            std::fclose(f);
+            out.clear();
+            return false;
+        }
+        r.kind = flags[0];
+        r.hasForwarder = flags[1];
+        out.push_back(std::move(r));
+    }
+    std::fclose(f);
+    return !out.empty();
+}
+
+void saveExtrasCache(const std::vector<CachedExtraRecord>& recs) {
+    std::error_code ec;
+    fs::create_directories("sdmc:/config/ChrysalisNX", ec);
+    const std::string tmp = std::string(kExtrasCachePath) + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const uint32_t hdr[3] = {kExtrasCacheMagic, kExtrasCacheVer, static_cast<uint32_t>(recs.size())};
+    bool ok = (std::fwrite(hdr, sizeof(uint32_t), 3, f) == 3);
+    for (const auto& r : recs) {
+        if (!ok) break;
+        const uint8_t flags[2] = {r.kind, r.hasForwarder};
+        ok = (std::fwrite(flags, 1, 2, f) == 2) &&
+             (std::fwrite(&r.fileSize, sizeof(r.fileSize), 1, f) == 1) &&
+             (std::fwrite(&r.fileMtime, sizeof(r.fileMtime), 1, f) == 1) &&
+             writeBinStr(f, r.key) && writeBinStr(f, r.title) &&
+             writeBinStr(f, r.publisher) && writeBinStr(f, r.version) &&
+             writeBinStr(f, r.platform) && writeBinStr(f, r.ticoSystem) &&
+             writeBinStr(f, r.nroPath) && writeBinStr(f, r.romPath) &&
+             writeBinStr(f, r.customIconPath) && writeBinStr(f, r.customHeroPath) &&
+             writeBinStr(f, r.customLogoPath);
+    }
+    const bool flushOk = (std::fflush(f) == 0);
+    const bool closeOk = (std::fclose(f) == 0);
+    if (ok && flushOk && closeOk) {
+        fs::remove(kExtrasCachePath, ec);
+        ec.clear();
+        fs::rename(tmp, kExtrasCachePath, ec);
+    } else {
+        fs::remove(tmp, ec);
+    }
+}
+
+std::unique_ptr<LibraryEntry> entryFromCachedExtra(const CachedExtraRecord& r) {
+    auto ent = std::make_unique<LibraryEntry>();
+    ent->kind = (r.kind == static_cast<uint8_t>(EntryKind::TicoRom))
+              ? EntryKind::TicoRom : EntryKind::HomebrewNro;
+    ent->hasForwarder = (r.hasForwarder != 0);
+    ent->key = r.key;
+    ent->title = r.title;
+    ent->publisher = r.publisher;
+    ent->version = r.version;
+    ent->platform = r.platform;
+    ent->ticoSystem = r.ticoSystem;
+    ent->nroPath = r.nroPath;
+    ent->romPath = r.romPath;
+    ent->customIconPath = r.customIconPath;
+    ent->customHeroPath = r.customHeroPath;
+    ent->customLogoPath = r.customLogoPath;
+    return ent;
+}
+
 bool tryLoadIconRawCache(uint64_t titleId, uint64_t expectedSrcSize, img::DecodedImage& out) {
     if (titleId == 0) return false;
     const std::string p = iconRawCachePath(titleId);
@@ -505,7 +646,7 @@ std::string LibraryManager::findTicoModuleForSystem(const std::string& sys) {
     return firstExisting({"sdmc:/switch/tico.nro", "sdmc:/switch/tico/tico.nro"});
 }
 
-bool LibraryManager::parseNroEntry(const std::string& path, LibraryEntry& out) {
+bool LibraryManager::parseNroEntry(const std::string& path, LibraryEntry& out, bool readIcon) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return false;
 
@@ -541,7 +682,7 @@ bool LibraryManager::parseNroEntry(const std::string& path, LibraryEntry& out) {
                     out.version = nacp.display_version;
             }
         }
-        if (aset.icon.size > 16 && aset.icon.size <= 512 * 1024) {
+        if (readIcon && aset.icon.size > 16 && aset.icon.size <= 512 * 1024) {
             out.rawIcon.resize(aset.icon.size);
             f.seekg(static_cast<std::streamoff>(hdr.size + aset.icon.offset), std::ios::beg);
             f.read(reinterpret_cast<char*>(out.rawIcon.data()), static_cast<std::streamsize>(aset.icon.size));
@@ -551,6 +692,30 @@ bool LibraryManager::parseNroEntry(const std::string& path, LibraryEntry& out) {
 
     if (isRetroOrPort(out)) {
         out.platform = "Port / Retro";
+    }
+    return true;
+}
+
+bool LibraryManager::readNroIconBytes(const std::string& path, std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    NroStart start{};
+    NroHeader hdr{};
+    f.read(reinterpret_cast<char*>(&start), sizeof(start));
+    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!f || hdr.magic != NROHEADER_MAGIC) return false;
+    f.seekg(static_cast<std::streamoff>(hdr.size), std::ios::beg);
+    NroAssetHeader aset{};
+    f.read(reinterpret_cast<char*>(&aset), sizeof(aset));
+    if (!f || aset.magic != NROASSETHEADER_MAGIC) return false;
+    if (aset.icon.size <= 16 || aset.icon.size > 512 * 1024) return false;
+    outBytes.resize(aset.icon.size);
+    f.seekg(static_cast<std::streamoff>(hdr.size + aset.icon.offset), std::ios::beg);
+    f.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(aset.icon.size));
+    if (!f) {
+        outBytes.clear();
+        return false;
     }
     return true;
 }
@@ -806,6 +971,33 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
     }
     const unsigned long msStage1A = elapsedMs(tStart);
 
+    // STAGE 1A-EXTRAS: Instant Homebrew & Tico ROMs publish from extras_cache.bin (< 5 ms!)
+    std::vector<CachedExtraRecord> cachedExtras;
+    loadExtrasCache(cachedExtras);
+    if (!cachedExtras.empty() && !m_stop.load()) {
+        std::vector<std::unique_ptr<LibraryEntry>> instantExtras;
+        instantExtras.reserve(cachedExtras.size());
+        for (const auto& r : cachedExtras) {
+            if (!includeHomebrew && r.kind == static_cast<uint8_t>(EntryKind::HomebrewNro))
+                continue;
+            instantExtras.push_back(entryFromCachedExtra(r));
+        }
+        if (!instantExtras.empty()) {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_pendingExtraItems = std::move(instantExtras);
+            m_stage2Ready.store(true);
+        }
+    }
+    const unsigned long msExtrasCache = elapsedMs(tStart);
+
+    std::unordered_map<std::string, const CachedExtraRecord*> cachedNroByPath;
+    cachedNroByPath.reserve(cachedExtras.size() * 2 + 1);
+    for (const auto& r : cachedExtras) {
+        if (r.kind == static_cast<uint8_t>(EntryKind::HomebrewNro) && !r.nroPath.empty()) {
+            cachedNroByPath[r.nroPath] = &r;
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // STAGE 1B: Query lightweight nsListApplicationRecord for exact Horizon
     // recent-play order + any brand-new title missing from applist.bin
@@ -934,10 +1126,13 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
     const unsigned long msStage1 = elapsedMs(tStart);
 
     // ═══════════════════════════════════════════════════════════════════════
-    // STAGE 2: Fast Non-Blocking Homebrew (.nro) + Tico Retro ROMs
+    // STAGE 2: Fast Non-Blocking Incremental Homebrew (.nro) + Tico Retro ROMs
+    //          (Stat-cached .nro metadata avoids re-opening unchanged files!)
     // ═══════════════════════════════════════════════════════════════════════
     std::vector<std::unique_ptr<LibraryEntry>> extraFound;
+    std::unordered_map<std::string, std::pair<uint64_t, int64_t>> nroStatByKey;
     size_t nroCount = 0;
+    int nroCacheHits = 0;
 
     if (includeHomebrew && !m_stop.load()) {
         std::set<std::string> seenNroNorms;
@@ -953,8 +1148,23 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
                 lowName.find("switchu") != std::string::npos)
                 return;
 
-            auto ent = std::make_unique<LibraryEntry>();
-            if (!parseNroEntry(fullPath, *ent)) return;
+            struct stat st{};
+            if (::stat(fullPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+            const uint64_t fsize = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ULL;
+            const int64_t fmtime = static_cast<int64_t>(st.st_mtime);
+
+            std::unique_ptr<LibraryEntry> ent;
+            auto cit = cachedNroByPath.find(fullPath);
+            if (cit != cachedNroByPath.end() && cit->second &&
+                cit->second->fileSize == fsize && cit->second->fileMtime == fmtime &&
+                !cit->second->title.empty()) {
+                ent = entryFromCachedExtra(*cit->second);
+                ent->hasForwarder = false; // recomputed below against fresh Switch titles
+                ++nroCacheHits;
+            } else {
+                ent = std::make_unique<LibraryEntry>();
+                if (!parseNroEntry(fullPath, *ent, false)) return;
+            }
 
             const std::string nroTitleNorm = normAlphaNum(ent->title);
             if (!nroTitleNorm.empty() && !seenNroNorms.insert(nroTitleNorm).second) {
@@ -974,6 +1184,7 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
                 }
             }
 
+            nroStatByKey[ent->key] = {fsize, fmtime};
             extraFound.push_back(std::move(ent));
             ++nroCount;
         };
@@ -1043,6 +1254,37 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
         });
 
     if (!m_stop.load()) {
+        // Persist refreshed extras_cache.bin whenever additions/deletions/changes occurred
+        if (includeHomebrew) {
+            std::vector<CachedExtraRecord> freshRecords;
+            freshRecords.reserve(extraFound.size());
+            for (const auto& e : extraFound) {
+                if (!e) continue;
+                CachedExtraRecord r{};
+                r.kind = static_cast<uint8_t>(e->kind);
+                r.hasForwarder = e->hasForwarder ? 1 : 0;
+                if (auto sit = nroStatByKey.find(e->key); sit != nroStatByKey.end()) {
+                    r.fileSize = sit->second.first;
+                    r.fileMtime = sit->second.second;
+                }
+                r.key = e->key;
+                r.title = e->title;
+                r.publisher = e->publisher;
+                r.version = e->version;
+                r.platform = e->platform;
+                r.ticoSystem = e->ticoSystem;
+                r.nroPath = e->nroPath;
+                r.romPath = e->romPath;
+                r.customIconPath = e->customIconPath;
+                r.customHeroPath = e->customHeroPath;
+                r.customLogoPath = e->customLogoPath;
+                freshRecords.push_back(std::move(r));
+            }
+            if (freshRecords != cachedExtras) {
+                saveExtrasCache(freshRecords);
+            }
+        }
+
         std::lock_guard<std::mutex> lk(m_mutex);
         m_pendingExtraItems = std::move(extraFound);
         m_stage2Ready.store(true);
@@ -1051,11 +1293,11 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
     // Write millisecond timing breakdown so we can verify instant boot on device
     if (std::FILE* lf = std::fopen("sdmc:/switch/ChrysalisNX/scan.log", "w")) {
         std::fprintf(lf,
-                     "[scan] applist=%lums(%zu) stage1a=%lums records=%lums(%zu) stage1b=%lums(sw=%zu meta=%d ns_fb=%d) "
-                     "nro=%lums(%zu) tico=%lums(%zu) total=%lums\n",
-                     msApplist, catalogRows.size(), msStage1A, msRecords, ordered.size(),
-                     msStage1, swCount, controlMetaHits, nsControlFallbacks,
-                     msNro, nroCount, msTico, ticoCount, elapsedMs(tStart));
+                     "[scan] applist=%lums(%zu) stage1a=%lums extras_cache=%lums(%zu) records=%lums(%zu) "
+                     "stage1b=%lums(sw=%zu meta=%d ns_fb=%d) nro=%lums(%zu hit=%d) tico=%lums(%zu) total=%lums\n",
+                     msApplist, catalogRows.size(), msStage1A, msExtrasCache, cachedExtras.size(),
+                     msRecords, ordered.size(), msStage1, swCount, controlMetaHits, nsControlFallbacks,
+                     msNro, nroCount, nroCacheHits, msTico, ticoCount, elapsedMs(tStart));
         std::fclose(lf);
     }
     m_scanning.store(false);
@@ -1077,10 +1319,23 @@ void LibraryManager::iconWorkerLoop() {
         img::DecodedImage decoded;
         bool fromIconCache = false;
         uint64_t srcSize = 0;
+        const uint64_t cacheId = (job.titleId != 0) ? job.titleId : extraIconCacheId(job.key);
 
-        // Fast 1-open() icon cache hit path (avoids 7 stat() probes on every Switch icon!)
+        // Fast 1-open() icon cache hit path (Switch titles, Tico ROMs, AND Homebrew .nros!)
         if (job.filePath.empty() && job.titleId != 0) {
-            fromIconCache = tryLoadIconRawCache(job.titleId, 0, decoded);
+            fromIconCache = tryLoadIconRawCache(cacheId, 0, decoded);
+        } else if (job.titleId == 0 && !job.key.empty()) {
+            // For cached Homebrew/Tico icons: check raw cache first (~1ms), validating file size when known
+            const std::string& probePath = !job.filePath.empty() ? job.filePath : job.nroPath;
+            if (!probePath.empty()) {
+                struct stat st{};
+                if (::stat(probePath.c_str(), &st) == 0 && st.st_size > 0) {
+                    srcSize = static_cast<uint64_t>(st.st_size);
+                }
+            }
+            if (srcSize != 0) {
+                fromIconCache = tryLoadIconRawCache(cacheId, srcSize, decoded);
+            }
         }
 
         std::string resolvedPath = job.filePath;
@@ -1088,14 +1343,14 @@ void LibraryManager::iconWorkerLoop() {
             if (resolvedPath.empty() && job.titleId != 0) {
                 resolvedPath = findSwitchCustomIcon(job.titleId);
             }
-            if (!resolvedPath.empty()) {
+            if (!resolvedPath.empty() && srcSize == 0) {
                 struct stat st{};
                 if (::stat(resolvedPath.c_str(), &st) == 0 && st.st_size > 0) {
                     srcSize = static_cast<uint64_t>(st.st_size);
                 }
             }
             if (job.titleId != 0 && srcSize != 0) {
-                fromIconCache = tryLoadIconRawCache(job.titleId, srcSize, decoded);
+                fromIconCache = tryLoadIconRawCache(cacheId, srcSize, decoded);
             }
         }
         if (!decoded.valid() && !resolvedPath.empty()) {
@@ -1103,6 +1358,13 @@ void LibraryManager::iconWorkerLoop() {
         }
         if (!decoded.valid() && !job.rawBytes.empty()) {
             decoded = img::decodeMemory(job.rawBytes.data(), job.rawBytes.size(), 160);
+        }
+        // Lazy on-demand .nro embedded icon extraction (only reads visible .nros!)
+        if (!decoded.valid() && !job.nroPath.empty() && !m_stop.load()) {
+            std::vector<uint8_t> nroIcon;
+            if (readNroIconBytes(job.nroPath, nroIcon)) {
+                decoded = img::decodeMemory(nroIcon.data(), nroIcon.size(), 160);
+            }
         }
         // Lazy single-title fallback if neither SGDB nor control_cache had the icon yet
         if (!decoded.valid() && job.titleId != 0 && !m_stop.load()) {
@@ -1122,7 +1384,7 @@ void LibraryManager::iconWorkerLoop() {
             }
         }
         if (decoded.valid()) {
-            const bool shouldSaveCache = (!fromIconCache && job.titleId != 0 && srcSize != 0);
+            const bool shouldSaveCache = (!fromIconCache && cacheId != 0 && srcSize != 0);
             img::DecodedImage toSave;
             if (shouldSaveCache) toSave = decoded;
             {
@@ -1130,7 +1392,7 @@ void LibraryManager::iconWorkerLoop() {
                 m_iconReady.push_back({job.key, std::move(decoded)});
             }
             if (shouldSaveCache && !m_stop.load()) {
-                saveIconRawCache(job.titleId, srcSize, toSave);
+                saveIconRawCache(cacheId, srcSize, toSave);
             }
         }
     }
@@ -1228,6 +1490,7 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
         }
 
         if (!sameSwitchSet) {
+            std::vector<std::unique_ptr<LibraryEntry>> preservedNonSwitch;
             {
                 std::lock_guard<std::mutex> lk(m_mutex);
                 m_iconJobs.clear();
@@ -1235,10 +1498,19 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
             }
             if (!m_items.empty()) {
                 gpu.waitIdle();
+                for (auto& e : m_items) {
+                    if (e && e->kind != EntryKind::SwitchTitle) {
+                        e->iconTex.reset();
+                        e->iconRequested = false;
+                        e->iconFailed = false;
+                        preservedNonSwitch.push_back(std::move(e));
+                    }
+                }
                 m_items.clear();
                 gpu.resetImagePool();
             }
             m_items = std::move(incoming);
+            for (auto& nonSw : preservedNonSwitch) m_items.push_back(std::move(nonSw));
             rebuildIndices();
             rebuildFolders();
             m_ready.store(true);
@@ -1246,23 +1518,72 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
         }
     }
 
-    // Stage 2: Incremental merge of Homebrew (.nro) + Tico ROMs (NEVER wipes Switch icons!)
+    // Stage 2: Smart delta sync of Homebrew (.nro) + Tico ROMs (preserves existing GPU icons, adds new, removes deleted!)
     if (m_stage2Ready.exchange(false)) {
         std::vector<std::unique_ptr<LibraryEntry>> extras;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
             extras = std::move(m_pendingExtraItems);
         }
-        bool added = false;
-        for (auto& e : extras) {
+        std::unordered_map<std::string, std::unique_ptr<LibraryEntry>> oldExtras;
+        std::vector<std::unique_ptr<LibraryEntry>> keptSwitch;
+        keptSwitch.reserve(m_items.size());
+        size_t oldExtraCount = 0;
+        for (auto& e : m_items) {
             if (!e) continue;
-            if (m_byKey.find(e->key) == m_byKey.end()) {
-                m_items.push_back(std::move(e));
-                added = true;
+            if (e->kind == EntryKind::SwitchTitle) {
+                keptSwitch.push_back(std::move(e));
+            } else {
+                ++oldExtraCount;
+                oldExtras[e->key] = std::move(e);
             }
         }
-        if (added || !m_ready.load()) {
-            rebuildIndices();
+
+        bool changed = (oldExtraCount != extras.size());
+        std::vector<std::unique_ptr<LibraryEntry>> mergedExtras;
+        mergedExtras.reserve(extras.size());
+        for (auto& inc : extras) {
+            if (!inc) continue;
+            auto it = oldExtras.find(inc->key);
+            if (it != oldExtras.end() && it->second) {
+                auto kept = std::move(it->second);
+                oldExtras.erase(it);
+                if (kept->title != inc->title || kept->publisher != inc->publisher ||
+                    kept->version != inc->version || kept->platform != inc->platform ||
+                    kept->hasForwarder != inc->hasForwarder || kept->nroPath != inc->nroPath ||
+                    kept->romPath != inc->romPath || kept->customIconPath != inc->customIconPath ||
+                    kept->customHeroPath != inc->customHeroPath || kept->customLogoPath != inc->customLogoPath) {
+                    const bool iconSrcChanged = (kept->customIconPath != inc->customIconPath ||
+                                                 kept->nroPath != inc->nroPath);
+                    kept->title = inc->title;
+                    kept->publisher = inc->publisher;
+                    kept->version = inc->version;
+                    kept->platform = inc->platform;
+                    kept->hasForwarder = inc->hasForwarder;
+                    kept->nroPath = inc->nroPath;
+                    kept->romPath = inc->romPath;
+                    kept->customIconPath = inc->customIconPath;
+                    kept->customHeroPath = inc->customHeroPath;
+                    kept->customLogoPath = inc->customLogoPath;
+                    if (iconSrcChanged) {
+                        kept->iconTex.reset();
+                        kept->iconRequested = false;
+                        kept->iconFailed = false;
+                    }
+                    changed = true;
+                }
+                mergedExtras.push_back(std::move(kept));
+            } else {
+                changed = true;
+                mergedExtras.push_back(std::move(inc));
+            }
+        }
+        if (!oldExtras.empty()) changed = true; // Some cached ROMs/.nros were deleted from SD
+
+        m_items = std::move(keptSwitch);
+        for (auto& ex : mergedExtras) m_items.push_back(std::move(ex));
+        rebuildIndices();
+        if (changed || !m_ready.load()) {
             rebuildFolders();
             m_ready.store(true);
             listChanged = true;
@@ -1303,7 +1624,8 @@ void LibraryManager::requestIcon(LibraryEntry& entry) {
         return;
     entry.iconRequested = true;
     const bool canLazySwitchIcon = (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0);
-    if (entry.customIconPath.empty() && entry.rawIcon.empty() && !canLazySwitchIcon) {
+    const bool canLazyNroIcon    = (entry.kind == EntryKind::HomebrewNro && !entry.nroPath.empty());
+    if (entry.customIconPath.empty() && entry.rawIcon.empty() && !canLazySwitchIcon && !canLazyNroIcon) {
         entry.iconFailed = true;
         return;
     }
@@ -1312,7 +1634,8 @@ void LibraryManager::requestIcon(LibraryEntry& entry) {
     entry.rawIcon.shrink_to_fit();
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_iconJobs.push_back({entry.key, entry.titleId, entry.customIconPath, std::move(movedRaw)});
+        m_iconJobs.push_back({entry.key, entry.titleId, entry.customIconPath,
+                              canLazyNroIcon ? entry.nroPath : std::string{}, std::move(movedRaw)});
     }
     m_iconCv.notify_one();
 }

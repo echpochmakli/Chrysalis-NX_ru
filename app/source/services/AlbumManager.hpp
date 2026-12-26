@@ -97,8 +97,8 @@ private:
         std::string key;
         std::unique_ptr<nxui::Texture> tex;
     };
-    static constexpr size_t kMaxPreviewCached = 4;
-    static constexpr size_t kMaxFullCached    = 2;
+    static constexpr size_t kMaxPreviewCached = 24;
+    static constexpr size_t kMaxFullCached    = 3;
     std::list<LruEntry> m_previewLru;
     std::unordered_map<std::string, std::list<LruEntry>::iterator> m_previewMap;
     std::list<LruEntry> m_fullLru;

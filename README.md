@@ -115,7 +115,22 @@ podman run --rm -v "$PWD":/work:Z -w /work ghcr.io/autorunhq/switch-dev:2026.10.
 
 ## Inspiration, Credits & License
 
-Chrysalis-NX was heavily inspired by the visual polish of **Cocoon** and the amazing Switch custom HOME & homebrew community — especially **CardsNX / HomeNX**, **SwitchU**, **uLaunch**, **Switube**, **SwitchCord**, and **Tico**.
+Huge thanks to the Switch homebrew creators whose open-source work and design made **Chrysalis-NX** possible:
+- **[ad3333m](https://github.com/ad3333m/CardsNX)** (**CardsNX / HomeNX**) — thank you for building CardsNX/HomeNX, whose daemon improvements, video player, Discord/media integrations, and Switch homebrew engineering inspired and powered key parts of Chrysalis-NX.
+- **[PoloNX](https://github.com/PoloNX/SwitchU)** (**SwitchU / `libnxui`**) — hardware-accelerated deko3d UI framework, shaders, and QLaunch foundation.
+- **[Cyan (`cyanctl`)](https://github.com/cyanctl)** — lock screen, Discord sign-in, music player, and RAM stability work upstream in HomeNX/CardsNX.
+- **[dl3g0](https://github.com/dl3g0/Switube)** (**Switube**) — YouTube Music streaming & PCM audio architecture.
+- **Cocoon** UI concept, **Corando98** (**LemoNX**), **SwitchCord**, and **Tico** — visual & feature inspiration.
+- **[Atmosphère-NX](https://github.com/Atmosphere-NX)** (`libstratosphere`, `libhaze`), **[XorTroll](https://github.com/XorTroll/uLaunch)** (`uLoader`), and **[switchbrew](https://github.com/switchbrew)** (`libnx`, `nx-hbloader`).
 
 Chrysalis-NX is released under the **GNU General Public License v3.0** (`LICENSE`).  
-See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `licenses/` for full attribution and license details for `libnxui` (PoloNX/SwitchU), CardsNX/HomeNX, Switube, SwitchCord, Atmosphère (`libstratosphere`, `libhaze`), `uLoader` (XorTroll/uLaunch), `nx-hbloader` (switchbrew), Poppins, DejaVu Sans, and Material Icons.
+See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `licenses/` for full upstream attributions and license texts (including Poppins, DejaVu Sans, Material Icons, and portlibs).
+
+---
+
+## Disclaimer
+
+- **Not affiliated with Nintendo:** Chrysalis-NX is an independent, fan-made open-source project and is not affiliated with, endorsed by, or supported by Nintendo. Nintendo Switch, Joy-Con, Nintendo eShop, and Mii are trademarks of Nintendo; all other names and logos belong to their respective owners.
+- **No Warranty & CFW Risk:** Provided **"as is"** without warranty of any kind under GPL-3.0. Modifying a console or running custom firmware (Atmosphère) is done at your own risk and may void warranties or result in bans from Nintendo online services. Always back up your microSD card and saves.
+- **No Piracy:** Chrysalis-NX does not include, host, download, or link to games, ROMs, firmware, cryptographic keys, or copyrighted material.
+- **Optional Third-Party Services:** The optional Discord client / Rich Presence (off by default) and YouTube Music integrations interact with unofficial third-party endpoints and are used strictly at your own risk.

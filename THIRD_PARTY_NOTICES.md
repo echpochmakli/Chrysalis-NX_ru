@@ -9,9 +9,9 @@
 | Component | Upstream Project | License | License Text |
 | --- | --- | --- | --- |
 | **libnxui** & deko3d GLSL shaders (`app/shaders/*.glsl`) | [PoloNX/SwitchU](https://github.com/PoloNX/SwitchU) | GPL-3.0 | `LICENSE` |
-| **QLaunch Daemon & SMI protocol** (`daemon/`, `third_party/common/`) | [PoloNX/SwitchU](https://github.com/PoloNX/SwitchU) & [CardsNX / HomeNX](https://github.com/HomeNX) | GPL-3.0 | `LICENSE` |
-| **Discord Client Stack** (`app/source/discord_stack/`) | SwitchCord / CardsNX / HomeNX | GPL-3.0 | `LICENSE` |
-| **YouTube Music Client & PCM Mixer** (`app/source/ytmusic_stack/`) | Switube / CardsNX | GPL-3.0 | `LICENSE` |
+| **QLaunch Daemon & SMI protocol** (`daemon/`, `third_party/common/`) | [PoloNX/SwitchU](https://github.com/PoloNX/SwitchU) & [ad3333m/CardsNX](https://github.com/ad3333m/CardsNX) (with contributions by [cyanctl](https://github.com/cyanctl)) | GPL-3.0 | `LICENSE` |
+| **Discord Client Stack** (`app/source/discord_stack/`) | SwitchCord / [ad3333m/CardsNX](https://github.com/ad3333m/CardsNX) ([cyanctl](https://github.com/cyanctl)) | GPL-3.0 | `LICENSE` |
+| **YouTube Music Client & PCM Mixer** (`app/source/ytmusic_stack/`) | [dl3g0/Switube](https://github.com/dl3g0/Switube) / [ad3333m/CardsNX](https://github.com/ad3333m/CardsNX) | GPL-3.0 | `LICENSE` |
 | **Atmosphère-libs (`libstratosphere`, `libvapours`)** | [Atmosphere-NX/Atmosphere-libs](https://github.com/Atmosphere-NX/Atmosphere-libs) | GPL-2.0 | `licenses/GPL-2.0-Atmosphere.txt` |
 | **libhaze** (USB MTP responder) | [Atmosphere-NX/Atmosphere](https://github.com/Atmosphere-NX/Atmosphere) | GPL-2.0 | `licenses/GPL-2.0-Atmosphere.txt` |
 | **uLoader** (`loaders/loader/`) | [XorTroll/uLaunch](https://github.com/XorTroll/uLaunch) | GPL-2.0 | `loaders/loader/README.md` |

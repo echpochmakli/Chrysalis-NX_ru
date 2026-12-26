@@ -49,6 +49,7 @@ enum class SetId : int {
     HomeLayout,
     ShelfRows,
     SortMode,
+    ResetCustomOrder,
     WebBrowserApp,
     PortsRetroHome,
     HomebrewFolder,
@@ -197,6 +198,7 @@ const char* sortModeLabel(SortMode m) {
         case SortMode::Alphabetical:   return "A – Z";
         case SortMode::MostPlayed:     return "Most Played";
         case SortMode::FavoritesFirst: return "Favorites First";
+        case SortMode::Custom:         return "Custom Order";
         default:                       return "Last Played";
     }
 }
@@ -344,6 +346,9 @@ bool CocoonApp::syncExternalConfigAfterMtp(bool restartServices) {
 }
 
 void CocoonApp::prepareForSleep() {
+    if (m_movingIcon) cancelMoveIcon(true);
+    m_holdAActive = false;
+    m_touchHoldTileIdx = -1;
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
     closePicnicVideo();
@@ -698,6 +703,9 @@ static std::vector<SettingRow> buildSettingsRows(
         rows.push_back({SetId::HomeLayout,     "Home Layout",                 cfg.layoutMode == HomeLayoutMode::HeroShelf ? "Hero + Shelf" : "Full Grid", draw::icon::kGridView, false, false, true, false});
         rows.push_back({SetId::ShelfRows,      "Shelf Rows",                  cfg.shelfRows == 1 ? "1 Row" : "2 Rows",             draw::icon::kApps,     false,          false, true,  false});
         rows.push_back({SetId::SortMode,       "Sort Library",                sortModeLabel(cfg.sortMode),                         draw::icon::kSort,     false,          false, true,  false});
+        if (!cfg.customOrder.empty() || !cfg.customFolderOrders.empty()) {
+            rows.push_back({SetId::ResetCustomOrder, "Reset Custom Icon Order", "Restore default tile arrangement", draw::icon::kMove, false, false, false, false});
+        }
         rows.push_back({SetId::WebBrowserApp,  "Web Browser Button",          browserChoiceLabel(cfg.preferredBrowser),            draw::icon::kBrowser,  false,          false, true,  false});
         rows.push_back({SetId::PortsRetroHome, "Ports & Retro on Home",       cfg.showPortsRetroOnHome ? "Shown in Hero/Home" : "Folders Only", draw::icon::kRetro, cfg.showPortsRetroOnHome, false, true, false});
         rows.push_back({SetId::HomebrewFolder, "Homebrew Folder",             cfg.showHomebrewFolder ? "Shown" : "Hidden",         draw::icon::kCode,     false,          false, true,  false});
@@ -1066,13 +1074,31 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             return;
         case SetId::SortMode: {
-            int sm = (static_cast<int>(m_cfg.sortMode) + step + 4) % 4;
+            int sm = (static_cast<int>(m_cfg.sortMode) + step + 5) % 5;
             m_cfg.sortMode = static_cast<SortMode>(sm);
             rebuildVisibleList(true);
             m_audio.play(SoundId::Select);
             m_cfg.save();
             return;
         }
+        case SetId::ResetCustomOrder:
+            if (!pressA) return;
+            openConfirmModal(
+                "Reset Custom Icon Order?",
+                "Clear your saved manual icon positions on Home and inside folders?\n\nYou can reorder icons anytime by holding A (or long-pressing) on any tile.",
+                "Reset Order", true,
+                [this]() {
+                    m_cfg.customOrder.clear();
+                    m_cfg.customFolderOrders.clear();
+                    if (m_cfg.sortMode == SortMode::Custom) {
+                        m_cfg.sortMode = SortMode::LastPlayed;
+                    }
+                    m_cfg.save();
+                    rebuildVisibleList(true);
+                    showToast("Custom icon order reset", 2.0f);
+                    m_audio.play(SoundId::Select);
+                });
+            return;
         case SetId::WebBrowserApp: {
             int bc = (static_cast<int>(m_cfg.preferredBrowser) + step + 6) % 6;
             m_cfg.preferredBrowser = static_cast<BrowserChoice>(bc);
@@ -2213,6 +2239,7 @@ enum class ManageAct {
     Launch,
     Resume,
     CloseApp,
+    MoveIcon,
     Favorite,
     MoveStorage,
     PickHero,
@@ -2251,6 +2278,10 @@ std::vector<ManageRow> buildManageRows(
     } else {
         opts.push_back({ManageAct::Launch, "Launch Software", "Start " + dispTitle + " now", draw::icon::kGamepad, false});
     }
+
+    opts.push_back({ManageAct::MoveIcon, "Move Icon Position",
+                    "Pick up and reposition this tile on Home (or hold A on any tile)",
+                    draw::icon::kMove, false});
 
     if (ent.titleId != 0) {
         const bool fav = cfg.isFavorite(ent.titleId);
@@ -2381,6 +2412,16 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
                         showToast("Failed to close suspended software", 2.4f);
                     }
                 });
+            break;
+        case ManageAct::MoveIcon:
+            m_screen = ActiveScreen::Home;
+            m_dockFocused = false;
+            if (!m_searchQuery.empty()) {
+                const std::string targetKey = snap->key;
+                m_searchQuery.clear();
+                rebuildVisibleList(true, targetKey);
+            }
+            beginMoveSelectedIcon();
             break;
         case ManageAct::Favorite:
             m_cfg.toggleFavorite(snap->titleId);

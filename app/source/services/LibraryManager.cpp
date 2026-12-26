@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <unordered_set>
 
@@ -1853,6 +1854,38 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
             }
             if (match) gamesOut.push_back(e.get());
         }
+    }
+
+    // Apply Sort Mode (Custom Order lets users freely reorder Home folders + games & folder contents!)
+    if (cfg.sortMode == SortMode::Custom) {
+        out.reserve(foldersOut.size() + gamesOut.size());
+        out.insert(out.end(), foldersOut.begin(), foldersOut.end());
+        out.insert(out.end(), gamesOut.begin(), gamesOut.end());
+
+        const std::vector<std::string>* orderVec = nullptr;
+        if (folderId.empty()) {
+            if (!cfg.customOrder.empty()) orderVec = &cfg.customOrder;
+        } else if (folderId.rfind("custom:", 0) != 0) {
+            auto it = cfg.customFolderOrders.find(folderId);
+            if (it != cfg.customFolderOrders.end() && !it->second.empty())
+                orderVec = &it->second;
+        }
+        if (orderVec) {
+            std::unordered_map<std::string, size_t> rank;
+            rank.reserve(orderVec->size());
+            for (size_t i = 0; i < orderVec->size(); ++i) {
+                rank.emplace((*orderVec)[i], i);
+            }
+            constexpr size_t kUnranked = std::numeric_limits<size_t>::max();
+            auto getRank = [&](const LibraryEntry* e) -> size_t {
+                auto it = rank.find(e->key);
+                return (it != rank.end()) ? it->second : kUnranked;
+            };
+            std::stable_sort(out.begin(), out.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
+                return getRank(a) < getRank(b);
+            });
+        }
+        return out;
     }
 
     // Apply Sort Mode to game entries (folders stay neatly at the front!)

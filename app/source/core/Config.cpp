@@ -155,7 +155,7 @@ void Config::load() {
                 layoutMode = static_cast<HomeLayoutMode>(l);
             }
             if (j.contains("sort_mode") && j["sort_mode"].is_number_integer()) {
-                int sm = std::clamp(j["sort_mode"].get<int>(), 0, 3);
+                int sm = std::clamp(j["sort_mode"].get<int>(), 0, 4);
                 sortMode = static_cast<SortMode>(sm);
             }
             if (j.contains("preferred_browser") && j["preferred_browser"].is_number_integer()) {
@@ -258,6 +258,25 @@ void Config::load() {
                         }
                     }
                     customFolders.push_back(std::move(cf));
+                }
+            }
+            customOrder.clear();
+            if (j.contains("custom_order") && j["custom_order"].is_array()) {
+                for (const auto& item : j["custom_order"]) {
+                    if (item.is_string() && !item.get<std::string>().empty())
+                        customOrder.push_back(item.get<std::string>());
+                }
+            }
+            customFolderOrders.clear();
+            if (j.contains("custom_folder_orders") && j["custom_folder_orders"].is_object()) {
+                for (auto& [fk, arr] : j["custom_folder_orders"].items()) {
+                    if (fk.empty() || !arr.is_array()) continue;
+                    std::vector<std::string> keys;
+                    for (const auto& item : arr) {
+                        if (item.is_string() && !item.get<std::string>().empty())
+                            keys.push_back(item.get<std::string>());
+                    }
+                    if (!keys.empty()) customFolderOrders[fk] = std::move(keys);
                 }
             }
             heroCrops.clear();
@@ -412,6 +431,12 @@ void Config::save() const {
         cfArr.push_back({{"name", cf.name}, {"keys", cf.keys}});
     }
     j["custom_folders"] = cfArr;
+    j["custom_order"]   = customOrder;
+    nlohmann::json cfoObj = nlohmann::json::object();
+    for (const auto& [fk, keys] : customFolderOrders) {
+        if (!fk.empty() && !keys.empty()) cfoObj[fk] = keys;
+    }
+    j["custom_folder_orders"] = cfoObj;
 
     nlohmann::json hcObj = nlohmann::json::object();
     for (const auto& [k, hc] : heroCrops) {

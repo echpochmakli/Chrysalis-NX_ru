@@ -185,6 +185,11 @@ private:
     void cycleVisualMode();
     void cycleThemePack(int delta);
     void cycleSortMode();
+    bool beginMoveSelectedIcon();
+    void moveSelectedIconTo(int targetIdx);
+    void syncActiveCustomOrderFromVisible();
+    void commitMoveIcon();
+    void cancelMoveIcon(bool silent = false);
     void showToast(const std::string& msg, float duration = 2.6f);
 
     // Rendering per screen
@@ -212,6 +217,8 @@ private:
     void renderHeroCropModal(nxui::Renderer& ren);
     void renderFolderPickerModal(nxui::Renderer& ren);
     void renderFloatingStatusPills(nxui::Renderer& ren);
+    void renderMoveBanner(nxui::Renderer& ren, int glassTarget);
+    void renderMoveDockHints(nxui::Renderer& ren);
     void renderToast(nxui::Renderer& ren);
 
     void drawHeroLayer(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry* ent, float radius);
@@ -496,10 +503,30 @@ private:
     float                   m_repeatTimer = 0.f;
     bool                    m_repeatStarted = false;
 
+    // Interactive Icon Move / Reorder Mode (Home + Folders, Controller + Touch)
+    bool                     m_movingIcon = false;
+    bool                     m_moveWaitARelease = false;
+    bool                     m_moveTouchDragging = false;
+    bool                     m_moveTouchDragged = false;
+    float                    m_moveTouchCooldown = 0.f;
+    std::string              m_moveKey;
+    std::string              m_moveFolderId;
+    SortMode                 m_moveBackupSortMode = SortMode::LastPlayed;
+    std::vector<std::string> m_moveBackupOrder;
+    bool                     m_moveBackupHadFolderOrder = false;
+    bool                     m_holdAActive = false;
+    float                    m_holdATimer = 0.f;
+    std::string              m_holdAKey;
+    int                      m_touchHoldTileIdx = -1;
+    float                    m_touchHoldTimer = 0.f;
+    nxui::Rect               m_moveDoneRect;
+    nxui::Rect               m_moveCancelRect;
+
     // Cached rects for touch hit-testing
     std::vector<nxui::Rect> m_tileHitRects;
     draw::DockLayout        m_dockLayout;
     draw::DockIconSet       m_dockIcons;
+    nxui::Rect              m_heroMoveBtnRect;
     nxui::Rect              m_heroInfoBtnRect;
     nxui::Rect              m_heroLayoutBtnRect;
     nxui::Rect              m_detailsTabRects[5];

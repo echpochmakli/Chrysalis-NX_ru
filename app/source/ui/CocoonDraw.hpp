@@ -110,6 +110,10 @@ namespace icon {
     constexpr uint32_t kSpeed       = 0xE9E4;
     constexpr uint32_t kEshop       = 0xE54C; // local_mall (Switch eShop bag)
     constexpr uint32_t kBrowser     = 0xE80B; // public (Web Browser globe)
+    constexpr uint32_t kMove        = 0xE89F; // open_with (4-way icon reorder)
+    constexpr uint32_t kChevronLeft = 0xE5CB;
+    constexpr uint32_t kChevronUp   = 0xE5CE;
+    constexpr uint32_t kChevronDown = 0xE5CF;
 }
 
 // Verified switch_icons.ttf codepoints
@@ -143,6 +147,15 @@ void drawSurface(nxui::Renderer& ren, const nxui::Rect& r, float radius,
 // Signature Cocoon glowing mint ring around focused tile
 void drawMintGlowRing(nxui::Renderer& ren, const nxui::Rect& r, float radius,
                       float pulseTime, const CocoonPalette& pal);
+
+// Subtle amber charge ring while holding A / touch to pick up a tile
+void drawMoveChargeRing(nxui::Renderer& ren, const nxui::Rect& r, float radius, float progress);
+
+// Vibrant lifted glow, slot badge & pulsing directional chevrons for a picked-up tile in Move Mode
+void drawMoveTileOverlay(nxui::Renderer& ren, const nxui::Rect& r, float radius,
+                         float pulseTime, int slotNumber,
+                         bool canLeft, bool canRight, bool canUp, bool canDown,
+                         CocoonFonts& fonts);
 
 // Aspect-fill (cover) texture inside rounded rect (no stretching!)
 void drawTextureCoverRounded(nxui::Renderer& ren, const nxui::Texture* tex,

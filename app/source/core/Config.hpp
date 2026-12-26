@@ -23,6 +23,7 @@ enum class SortMode : int {
     Alphabetical = 1,
     MostPlayed = 2,
     FavoritesFirst = 3,
+    Custom = 4,
 };
 
 enum class BrowserChoice : int {
@@ -84,6 +85,8 @@ struct Config {
     std::vector<std::string> hiddenKeys;
     std::unordered_map<std::string, std::string> customNames;
     std::vector<CustomFolder> customFolders;
+    std::vector<std::string> customOrder;                                         // Manual icon order on Home (folders + games)
+    std::unordered_map<std::string, std::vector<std::string>> customFolderOrders; // Manual icon order inside built-in folders
     std::unordered_map<std::string, HeroCrop> heroCrops;
     std::vector<std::string> seenGiftKeys;
 

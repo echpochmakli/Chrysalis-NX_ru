@@ -187,6 +187,51 @@ void drawMintGlowRing(nxui::Renderer& ren, const nxui::Rect& r, float radius,
     ren.drawRoundedRectOutline(r.expanded(1.5f), pal.accentMint, radius + 1.5f, 4.5f);
 }
 
+void drawMoveChargeRing(nxui::Renderer& ren, const nxui::Rect& r, float radius, float progress) {
+    const float t = std::clamp(progress, 0.f, 1.f);
+    if (t <= 0.01f) return;
+    const nxui::Color gold(0xFFB830FFu);
+    ren.drawRoundedRectOutline(r.expanded(5.f * t), gold.withAlpha(0.28f * t), radius + 5.f * t, 4.f);
+    ren.drawRoundedRectOutline(r.expanded(2.f), gold.withAlpha(0.88f * t), radius + 2.f, 4.5f);
+}
+
+void drawMoveTileOverlay(nxui::Renderer& ren, const nxui::Rect& r, float radius,
+                         float pulseTime, int slotNumber,
+                         bool canLeft, bool canRight, bool canUp, bool canDown,
+                         CocoonFonts& fonts) {
+    const float breath = 0.82f + 0.18f * std::sin(pulseTime * 6.2f);
+    const float nudge  = 2.2f * std::sin(pulseTime * 6.2f);
+    const nxui::Color gold(0xFFB830FFu);
+
+    // Multi-layer warm amber-gold pickup glow
+    ren.drawRoundedRectOutline(r.expanded(8.f), gold.withAlpha(0.18f * breath), radius + 8.f, 5.5f);
+    ren.drawRoundedRectOutline(r.expanded(4.5f), gold.withAlpha(0.42f * breath), radius + 4.5f, 4.5f);
+    ren.drawRoundedRectOutline(r.expanded(1.5f), gold, radius + 1.5f, 4.5f);
+
+    // Top-center floating "#N" move pill badge
+    const std::string badgeTxt = "#" + std::to_string(slotNumber);
+    const nxui::Vec2 tsz = fonts.micro.measure(badgeTxt);
+    const float bw = std::max(46.f, tsz.x + 28.f);
+    const float bh = 22.f;
+    const nxui::Rect badge{r.center().x - bw * 0.5f, r.y - 11.f, bw, bh};
+    ren.drawRoundedRect(badge, nxui::Color(0x181B22EBu), bh * 0.5f);
+    ren.drawRoundedRectOutline(badge, gold, bh * 0.5f, 1.6f);
+    drawGlyphCentered(ren, fonts.icons, icon::kMove, {badge.x + 12.f, badge.center().y}, gold, 13.f);
+    ren.drawText(badgeTxt, {badge.x + 21.f, badge.center().y - tsz.y * 0.5f - 0.5f},
+                 &fonts.micro, nxui::Color::white());
+
+    // Pulsing directional arrow pips around the floating tile
+    auto drawArrowPip = [&](nxui::Vec2 c, uint32_t cp) {
+        ren.drawCircle(c, 12.f, nxui::Color(0x161A22DCu));
+        ren.drawRoundedRectOutline({c.x - 12.f, c.y - 12.f, 24.f, 24.f}, gold.withAlpha(0.9f), 12.f, 1.5f);
+        drawGlyphCentered(ren, fonts.icons, cp, c, gold, 18.f);
+    };
+    if (canLeft)  drawArrowPip({r.x - 12.f - nudge, r.center().y}, icon::kChevronLeft);
+    if (canRight) drawArrowPip({r.right() + 12.f + nudge, r.center().y}, icon::kChevron);
+    if (canUp)    drawArrowPip({r.center().x, r.y - 23.f - nudge}, icon::kChevronUp);
+    if (canDown)  drawArrowPip({r.center().x, r.bottom() + 13.f + nudge}, icon::kChevronDown);
+}
+
 void drawTextureCoverRounded(nxui::Renderer& ren, const nxui::Texture* tex,
                              const nxui::Rect& dest, float radius,
                              const nxui::Color& tint) {

@@ -325,13 +325,175 @@ void CocoonApp::cycleThemePack(int delta) {
 }
 
 void CocoonApp::cycleSortMode() {
-    int next = (static_cast<int>(m_cfg.sortMode) + 1) % 4;
+    int next = (static_cast<int>(m_cfg.sortMode) + 1) % 5;
     m_cfg.sortMode = static_cast<SortMode>(next);
     m_cfg.save();
     rebuildVisibleList(true);
-    const char* names[4] = {"Sort: Last Played", "Sort: A – Z", "Sort: Most Played", "Sort: Favorites First"};
+    const char* names[5] = {
+        "Sort: Last Played",
+        "Sort: A – Z",
+        "Sort: Most Played",
+        "Sort: Favorites First",
+        "Sort: Custom Order",
+    };
     showToast(names[next], 1.8f);
     m_audio.play(SoundId::Tab);
+}
+
+void CocoonApp::syncActiveCustomOrderFromVisible() {
+    std::vector<std::string>* targetVec = nullptr;
+    if (m_activeFolder.empty()) {
+        targetVec = &m_cfg.customOrder;
+    } else if (m_activeFolder.rfind("custom:", 0) == 0) {
+        int idx = -1;
+        try { idx = std::stoi(m_activeFolder.substr(7)); } catch (...) {}
+        if (idx >= 0 && idx < static_cast<int>(m_cfg.customFolders.size())) {
+            targetVec = &m_cfg.customFolders[idx].keys;
+        }
+    } else {
+        targetVec = &m_cfg.customFolderOrders[m_activeFolder];
+    }
+    if (!targetVec) return;
+
+    std::vector<std::string> merged;
+    merged.reserve(m_visible.size() + targetVec->size());
+    std::unordered_set<std::string> seen;
+    seen.reserve(m_visible.size() + targetVec->size());
+    for (const auto* e : m_visible) {
+        if (e && !e->key.empty() && seen.insert(e->key).second) {
+            merged.push_back(e->key);
+        }
+    }
+    for (const auto& k : *targetVec) {
+        if (!k.empty() && seen.insert(k).second) {
+            merged.push_back(k);
+        }
+    }
+    *targetVec = std::move(merged);
+}
+
+bool CocoonApp::beginMoveSelectedIcon() {
+    if (!m_searchQuery.empty()) {
+        showToast("Clear search (L3) to move icons", 2.0f);
+        m_audio.play(SoundId::Back);
+        return false;
+    }
+    if (m_visible.size() <= 1) {
+        showToast("Need at least 2 icons to move", 1.8f);
+        m_audio.play(SoundId::Back);
+        return false;
+    }
+    const LibraryEntry* sel = selectedEntry();
+    if (!sel || sel->key.empty()) return false;
+
+    m_moveBackupSortMode = m_cfg.sortMode;
+    m_moveFolderId = m_activeFolder;
+    m_moveKey = sel->key;
+    m_moveBackupOrder.clear();
+    m_moveBackupHadFolderOrder = false;
+
+    if (m_activeFolder.empty()) {
+        m_moveBackupOrder = m_cfg.customOrder;
+    } else if (m_activeFolder.rfind("custom:", 0) == 0) {
+        int idx = -1;
+        try { idx = std::stoi(m_activeFolder.substr(7)); } catch (...) {}
+        if (idx >= 0 && idx < static_cast<int>(m_cfg.customFolders.size())) {
+            m_moveBackupOrder = m_cfg.customFolders[idx].keys;
+        } else {
+            return false;
+        }
+    } else {
+        auto it = m_cfg.customFolderOrders.find(m_activeFolder);
+        if (it != m_cfg.customFolderOrders.end()) {
+            m_moveBackupHadFolderOrder = true;
+            m_moveBackupOrder = it->second;
+        }
+    }
+
+    m_cfg.sortMode = SortMode::Custom;
+    syncActiveCustomOrderFromVisible();
+
+    m_movingIcon = true;
+    m_dockFocused = false;
+    m_holdAActive = false;
+    m_holdATimer = 0.f;
+    m_touchHoldTileIdx = -1;
+    m_touchHoldTimer = 0.f;
+    m_moveTouchDragging = false;
+    m_moveTouchDragged = false;
+    m_moveTouchCooldown = 0.f;
+    m_moveWaitARelease = app().input().isHeld(nxui::Button::A);
+    m_audio.play(SoundId::OpenModal);
+    return true;
+}
+
+void CocoonApp::moveSelectedIconTo(int targetIdx) {
+    if (!m_movingIcon || m_visible.empty()) return;
+    const int count = static_cast<int>(m_visible.size());
+    const int cur = std::clamp(m_selectedIndex, 0, count - 1);
+    const int dst = std::clamp(targetIdx, 0, count - 1);
+    if (dst == cur) return;
+
+    if (cur < dst) {
+        std::rotate(m_visible.begin() + cur, m_visible.begin() + cur + 1, m_visible.begin() + dst + 1);
+    } else {
+        std::rotate(m_visible.begin() + dst, m_visible.begin() + cur, m_visible.begin() + cur + 1);
+    }
+    m_selectedIndex = dst;
+    syncActiveCustomOrderFromVisible();
+    m_audio.play(SoundId::Move);
+}
+
+void CocoonApp::commitMoveIcon() {
+    if (!m_movingIcon) return;
+    syncActiveCustomOrderFromVisible();
+    std::string movedName;
+    if (const LibraryEntry* sel = selectedEntry()) {
+        movedName = LibraryManager::displayTitle(*sel, m_cfg);
+    }
+    m_movingIcon = false;
+    m_moveWaitARelease = false;
+    m_moveTouchDragging = false;
+    m_moveTouchDragged = false;
+    m_moveKey.clear();
+    m_moveFolderId.clear();
+    m_moveBackupOrder.clear();
+    m_cfg.save();
+    m_audio.play(SoundId::Select);
+    showToast(movedName.empty() ? "Icon order saved" : ("Placed " + movedName), 1.8f);
+}
+
+void CocoonApp::cancelMoveIcon(bool silent) {
+    if (!m_movingIcon) return;
+    m_cfg.sortMode = m_moveBackupSortMode;
+    if (m_moveFolderId.empty()) {
+        m_cfg.customOrder = m_moveBackupOrder;
+    } else if (m_moveFolderId.rfind("custom:", 0) == 0) {
+        int idx = -1;
+        try { idx = std::stoi(m_moveFolderId.substr(7)); } catch (...) {}
+        if (idx >= 0 && idx < static_cast<int>(m_cfg.customFolders.size())) {
+            m_cfg.customFolders[idx].keys = m_moveBackupOrder;
+        }
+    } else {
+        if (m_moveBackupHadFolderOrder) {
+            m_cfg.customFolderOrders[m_moveFolderId] = m_moveBackupOrder;
+        } else {
+            m_cfg.customFolderOrders.erase(m_moveFolderId);
+        }
+    }
+    const std::string restoreKey = m_moveKey;
+    m_movingIcon = false;
+    m_moveWaitARelease = false;
+    m_moveTouchDragging = false;
+    m_moveTouchDragged = false;
+    m_moveKey.clear();
+    m_moveFolderId.clear();
+    m_moveBackupOrder.clear();
+    rebuildVisibleList(true, restoreKey);
+    if (!silent) {
+        m_audio.play(SoundId::Back);
+        showToast("Move cancelled", 1.5f);
+    }
 }
 
 void CocoonApp::updateAutoDayNightTheme() {
@@ -538,6 +700,9 @@ void CocoonApp::closePicnicVideo() {
 
 void CocoonApp::enterSleepState() {
     if (m_sleeping) return;
+    if (m_movingIcon) cancelMoveIcon(true);
+    m_holdAActive = false;
+    m_touchHoldTileIdx = -1;
     m_sleeping = true;
     app().setSleeping(true);
     closePicnicVideo();
@@ -1065,7 +1230,10 @@ void CocoonApp::onUpdate(float dt) {
     // Snapshot selection key BEFORE m_lib.update() may replace/free m_items & m_folders (prevents UAF!)
     std::string prevSelKey;
     bool hadGameSelected = false;
-    if (const LibraryEntry* curSel = selectedEntry()) {
+    if (m_movingIcon && !m_moveKey.empty()) {
+        hadGameSelected = true;
+        prevSelKey = m_moveKey;
+    } else if (const LibraryEntry* curSel = selectedEntry()) {
         hadGameSelected = (curSel->kind != EntryKind::Folder);
         if (hadGameSelected) prevSelKey = curSel->key;
     }
@@ -1086,6 +1254,12 @@ void CocoonApp::onUpdate(float dt) {
             m_cfg.save();
         }
         rebuildVisibleList(hadGameSelected, prevSelKey);
+        if (m_movingIcon) {
+            const LibraryEntry* nowSel = selectedEntry();
+            if (!nowSel || nowSel->key != m_moveKey || m_visible.size() <= 1) {
+                cancelMoveIcon(true);
+            }
+        }
     }
 
     m_theme.pumpWallpaperUpload(gpu, ren);
@@ -1209,6 +1383,18 @@ void CocoonApp::onUpdate(float dt) {
 
     // M6 + H1 Fix: Exact reverse-Z-order input dispatch — Lock Screen ALWAYS sits on top!
     NavDirs nav = pollNavDirs(dt);
+    const bool homeInteractive =
+        !m_lockScreenOpen && !m_confirmOpen && !m_kbdOpen && !m_ctrlTestOpen &&
+        !m_powerMenuOpen && !m_accPickerOpen && !m_artPickerOpen && !m_heroCropOpen &&
+        !m_folderPickerOpen && !m_musicOpen && !m_settingsOpen && !m_socialOpen &&
+        !m_picnicVideoOpen && m_screen == ActiveScreen::Home;
+    if (!homeInteractive) {
+        m_holdAActive = false;
+        m_holdATimer = 0.f;
+        m_touchHoldTileIdx = -1;
+        m_touchHoldTimer = 0.f;
+        m_moveTouchDragging = false;
+    }
     if (m_lockScreenOpen) {
         handleLockScreenInput(dt);
     } else if (m_confirmOpen) {
@@ -1349,22 +1535,201 @@ void CocoonApp::onUpdate(float dt) {
 }
 
 void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
-    (void)dt;
     auto& in = app().input();
 
+    const float clipTop = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
+        ? ((m_cfg.shelfRows == 2) ? 404.f : 448.f) : 82.f;
+    const float clipBot = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
+        ? (kScreenH - 68.f) : 636.f;
+
+    // ── Interactive Icon Move Mode ───────────────────────────────────────────
+    if (m_movingIcon) {
+        const int count = static_cast<int>(m_visible.size());
+        if (count <= 1) {
+            cancelMoveIcon(true);
+            return;
+        }
+        m_moveTouchCooldown = std::max(0.f, m_moveTouchCooldown - dt);
+        if (m_moveWaitARelease && !in.isHeld(nxui::Button::A)) {
+            m_moveWaitARelease = false;
+        }
+
+        if (in.isDown(nxui::Button::B)) {
+            cancelMoveIcon(false);
+            return;
+        }
+        if (!m_moveWaitARelease && in.isDown(nxui::Button::A)) {
+            commitMoveIcon();
+            return;
+        }
+
+        // Fast page jumps with L / R while carrying an icon
+        const int jumpStep = (m_cfg.layoutMode == HomeLayoutMode::FullGrid)
+            ? (kGridCols * 2)
+            : ((m_cfg.shelfRows == 2) ? 6 : 5);
+        if (in.isDown(nxui::Button::L)) {
+            moveSelectedIconTo(std::max(0, m_selectedIndex - jumpStep));
+            return;
+        }
+        if (in.isDown(nxui::Button::R)) {
+            moveSelectedIconTo(std::min(count - 1, m_selectedIndex + jumpStep));
+            return;
+        }
+
+        // D-Pad / Stick directional reordering (layout-aware)
+        int targetIdx = -1;
+        if (m_cfg.layoutMode == HomeLayoutMode::HeroShelf) {
+            if (m_cfg.shelfRows == 1) {
+                if (nav.left && m_selectedIndex > 0) targetIdx = m_selectedIndex - 1;
+                else if (nav.right && m_selectedIndex + 1 < count) targetIdx = m_selectedIndex + 1;
+            } else {
+                if (nav.left && m_selectedIndex - 2 >= 0) {
+                    targetIdx = m_selectedIndex - 2;
+                } else if (nav.right) {
+                    if (m_selectedIndex + 2 < count) targetIdx = m_selectedIndex + 2;
+                    else if (m_selectedIndex + 1 < count && (m_selectedIndex % 2) == 1) targetIdx = count - 1;
+                } else if (nav.up && (m_selectedIndex % 2) == 1) {
+                    targetIdx = m_selectedIndex - 1;
+                } else if (nav.down && (m_selectedIndex % 2) == 0 && m_selectedIndex + 1 < count) {
+                    targetIdx = m_selectedIndex + 1;
+                }
+            }
+        } else {
+            if (nav.left && m_selectedIndex > 0) {
+                targetIdx = m_selectedIndex - 1;
+            } else if (nav.right && m_selectedIndex + 1 < count) {
+                targetIdx = m_selectedIndex + 1;
+            } else if (nav.up && m_selectedIndex - kGridCols >= 0) {
+                targetIdx = m_selectedIndex - kGridCols;
+            } else if (nav.down) {
+                if (m_selectedIndex + kGridCols < count) targetIdx = m_selectedIndex + kGridCols;
+                else if ((m_selectedIndex / kGridCols) < ((count - 1) / kGridCols)) targetIdx = count - 1;
+            }
+        }
+        if (targetIdx >= 0 && targetIdx != m_selectedIndex) {
+            moveSelectedIconTo(targetIdx);
+            return;
+        }
+
+        // Touch drag-to-reorder AND tap-to-place while in Move Mode
+        if (m_moveTouchDragging) {
+            if (in.isTouching()) {
+                const float tx = in.touchX();
+                const float ty = in.touchY();
+                if (m_moveTouchCooldown <= 0.f && ty >= clipTop - 16.f && ty <= clipBot + 16.f) {
+                    bool moved = false;
+                    if (m_cfg.layoutMode == HomeLayoutMode::HeroShelf) {
+                        const int step = (m_cfg.shelfRows == 2) ? 2 : 1;
+                        if (tx < 68.f && m_selectedIndex >= step) {
+                            moveSelectedIconTo(m_selectedIndex - step);
+                            m_moveTouchDragged = true;
+                            m_moveTouchCooldown = 0.22f;
+                            moved = true;
+                        } else if (tx > kScreenW - 68.f && m_selectedIndex + step < count) {
+                            moveSelectedIconTo(m_selectedIndex + step);
+                            m_moveTouchDragged = true;
+                            m_moveTouchCooldown = 0.22f;
+                            moved = true;
+                        }
+                    } else {
+                        if (ty < clipTop + 36.f && m_selectedIndex >= kGridCols) {
+                            moveSelectedIconTo(m_selectedIndex - kGridCols);
+                            m_moveTouchDragged = true;
+                            m_moveTouchCooldown = 0.22f;
+                            moved = true;
+                        } else if (ty > clipBot - 36.f && m_selectedIndex + kGridCols < count) {
+                            moveSelectedIconTo(m_selectedIndex + kGridCols);
+                            m_moveTouchDragged = true;
+                            m_moveTouchCooldown = 0.22f;
+                            moved = true;
+                        }
+                    }
+                    if (!moved) {
+                        for (int i = 0; i < static_cast<int>(m_tileHitRects.size()) && i < count; ++i) {
+                            if (i == m_selectedIndex) continue;
+                            const auto& r = m_tileHitRects[i];
+                            if (r.right() <= 0.f || r.x >= kScreenW || r.bottom() <= clipTop || r.y >= clipBot)
+                                continue;
+                            if (r.shrunk(4.f).contains(tx, ty)) {
+                                moveSelectedIconTo(i);
+                                m_moveTouchDragged = true;
+                                m_moveTouchCooldown = 0.08f;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                m_moveTouchDragging = false;
+                if (m_moveTouchDragged) {
+                    commitMoveIcon();
+                }
+            }
+            return;
+        }
+
+        // Start a fresh drag if finger touches down directly on the currently lifted tile
+        if (in.touchDown() && m_selectedIndex >= 0 &&
+            m_selectedIndex < static_cast<int>(m_tileHitRects.size()) &&
+            m_tileHitRects[m_selectedIndex].expanded(10.f).contains(in.touchX(), in.touchY())) {
+            m_moveTouchDragging = true;
+            m_moveTouchDragged = false;
+            return;
+        }
+
+        // Quick tap on Done / Cancel banner buttons OR tap any slot to move there (tap lifted tile to place!)
+        if (in.touchUp() && in.touchDuration() < 0.35f &&
+            std::abs(in.touchDeltaX()) < 22.f && std::abs(in.touchDeltaY()) < 22.f) {
+            const float tx = in.touchX();
+            const float ty = in.touchY();
+            if (m_moveDoneRect.expanded(4.f).contains(tx, ty)) {
+                commitMoveIcon();
+                return;
+            }
+            if (m_moveCancelRect.expanded(4.f).contains(tx, ty)) {
+                cancelMoveIcon(false);
+                return;
+            }
+            if (ty >= clipTop && ty <= clipBot) {
+                for (int i = 0; i < static_cast<int>(m_tileHitRects.size()) && i < count; ++i) {
+                    const auto& r = m_tileHitRects[i];
+                    if (r.right() <= 0.f || r.x >= kScreenW || r.bottom() <= clipTop || r.y >= clipBot)
+                        continue;
+                    if (r.contains(tx, ty)) {
+                        if (i == m_selectedIndex) commitMoveIcon();
+                        else moveSelectedIconTo(i);
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    auto resetHoldState = [&]() {
+        m_holdAActive = false;
+        m_holdATimer = 0.f;
+        m_touchHoldTileIdx = -1;
+        m_touchHoldTimer = 0.f;
+    };
+
     if (in.isDown(nxui::Button::R)) {
+        resetHoldState();
         openSettings(0);
         return;
     }
     if (in.isDown(nxui::Button::Plus)) {
+        resetHoldState();
         openPowerMenu();
         return;
     }
     if (in.isDown(nxui::Button::Minus)) {
+        resetHoldState();
         cycleSortMode();
         return;
     }
     if (in.isDown(nxui::Button::LStick)) {
+        resetHoldState();
         m_dockFocused = false;
         // Clicking L3 while a search filter is active clears it immediately!
         if (!m_searchQuery.empty()) {
@@ -1387,6 +1752,7 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         return;
     }
     if (in.isDown(nxui::Button::X)) {
+        resetHoldState();
         // If focused title is currently suspended in QLaunch, offer Close Software cleanly!
         if (const LibraryEntry* sel = selectedEntry(); sel && isEntrySuspended(*sel)) {
             std::string disp = LibraryManager::displayTitle(*sel, m_cfg);
@@ -1408,23 +1774,28 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         return;
     }
     if (in.isDown(nxui::Button::Y)) {
+        resetHoldState();
         openDetailsForSelected(DetailsTab::Info, false);
         return;
     }
     if (in.isDown(nxui::Button::L)) {
+        resetHoldState();
         openSocialDrawer(m_discordAlertTimer > 0.f);
         return;
     }
     if (in.isDown(nxui::Button::ZL)) {
+        resetHoldState();
         cycleVisualMode();
         m_audio.play(SoundId::Tab);
         return;
     }
     if (in.isDown(nxui::Button::ZR)) {
+        resetHoldState();
         openPicnic();
         return;
     }
     if (in.isDown(nxui::Button::RStick)) {
+        resetHoldState();
         if (m_ytMusic.isActive()) {
             m_ytMusic.next();
             showToast("YouTube Music: Next track", 1.8f);
@@ -1435,6 +1806,49 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         return;
     }
 
+    // Touch long-press (0.35s) on any tile lifts it directly into Move + Drag Mode!
+    if (in.touchDown()) {
+        m_touchHoldTileIdx = -1;
+        m_touchHoldTimer = 0.f;
+        const float tx = in.touchX();
+        const float ty = in.touchY();
+        if (m_searchQuery.empty() && m_visible.size() > 1 && ty >= clipTop && ty <= clipBot) {
+            for (int i = 0; i < static_cast<int>(m_tileHitRects.size()) && i < static_cast<int>(m_visible.size()); ++i) {
+                const auto& r = m_tileHitRects[i];
+                if (r.right() <= 0.f || r.x >= kScreenW || r.bottom() <= clipTop || r.y >= clipBot)
+                    continue;
+                if (r.contains(tx, ty)) {
+                    m_touchHoldTileIdx = i;
+                    break;
+                }
+            }
+        }
+    } else if (in.isTouching() && m_touchHoldTileIdx >= 0) {
+        if (std::abs(in.touchDeltaX()) > 24.f || std::abs(in.touchDeltaY()) > 24.f) {
+            m_touchHoldTileIdx = -1;
+            m_touchHoldTimer = 0.f;
+        } else {
+            m_touchHoldTimer += dt;
+            if (m_touchHoldTimer >= 0.35f) {
+                const int idx = m_touchHoldTileIdx;
+                m_touchHoldTileIdx = -1;
+                m_touchHoldTimer = 0.f;
+                if (idx >= 0 && idx < static_cast<int>(m_visible.size())) {
+                    m_dockFocused = false;
+                    m_selectedIndex = idx;
+                    if (beginMoveSelectedIcon()) {
+                        m_moveTouchDragging = true;
+                        m_moveTouchDragged = false;
+                        return;
+                    }
+                }
+            }
+        }
+    } else if (!in.isTouching()) {
+        m_touchHoldTileIdx = -1;
+        m_touchHoldTimer = 0.f;
+    }
+
     if (in.touchUp() && in.touchDuration() < 0.35f &&
         std::abs(in.touchDeltaX()) < 22.f && std::abs(in.touchDeltaY()) < 22.f) {
         const float tx = in.touchX();
@@ -1442,34 +1856,46 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
 
         for (int i = 0; i < 8; ++i) {
             if (m_dockLayout.itemRects[i].expanded(4.f).contains(tx, ty)) {
+                resetHoldState();
                 m_dockIndex = i;
                 activateDockItem(i);
                 return;
             }
         }
         if (m_cfg.layoutMode == HomeLayoutMode::HeroShelf) {
+            if (m_heroMoveBtnRect.width > 0.f && m_heroMoveBtnRect.contains(tx, ty)) {
+                resetHoldState();
+                beginMoveSelectedIcon();
+                return;
+            }
             if (m_heroInfoBtnRect.contains(tx, ty)) {
+                resetHoldState();
                 openDetailsForSelected(DetailsTab::Info, false);
                 return;
             }
             if (m_heroLayoutBtnRect.contains(tx, ty)) {
+                resetHoldState();
                 activateDockItem(1);
                 return;
             }
         }
         if (m_discordAlertTimer > 0.f && m_discordAlertRect.contains(tx, ty)) {
+            resetHoldState();
             openSocialDrawer(true);
             return;
         }
         if (tx > 940.f && ty < 72.f) {
+            resetHoldState();
             openSettings(0);
             return;
         }
         if (tx < 360.f && ty < 72.f) {
+            resetHoldState();
             openSocialDrawer(false);
             return;
         }
         if (tx >= 360.f && tx <= 940.f && ty < 72.f && (!m_searchQuery.empty() || !m_activeFolder.empty())) {
+            resetHoldState();
             if (!m_searchQuery.empty()) {
                 m_searchQuery.clear();
                 showToast("Search cleared", 1.5f);
@@ -1484,17 +1910,13 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         }
 
         // M6 Fix: only test tiles that are actually visible inside the clipped shelf/grid viewport!
-        const float clipTop = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
-            ? ((m_cfg.shelfRows == 2) ? 404.f : 448.f) : 82.f;
-        const float clipBot = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
-            ? (kScreenH - 68.f) : 636.f;
-
         if (ty >= clipTop && ty <= clipBot) {
             for (size_t i = 0; i < m_tileHitRects.size() && i < m_visible.size(); ++i) {
                 const auto& r = m_tileHitRects[i];
                 if (r.right() <= 0.f || r.x >= kScreenW || r.bottom() <= clipTop || r.y >= clipBot)
                     continue;
                 if (r.contains(tx, ty)) {
+                    resetHoldState();
                     m_dockFocused = false;
                     if (m_selectedIndex == static_cast<int>(i)) {
                         auto* ent = m_visible[i];
@@ -1518,6 +1940,7 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
     }
 
     if (in.isDown(nxui::Button::B)) {
+        resetHoldState();
         if (m_dockFocused) {
             m_dockFocused = false;
             m_audio.play(SoundId::Back);
@@ -1539,6 +1962,8 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
     }
 
     if (m_dockFocused) {
+        m_holdAActive = false;
+        m_holdATimer = 0.f;
         if (nav.left) {
             m_dockIndex = (m_dockIndex + 7) % 8;
             m_audio.play(SoundId::Move);
@@ -1556,8 +1981,16 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
 
     const int count = static_cast<int>(m_visible.size());
     if (count == 0) {
+        m_holdAActive = false;
+        m_holdATimer = 0.f;
         if (nav.down) { m_dockFocused = true; m_audio.play(SoundId::Move); }
         return;
+    }
+
+    const bool anyNav = nav.left || nav.right || nav.up || nav.down;
+    if (anyNav) {
+        m_holdAActive = false;
+        m_holdATimer = 0.f;
     }
 
     if (m_cfg.layoutMode == HomeLayoutMode::HeroShelf) {
@@ -1620,16 +2053,38 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         }
     }
 
-    if (in.isDown(nxui::Button::A)) {
+    // Tap A = Launch / Open Folder  |  Hold A (0.35s) = Pick Up & Move Icon!
+    if (in.isDown(nxui::Button::A) && !m_dockFocused) {
         if (const LibraryEntry* sel = selectedEntry()) {
-            if (sel->kind == EntryKind::Folder) {
-                m_activeFolder = sel->folderId;
-                rebuildVisibleList(false);
-                m_targetScrollX = 0.f;
-                m_targetGridScrollY = 0.f;
-                m_audio.play(SoundId::Folder);
-            } else {
-                launchSelectedEntry(*sel);
+            m_holdAActive = true;
+            m_holdATimer = 0.f;
+            m_holdAKey = sel->key;
+        }
+    }
+    if (m_holdAActive) {
+        if (in.isHeld(nxui::Button::A)) {
+            m_holdATimer += dt;
+            if (m_holdATimer >= 0.35f) {
+                m_holdAActive = false;
+                m_holdATimer = 0.f;
+                beginMoveSelectedIcon();
+                return;
+            }
+        } else {
+            const std::string key = m_holdAKey;
+            m_holdAActive = false;
+            m_holdATimer = 0.f;
+            m_holdAKey.clear();
+            if (const LibraryEntry* sel = selectedEntry(); sel && sel->key == key) {
+                if (sel->kind == EntryKind::Folder) {
+                    m_activeFolder = sel->folderId;
+                    rebuildVisibleList(false);
+                    m_targetScrollX = 0.f;
+                    m_targetGridScrollY = 0.f;
+                    m_audio.play(SoundId::Folder);
+                } else {
+                    launchSelectedEntry(*sel);
+                }
             }
         }
     }
@@ -2079,11 +2534,68 @@ void CocoonApp::onRender(nxui::Renderer& ren) {
     }
 }
 
+void CocoonApp::renderMoveBanner(nxui::Renderer& ren, int glassTarget) {
+    const auto& pal = m_theme.palette();
+    const LibraryEntry* sel = selectedEntry();
+    const std::string title = sel ? LibraryManager::displayTitle(*sel, m_cfg) : "Icon";
+    const std::string label = "Moving: " + draw::ellipsize(title, m_fonts.small, 165.f);
+    const nxui::Vec2 lsz = m_fonts.small.measure(label);
+
+    const float doneW = 62.f;
+    const float cancelW = 68.f;
+    const float pillW = std::min(540.f, 14.f + 24.f + lsz.x + 14.f + doneW + 8.f + cancelW + 10.f);
+    const nxui::Rect pill{(kScreenW - pillW) * 0.5f, 18.f, pillW, 46.f};
+    const nxui::Color gold(0xFFB830FFu);
+
+    draw::drawSurface(ren, pill, 23.f, pal, glassTarget);
+    ren.drawRoundedRectOutline(pill, gold, 23.f, 2.0f);
+
+    const float cy = pill.center().y;
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMove, {pill.x + 22.f, cy}, gold, 19.f);
+    ren.drawText(label, {pill.x + 38.f, cy - lsz.y * 0.5f - 0.5f}, &m_fonts.small, pal.textPrimary);
+
+    m_moveCancelRect = {pill.right() - cancelW - 8.f, pill.y + 8.f, cancelW, 30.f};
+    m_moveDoneRect   = {m_moveCancelRect.x - doneW - 6.f, pill.y + 8.f, doneW, 30.f};
+
+    ren.drawRoundedRect(m_moveDoneRect, pal.accentMint, 15.f);
+    nxui::Vec2 dsz = m_fonts.micro.measure("Done");
+    ren.drawText("Done", {m_moveDoneRect.center().x - dsz.x * 0.5f, m_moveDoneRect.center().y - dsz.y * 0.5f - 0.5f},
+                 &m_fonts.micro, nxui::Color::white());
+
+    ren.drawRoundedRect(m_moveCancelRect, pal.cardSubtle, 15.f);
+    ren.drawRoundedRectOutline(m_moveCancelRect, pal.surfacePillBorder, 15.f, 1.f);
+    nxui::Vec2 csz = m_fonts.micro.measure("Cancel");
+    ren.drawText("Cancel", {m_moveCancelRect.center().x - csz.x * 0.5f, m_moveCancelRect.center().y - csz.y * 0.5f - 0.5f},
+                 &m_fonts.micro, pal.textSecondary);
+}
+
+void CocoonApp::renderMoveDockHints(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    const float hintY = m_dockLayout.pillRect.center().y;
+
+    float hx = m_dockLayout.pillRect.x - 244.f;
+    hx += draw::drawButtonChip(ren, hx, hintY, "D-Pad", pal, m_fonts) + 6.f;
+    ren.drawText("Move", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+    hx += 52.f;
+    hx += draw::drawButtonChip(ren, hx, hintY, "L/R", pal, m_fonts) + 6.f;
+    ren.drawText("Jump", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+
+    float rx = m_dockLayout.pillRect.right() + 20.f;
+    rx += draw::drawButtonChip(ren, rx, hintY, "A", pal, m_fonts) + 6.f;
+    ren.drawText("Place", {rx, hintY - 9.f}, &m_fonts.small, pal.accentMint);
+    rx += 52.f;
+    rx += draw::drawButtonChip(ren, rx, hintY, "B", pal, m_fonts) + 6.f;
+    ren.drawText("Cancel", {rx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+}
+
 void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
+    m_heroMoveBtnRect   = {};
     m_heroLayoutBtnRect = {};
     m_heroInfoBtnRect   = {};
+    m_moveDoneRect      = {};
+    m_moveCancelRect    = {};
 
     const float shelfY = (m_cfg.shelfRows == 2) ? 404.f : 448.f;
     drawHeroLayer(ren, {0.f, 0.f, kScreenW, pal.useLiquidGlass ? kScreenH : (shelfY + 26.f)}, sel, 0.f);
@@ -2109,8 +2621,10 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
                              m_cachedDcOnline, m_cachedDcFriends, m_cachedDcUnread,
                              m_cfg.showSocTempPill);
 
-    // Center Top Pill when inside a folder OR Instant Search filter is active!
-    if (!m_searchQuery.empty() || !m_activeFolder.empty()) {
+    // Center Top Pill: Move Mode Banner OR Folder / Instant Search pill!
+    if (m_movingIcon) {
+        renderMoveBanner(ren, glassTarget);
+    } else if (!m_searchQuery.empty() || !m_activeFolder.empty()) {
         std::string label = !m_searchQuery.empty()
             ? ("Search: \"" + m_searchQuery + "\"")
             : m_lib.folderTitleForId(m_activeFolder, &m_cfg);
@@ -2178,10 +2692,20 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
                                draw::icon::kCheckCircle, sel->platform, m_fonts);
         }
 
-        const nxui::Rect actPill{kScreenW - 142.f, py - 5.f, 114.f, 44.f};
+        const bool showMoveBtn = !m_movingIcon && m_searchQuery.empty() && m_visible.size() > 1;
+        const float actW = showMoveBtn ? 160.f : 114.f;
+        const nxui::Rect actPill{kScreenW - 28.f - actW, py - 5.f, actW, 44.f};
         draw::drawSurface(ren, actPill, 22.f, pal, glassTarget);
-        m_heroLayoutBtnRect = {actPill.x + 8.f, actPill.y + 4.f, 46.f, 36.f};
-        m_heroInfoBtnRect   = {actPill.x + 60.f, actPill.y + 4.f, 46.f, 36.f};
+        if (showMoveBtn) {
+            m_heroMoveBtnRect   = {actPill.x + 8.f,   actPill.y + 4.f, 44.f, 36.f};
+            m_heroLayoutBtnRect = {actPill.x + 58.f,  actPill.y + 4.f, 44.f, 36.f};
+            m_heroInfoBtnRect   = {actPill.x + 108.f, actPill.y + 4.f, 44.f, 36.f};
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMove,
+                                    m_heroMoveBtnRect.center(), pal.textSecondary, 21.f);
+        } else {
+            m_heroLayoutBtnRect = {actPill.x + 8.f, actPill.y + 4.f, 46.f, 36.f};
+            m_heroInfoBtnRect   = {actPill.x + 60.f, actPill.y + 4.f, 46.f, 36.f};
+        }
 
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGridView,
                                 m_heroLayoutBtnRect.center(), pal.textSecondary, 22.f);
@@ -2257,11 +2781,23 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
             draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
         }
+        if (!m_movingIcon && m_touchHoldTileIdx == i && m_touchHoldTimer > 0.08f) {
+            const float prog = (m_touchHoldTimer - 0.08f) / 0.27f;
+            const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+            draw::drawMoveChargeRing(ren, r, rad, prog);
+        }
     }
 
-    if (focusedDrawIdx >= 0) {
+    if (focusedDrawIdx >= 0 && !m_movingIcon) {
         const auto& e = *m_visible[focusedDrawIdx];
-        const nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(5.f);
+        float liftProg = 0.f;
+        if (m_holdAActive && m_holdATimer > 0.08f) {
+            liftProg = std::clamp((m_holdATimer - 0.08f) / 0.27f, 0.f, 1.f);
+        } else if (m_touchHoldTileIdx == focusedDrawIdx && m_touchHoldTimer > 0.08f) {
+            liftProg = std::clamp((m_touchHoldTimer - 0.08f) / 0.27f, 0.f, 1.f);
+        }
+        nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(5.f + liftProg * 3.5f);
+        r.y -= liftProg * 5.f;
         if (e.kind == EntryKind::Folder) {
             draw::drawCocoonFolder(ren, r, e, true, m_time, pal, m_fonts, glassTarget);
         } else {
@@ -2270,9 +2806,38 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
             draw::drawCocoonGameTile(ren, r, e, true, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
         }
+        if (liftProg > 0.01f) {
+            const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+            draw::drawMoveChargeRing(ren, r, rad, liftProg);
+        }
     }
 
     ren.popClipRect();
+
+    // Draw picked-up tile UNCLIPPED above the shelf so glow, badge & directional arrows pop cleanly!
+    if (m_movingIcon && focusedDrawIdx >= 0 && focusedDrawIdx < static_cast<int>(m_visible.size())) {
+        const auto& e = *m_visible[focusedDrawIdx];
+        const float bob = std::sin(m_time * 6.0f) * 2.5f;
+        nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(8.f);
+        r.y -= (7.f + bob);
+        const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+        draw::drawShadow(ren, {r.x, r.y + 10.f, r.width, r.height}, rad, 0.36f);
+        if (e.kind == EntryKind::Folder) {
+            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget);
+        } else {
+            const bool isPlaying = isEntrySuspended(e);
+            const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
+            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+                                     m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
+        }
+        const int count = static_cast<int>(m_visible.size());
+        const bool canL = (rows == 1) ? (focusedDrawIdx > 0) : (focusedDrawIdx - 2 >= 0);
+        const bool canR = (rows == 1) ? (focusedDrawIdx + 1 < count)
+                                      : (focusedDrawIdx + 2 < count || (focusedDrawIdx + 1 < count && (focusedDrawIdx % 2) == 1));
+        const bool canU = (rows == 2) && ((focusedDrawIdx % 2) == 1);
+        const bool canD = (rows == 2) && ((focusedDrawIdx % 2) == 0 && focusedDrawIdx + 1 < count);
+        draw::drawMoveTileOverlay(ren, r, rad, m_time, focusedDrawIdx + 1, canL, canR, canU, canD, m_fonts);
+    }
 
     if (m_lib.scanning() && m_visible.size() <= 4) {
         const std::string s = "Scanning Switch & Tico libraries...";
@@ -2283,11 +2848,16 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
     const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
                          m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
+    if (m_movingIcon) {
+        renderMoveDockHints(ren);
+    }
 }
 
 void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
+    m_moveDoneRect   = {};
+    m_moveCancelRect = {};
 
     int glassTarget = -1;
     if (pal.useLiquidGlass) {
@@ -2314,7 +2884,9 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
                              m_cachedDcOnline, m_cachedDcFriends, m_cachedDcUnread,
                              m_cfg.showSocTempPill);
 
-    if (sel || !m_searchQuery.empty() || !m_activeFolder.empty()) {
+    if (m_movingIcon) {
+        renderMoveBanner(ren, glassTarget);
+    } else if (sel || !m_searchQuery.empty() || !m_activeFolder.empty()) {
         std::string titleText;
         if (!m_searchQuery.empty()) {
             titleText = "Search \"" + m_searchQuery + "\"";
@@ -2390,11 +2962,23 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
             draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
         }
+        if (!m_movingIcon && m_touchHoldTileIdx == i && m_touchHoldTimer > 0.08f) {
+            const float prog = (m_touchHoldTimer - 0.08f) / 0.27f;
+            const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+            draw::drawMoveChargeRing(ren, r, rad, prog);
+        }
     }
 
-    if (focusedDrawIdx >= 0) {
+    if (focusedDrawIdx >= 0 && !m_movingIcon) {
         const auto& e = *m_visible[focusedDrawIdx];
-        const nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(6.f);
+        float liftProg = 0.f;
+        if (m_holdAActive && m_holdATimer > 0.08f) {
+            liftProg = std::clamp((m_holdATimer - 0.08f) / 0.27f, 0.f, 1.f);
+        } else if (m_touchHoldTileIdx == focusedDrawIdx && m_touchHoldTimer > 0.08f) {
+            liftProg = std::clamp((m_touchHoldTimer - 0.08f) / 0.27f, 0.f, 1.f);
+        }
+        nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(6.f + liftProg * 3.5f);
+        r.y -= liftProg * 5.f;
         if (e.kind == EntryKind::Folder) {
             draw::drawCocoonFolder(ren, r, e, true, m_time, pal, m_fonts, glassTarget);
         } else {
@@ -2403,28 +2987,64 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
             draw::drawCocoonGameTile(ren, r, e, true, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
         }
+        if (liftProg > 0.01f) {
+            const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+            draw::drawMoveChargeRing(ren, r, rad, liftProg);
+        }
     }
 
     ren.popClipRect();
+
+    // Draw lifted moving tile UNCLIPPED above grid so golden glow, badge & arrows pop cleanly!
+    if (m_movingIcon && focusedDrawIdx >= 0 && focusedDrawIdx < static_cast<int>(m_visible.size())) {
+        const auto& e = *m_visible[focusedDrawIdx];
+        const float bob = std::sin(m_time * 6.0f) * 2.5f;
+        nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(9.f);
+        r.y -= (7.f + bob);
+        const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+        draw::drawShadow(ren, {r.x, r.y + 10.f, r.width, r.height}, rad, 0.36f);
+        if (e.kind == EntryKind::Folder) {
+            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget);
+        } else {
+            const bool isPlaying = isEntrySuspended(e);
+            const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
+            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+                                     m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
+        }
+        const int count = static_cast<int>(m_visible.size());
+        const bool canL = (focusedDrawIdx > 0);
+        const bool canR = (focusedDrawIdx + 1 < count);
+        const bool canU = (focusedDrawIdx - kGridCols >= 0);
+        const bool canD = (focusedDrawIdx + kGridCols < count) ||
+                          ((focusedDrawIdx / kGridCols) < ((count - 1) / kGridCols));
+        draw::drawMoveTileOverlay(ren, r, rad, m_time, focusedDrawIdx + 1, canL, canR, canU, canD, m_fonts);
+    }
 
     const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
                          m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
 
-    const float hintY = m_dockLayout.pillRect.center().y;
-    float hx = m_dockLayout.pillRect.x - 196.f;
-    hx += draw::drawButtonChip(ren, hx, hintY, "L3", pal, m_fonts) + 6.f;
-    ren.drawText("Search", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
-    hx += 58.f;
-    hx += draw::drawButtonChip(ren, hx, hintY, "-", pal, m_fonts) + 6.f;
-    ren.drawText("Sort", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+    if (m_movingIcon) {
+        renderMoveDockHints(ren);
+    } else {
+        const float hintY = m_dockLayout.pillRect.center().y;
+        float hx = m_dockLayout.pillRect.x - 282.f;
+        hx += draw::drawButtonChip(ren, hx, hintY, "L3", pal, m_fonts) + 6.f;
+        ren.drawText("Search", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+        hx += 56.f;
+        hx += draw::drawButtonChip(ren, hx, hintY, "-", pal, m_fonts) + 6.f;
+        ren.drawText("Sort", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+        hx += 42.f;
+        hx += draw::drawButtonChip(ren, hx, hintY, "Hold A", pal, m_fonts) + 6.f;
+        ren.drawText("Move", {hx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
 
-    float rx = m_dockLayout.pillRect.right() + 20.f;
-    rx += draw::drawButtonChip(ren, rx, hintY, "Y", pal, m_fonts) + 6.f;
-    ren.drawText("Info", {rx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
-    rx += 44.f;
-    rx += draw::drawButtonChip(ren, rx, hintY, "+", pal, m_fonts) + 6.f;
-    ren.drawText("Power", {rx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+        float rx = m_dockLayout.pillRect.right() + 20.f;
+        rx += draw::drawButtonChip(ren, rx, hintY, "Y", pal, m_fonts) + 6.f;
+        ren.drawText("Info", {rx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+        rx += 44.f;
+        rx += draw::drawButtonChip(ren, rx, hintY, "+", pal, m_fonts) + 6.f;
+        ren.drawText("Power", {rx, hintY - 9.f}, &m_fonts.small, pal.textSecondary);
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

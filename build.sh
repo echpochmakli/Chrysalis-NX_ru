@@ -30,9 +30,15 @@ if [ ! -f "${STRATO_LIB}" ]; then
     if ! grep -q "pglGetHostContentMetaInfo" "${DEVKITPRO}/libnx/include/switch/services/pgl.h" 2>/dev/null; then
         if command -v dkp-pacman >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
             echo "Updating libnx via dkp-pacman for Atmosphere-libs compatibility..."
-            dkp-pacman -Sy --noconfirm libnx
-        else
-            echo "WARNING: libnx pgl.h appears outdated for Atmosphere-libs. Run: dkp-pacman -Sy --noconfirm libnx" >&2
+            dkp-pacman -Sy --noconfirm libnx || echo "dkp-pacman failed (e.g. HTTP 403); falling back to switchbrew/libnx source..."
+        fi
+        if ! grep -q "pglGetHostContentMetaInfo" "${DEVKITPRO}/libnx/include/switch/services/pgl.h" 2>/dev/null; then
+            echo "Building latest libnx directly from https://github.com/switchbrew/libnx ..."
+            rm -rf /tmp/libnx_build
+            git clone --depth 1 https://github.com/switchbrew/libnx.git /tmp/libnx_build
+            make -C /tmp/libnx_build/nx -j"${JOBS}"
+            make -C /tmp/libnx_build/nx install
+            rm -rf /tmp/libnx_build
         fi
     fi
     make -C "${ROOT}/third_party/Atmosphere-libs/libstratosphere" -j"${JOBS}" nx_release

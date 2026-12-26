@@ -126,6 +126,7 @@ bool CocoonApp::onCreate() {
     m_sgdb.setHighQuality(m_cfg.heroHighQuality);
     m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
     m_social.initialize(m_cfg);
+    m_updater.initialize(!m_safeModeRecovery && m_cfg.autoCheckUpdates);
     if (!m_safeModeRecovery && m_discord.hasSavedAccount()) {
         m_discord.activate();
     }
@@ -162,6 +163,7 @@ void CocoonApp::onDestroy() {
     m_sgdb.shutdown();
     m_ra.shutdown();
     m_social.shutdown();
+    m_updater.shutdown();
     m_discord.shutdown();
     // C5 fix: tell main() whether any Discord network thread is still lingering
     cocoon::display::setLingeringNetworkThreads(m_discord.lingering());
@@ -175,6 +177,29 @@ const LibraryEntry* CocoonApp::selectedEntry() const {
     if (m_visible.empty()) return nullptr;
     int idx = std::clamp(m_selectedIndex, 0, static_cast<int>(m_visible.size()) - 1);
     return m_visible[idx];
+}
+
+bool CocoonApp::isEntrySuspended(const LibraryEntry& e) const {
+    if (!m_daemon.hasSuspendedApp()) return false;
+    if (m_daemon.suspendedIsHomebrew()) {
+        return !m_daemon.suspendedHomebrewKey().empty() &&
+               e.key == m_daemon.suspendedHomebrewKey();
+    }
+    return e.kind == EntryKind::SwitchTitle && e.titleId != 0 &&
+           m_daemon.suspendedAppId() == e.titleId;
+}
+
+std::string CocoonApp::suspendedDisplayName() const {
+    if (!m_daemon.hasSuspendedApp()) return {};
+    if (m_daemon.suspendedIsHomebrew()) {
+        return m_daemon.suspendedHomebrewTitle().empty()
+            ? "Homebrew App"
+            : m_daemon.suspendedHomebrewTitle();
+    }
+    if (const LibraryEntry* ent = m_lib.findByTitleId(m_daemon.suspendedAppId())) {
+        return LibraryManager::displayTitle(*ent, m_cfg);
+    }
+    return "Current Software";
 }
 
 void CocoonApp::rebuildVisibleList(bool preserveSelection, const std::string& explicitPrevKey) {
@@ -336,8 +361,8 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
 
     // 2. Switch Title path
     if (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0) {
-        // Already suspended in daemon? Instant resume!
-        if (DaemonBridge::isQLaunchBuild() && m_daemon.suspendedAppId() == entry.titleId) {
+        // Already suspended in daemon (and NOT a Full-RAM homebrew takeover on this donor)? Instant resume!
+        if (DaemonBridge::isQLaunchBuild() && isEntrySuspended(entry)) {
             m_audio.play(SoundId::Launch);
             if (m_daemon.resumeApplication()) {
                 app().requestExit();
@@ -354,15 +379,17 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
         AccountUid uid = forcedUid ? *forcedUid : m_sys.activeAccountUid();
 
         if (DaemonBridge::isQLaunchBuild()) {
-            // If a DIFFERENT game is currently suspended, confirm before closing it!
-            if (m_daemon.hasSuspendedApp() && m_daemon.suspendedAppId() != entry.titleId) {
+            // If a DIFFERENT game or Full-RAM homebrew is currently suspended, confirm before closing it!
+            if (m_daemon.hasSuspendedApp() && !isEntrySuspended(entry)) {
                 uint64_t tid = entry.titleId;
                 std::string tname = LibraryManager::displayTitle(entry, m_cfg);
+                std::string curName = suspendedDisplayName();
                 openConfirmModal(
                     "Close Current Software?",
-                    "Another game is currently suspended. Close it and start " + tname + "?",
+                    curName + " is currently suspended. Close it and start " + tname + "?",
                     "Close & Start", true,
                     [this, tid, uid]() {
+                        m_daemon.clearFullRamLaunch();
                         m_audio.play(SoundId::Launch);
                         if (m_daemon.launchApplication(tid, uid)) {
                             app().requestExit();
@@ -372,6 +399,7 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
                     });
                 return;
             }
+            m_daemon.clearFullRamLaunch();
             m_audio.play(SoundId::Launch);
             if (m_daemon.launchApplication(entry.titleId, uid)) {
                 app().requestExit();
@@ -384,6 +412,11 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
 
     // 3. Tico Retro ROM path under QLaunch -> Full-RAM donor chainloader with 3-arg argv!
     if (entry.kind == EntryKind::TicoRom && DaemonBridge::isQLaunchBuild()) {
+        if (isEntrySuspended(entry)) {
+            m_audio.play(SoundId::Launch);
+            if (m_daemon.resumeApplication()) app().requestExit();
+            return;
+        }
         if (entry.nroPath.empty()) {
             showToast("Missing Tico emulator core (.nro) for " + entry.ticoSystem, 2.8f);
             return;
@@ -391,19 +424,23 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
         std::string safeTitle = LibraryManager::displayTitle(entry, m_cfg);
         for (char& c : safeTitle) { if (c == '"' || c == '\n' || c == '\r') c = ' '; }
         std::string nro = entry.nroPath;
+        std::string key = entry.key;
         std::string argv = "\"" + nro + "\" \"" + entry.romPath + "\" \"" + safeTitle + "\"";
-        auto doTicoLaunch = [this, nro, argv]() {
+        auto doTicoLaunch = [this, nro, argv, key, safeTitle]() {
+            m_daemon.recordFullRamLaunch(key, safeTitle);
             m_audio.play(SoundId::Launch);
             if (m_daemon.launchHomebrewWithArgs(nro, argv, true)) {
                 app().requestExit();
             } else {
+                m_daemon.clearFullRamLaunch();
                 showToast("Failed to launch Tico core via daemon", 2.8f);
             }
         };
         if (m_daemon.hasSuspendedApp()) {
+            std::string curName = suspendedDisplayName();
             openConfirmModal(
                 "Close Current Software?",
-                "Another game is currently suspended. Close it to launch " + safeTitle + " in Full-RAM?",
+                curName + " is currently suspended. Close it to launch " + safeTitle + " in Full-RAM?",
                 "Close & Start", true, std::move(doTicoLaunch));
             return;
         }
@@ -414,6 +451,11 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
     // 4. Homebrew .nro path under QLaunch -> Full-RAM when idle, Applet mode if a game is suspended!
     //    (Apps needing a 39-bit address space like Chromium NX require Full-RAM + loader_app_39bit.)
     if (entry.kind == EntryKind::HomebrewNro && DaemonBridge::isQLaunchBuild()) {
+        if (isEntrySuspended(entry)) {
+            m_audio.play(SoundId::Launch);
+            if (m_daemon.resumeApplication()) app().requestExit();
+            return;
+        }
         if (entry.nroPath.empty()) {
             showToast("Homebrew path is empty", 2.2f);
             return;
@@ -422,20 +464,25 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
         for (char& c : lowPath) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         const bool needs39Bit = (lowPath.find("chromium-nx") != std::string::npos);
         std::string nro = entry.nroPath;
+        std::string key = entry.key;
+        std::string disp = LibraryManager::displayTitle(entry, m_cfg);
         std::string argv = "\"" + nro + "\"";
         if (needs39Bit) {
-            auto doLaunch39 = [this, nro, argv]() {
+            auto doLaunch39 = [this, nro, argv, key, disp]() {
+                m_daemon.recordFullRamLaunch(key, disp);
                 m_audio.play(SoundId::Launch);
                 if (m_daemon.launchHomebrewWithArgs(nro, argv, true, true)) {
                     app().requestExit();
                 } else {
+                    m_daemon.clearFullRamLaunch();
                     showToast("Failed to launch Chromium NX via daemon", 2.8f);
                 }
             };
             if (m_daemon.hasSuspendedApp()) {
+                std::string curName = suspendedDisplayName();
                 openConfirmModal(
                     "Close Current Software?",
-                    "Another game is currently suspended. Close it to launch Chromium NX in 39-bit Full-RAM?",
+                    curName + " is currently suspended. Close it to launch Chromium NX in 39-bit Full-RAM?",
                     "Close & Start", true, std::move(doLaunch39));
                 return;
             }
@@ -443,10 +490,12 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
             return;
         }
         const bool useFullRam = !m_daemon.hasSuspendedApp();
+        if (useFullRam) m_daemon.recordFullRamLaunch(key, disp);
         m_audio.play(SoundId::Launch);
         if (m_daemon.launchHomebrewWithArgs(nro, argv, useFullRam, false)) {
             app().requestExit();
         } else {
+            if (useFullRam) m_daemon.clearFullRamLaunch();
             showToast("Failed to launch Homebrew via daemon", 2.8f);
         }
         return;
@@ -894,19 +943,27 @@ void CocoonApp::activateDockItem(int idx) {
             }
 
             if (DaemonBridge::isQLaunchBuild()) {
+                const std::string browserKey = "nro:" + browserPath;
+                if (m_daemon.suspendedIsHomebrew() && m_daemon.suspendedHomebrewKey() == browserKey) {
+                    m_audio.play(SoundId::Launch);
+                    if (m_daemon.resumeApplication()) app().requestExit();
+                    break;
+                }
                 std::string argv = "\"" + browserPath + "\"";
-                auto doLaunchBrowser = [this, browserPath, argv, browser39Bit, browserName]() {
+                auto doLaunchBrowser = [this, browserPath, argv, browser39Bit, browserName, browserKey]() {
+                    m_daemon.recordFullRamLaunch(browserKey, browserName);
                     m_audio.play(SoundId::Launch);
                     if (m_daemon.launchHomebrewWithArgs(browserPath, argv, true, browser39Bit)) {
                         app().requestExit();
                     } else {
+                        m_daemon.clearFullRamLaunch();
                         showToast("Failed to launch " + browserName, 2.6f);
                     }
                 };
                 if (m_daemon.hasSuspendedApp()) {
                     openConfirmModal(
                         "Close Current Software?",
-                        "Another game is currently suspended. Close it to launch " + browserName + "?",
+                        suspendedDisplayName() + " is currently suspended. Close it to launch " + browserName + "?",
                         "Close & Start", true, std::move(doLaunchBrowser));
                 } else {
                     doLaunchBrowser();
@@ -1034,6 +1091,35 @@ void CocoonApp::onUpdate(float dt) {
     m_theme.pumpWallpaperUpload(gpu, ren);
     m_ra.pumpUploads(gpu, ren, 3);
     m_social.pumpUploads(gpu, ren, 2);
+    {
+        const uint64_t urev = m_updater.revision();
+        if (urev != m_lastUpdateRev) {
+            m_lastUpdateRev = urev;
+            const auto up = m_updater.snapshot();
+            if (up.state == UpdateState::UpdateAvailable && !m_updateAvailNotified) {
+                m_updateAvailNotified = true;
+                showToast("Chrysalis v" + up.latestVersion + " available! Open Settings to update", 4.5f);
+                m_audio.play(SoundId::Select);
+            } else if (up.state == UpdateState::UpToDate && up.lastCheckManual) {
+                showToast("Chrysalis is up to date (v" + up.currentVersion + ")", 2.8f);
+            } else if (up.state == UpdateState::Error && !up.errorText.empty()) {
+                showToast("Update error: " + up.errorText, 3.6f);
+            } else if (up.state == UpdateState::ReadyToReboot && !m_updateRebootPrompted) {
+                m_updateRebootPrompted = true;
+                m_audio.play(SoundId::Select);
+                showToast("Chrysalis v" + up.latestVersion + " installed!", 3.2f);
+                openConfirmModal(
+                    "Chrysalis v" + up.latestVersion + " Installed!",
+                    "The update has been verified and safely committed to your microSD card.\n\nReboot now to launch the new version?",
+                    "Restart Now", false,
+                    [this]() {
+                        prepareSafePowerAction();
+                        if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
+                        else spsmShutdown(true);
+                    });
+            }
+        }
+    }
     m_discord.update();
     {
         DiscordService::Alert alert;
@@ -1302,8 +1388,7 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
     }
     if (in.isDown(nxui::Button::X)) {
         // If focused title is currently suspended in QLaunch, offer Close Software cleanly!
-        if (const LibraryEntry* sel = selectedEntry();
-            sel && sel->titleId != 0 && m_daemon.suspendedAppId() == sel->titleId) {
+        if (const LibraryEntry* sel = selectedEntry(); sel && isEntrySuspended(*sel)) {
             std::string disp = LibraryManager::displayTitle(*sel, m_cfg);
             openConfirmModal(
                 "Close Suspended Software?",
@@ -2071,7 +2156,7 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
             draw::drawStatPill(ren, px, py, ph, pal.badgePlatform,
                                draw::icon::kFolder, "Press A to Open", m_fonts);
         } else {
-            if (sel->titleId != 0 && m_daemon.suspendedAppId() == sel->titleId) {
+            if (isEntrySuspended(*sel)) {
                 px += draw::drawStatPill(ren, px, py, ph, pal.accentMint,
                                          draw::icon::kPlay, "A Resume  •  X Close", m_fonts) + 10.f;
             }
@@ -2167,7 +2252,7 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
         if (e.kind == EntryKind::Folder) {
             draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget);
         } else {
-            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
             draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
@@ -2180,7 +2265,7 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
         if (e.kind == EntryKind::Folder) {
             draw::drawCocoonFolder(ren, r, e, true, m_time, pal, m_fonts, glassTarget);
         } else {
-            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
             draw::drawCocoonGameTile(ren, r, e, true, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
@@ -2195,8 +2280,9 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
         ren.drawText(s, {(kScreenW - sz.x) * 0.5f, shelfY + 95.f}, &m_fonts.body, pal.textSecondary);
     }
 
+    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
-                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons);
+                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
 }
 
 void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
@@ -2299,7 +2385,7 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
         if (e.kind == EntryKind::Folder) {
             draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget);
         } else {
-            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
             draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
@@ -2312,7 +2398,7 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
         if (e.kind == EntryKind::Folder) {
             draw::drawCocoonFolder(ren, r, e, true, m_time, pal, m_fonts, glassTarget);
         } else {
-            const bool isPlaying = (e.titleId != 0 && m_daemon.suspendedAppId() == e.titleId);
+            const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
             draw::drawCocoonGameTile(ren, r, e, true, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift);
@@ -2321,8 +2407,9 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
 
     ren.popClipRect();
 
+    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
-                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons);
+                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
 
     const float hintY = m_dockLayout.pillRect.center().y;
     float hx = m_dockLayout.pillRect.x - 196.f;
@@ -2577,7 +2664,7 @@ void CocoonApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& area
 
     float ax = infoCard.x + 28.f;
     const float ay = infoCard.bottom() - 48.f;
-    const bool isSus = (ent.titleId != 0 && m_daemon.suspendedAppId() == ent.titleId);
+    const bool isSus = isEntrySuspended(ent);
     ax += draw::drawStatPill(ren, ax, ay, 34.f, pal.accentMint,
                              isSus ? draw::icon::kPlay : draw::icon::kGamepad,
                              isSus ? "A  Resume" : "A  Launch", m_fonts) + 10.f;

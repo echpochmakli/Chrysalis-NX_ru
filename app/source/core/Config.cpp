@@ -176,6 +176,8 @@ void Config::load() {
                 autoFetchSgdb = j["auto_fetch_sgdb"].get<bool>();
             else
                 autoFetchSgdb = false;
+            if (j.contains("auto_check_updates") && j["auto_check_updates"].is_boolean())
+                autoCheckUpdates = j["auto_check_updates"].get<bool>();
             if (j.contains("auto_day_night_theme") && j["auto_day_night_theme"].is_boolean())
                 autoDayNightTheme = j["auto_day_night_theme"].get<bool>();
             if (j.contains("lock_screen_enabled") && j["lock_screen_enabled"].is_boolean())
@@ -373,6 +375,7 @@ void Config::save() const {
     j["show_homebrew_folder"]     = showHomebrewFolder;
     j["show_ports_retro_on_home"] = showPortsRetroOnHome;
     j["auto_fetch_sgdb"]          = autoFetchSgdb;
+    j["auto_check_updates"]       = autoCheckUpdates;
     j["auto_day_night_theme"]     = autoDayNightTheme;
     j["lock_screen_enabled"]      = lockScreenEnabled;
     j["show_soc_temp_pill"]       = showSocTempPill;

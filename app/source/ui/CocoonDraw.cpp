@@ -645,7 +645,8 @@ void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
                     int focusedIdx, bool dockFocused,
                     HomeLayoutMode layoutMode, VisualMode visualMode,
                     const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget,
-                    const DockIconSet* dockIcons) {
+                    const DockIconSet* dockIcons,
+                    bool settingsBadge) {
     drawSurface(ren, layout.pillRect, layout.pillRect.height * 0.5f, pal, glassTarget,
                 pal.useLiquidGlass ? nullptr : &pal.dockBg);
 
@@ -684,6 +685,11 @@ void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
         ren.drawCircle(ir.center(), ir.width * 0.5f, specs[i].bg);
         drawGlyphCentered(ren, fonts.icons, specs[i].glyph, ir.center(), specs[i].fg,
                           active ? 24.f : 21.f);
+        if (i == 7 && settingsBadge) {
+            const nxui::Vec2 bc{ir.right() - 4.5f, ir.y + 4.5f};
+            ren.drawCircle(bc, 6.8f, pal.cardBg);
+            ren.drawCircle(bc, 5.0f, nxui::Color(0xFF5A6EFFu));
+        }
         if (active) {
             ren.drawRoundedRectOutline(ir.expanded(2.f), pal.accentMint,
                                        (ir.width + 4.f) * 0.5f, 3.2f);

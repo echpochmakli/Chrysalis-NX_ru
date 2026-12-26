@@ -209,7 +209,8 @@ void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
                     int focusedIdx, bool dockFocused,
                     HomeLayoutMode layoutMode, VisualMode visualMode,
                     const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget = -1,
-                    const DockIconSet* dockIcons = nullptr);
+                    const DockIconSet* dockIcons = nullptr,
+                    bool settingsBadge = false);
 
 } // namespace draw
 } // namespace cocoon

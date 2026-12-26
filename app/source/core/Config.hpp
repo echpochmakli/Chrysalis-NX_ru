@@ -56,6 +56,7 @@ struct Config {
     bool showHomebrewFolder = true;
     bool showPortsRetroOnHome = false; // Toggle whether Ports, Retro forwarders, & Tico ROMs appear on Home/Hero shelf
     bool autoFetchSgdb = false;   // Off by default: use local SwitchU/Tico/Cocoon caches + bulk Fetch All in [R] menu!
+    bool autoCheckUpdates = true; // Check GitHub Releases automatically in the background on startup
     bool autoDayNightTheme = false; // Automatically switch Light (07:00-19:00) / Dark (19:00-07:00)
     bool lockScreenEnabled = true;  // Show Cocoon wake Lock Screen on resume from sleep
     bool showSocTempPill = false;   // Optional SoC temp & GPU MHz pill in top bar

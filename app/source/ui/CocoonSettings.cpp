@@ -28,18 +28,20 @@ struct TabMeta {
 };
 
 constexpr TabMeta kTabs[kTabCount] = {
-    {"Chrysalis & Home",   "Launcher, Themes, MTP, SteamGridDB, Sort & API Keys", draw::icon::kSparkle},
+    {"Chrysalis & Home",   "Launcher, Updates, Themes, MTP, SteamGridDB & Keys",  draw::icon::kSparkle},
     {"Controllers",        "Grip/Order, Remapping, Find Controllers & Tester",    draw::icon::kGamepad},
     {"Internet & BT",      "Wi-Fi Setup, Bluetooth Audio, IP & Ping Check",       draw::icon::kWifi},
     {"Display & Audio",    "Brightness, TV Size, System Theme, Audio & BGM",      draw::icon::kTv},
     {"Sleep Mode",         "Auto-Sleep Timers, Wake Lock Screen & AC Options",    draw::icon::kBedtime},
     {"Data & Storage",     "microSD & NAND Space, Speed Test & Art Cache",        draw::icon::kStorage},
-    {"System & Power",     "Horizon OS, Atmosphère, Clock, Hekate & Power",       draw::icon::kPower},
+    {"System & Power",     "Updates, Horizon OS, Atmosphère, Clock & Power",      draw::icon::kPower},
 };
 
 enum class SetId : int {
     // Tab 0: Chrysalis & Home
     MtpToggle = 100,
+    CheckUpdate,
+    AutoCheckUpdates,
     FetchAllSgdb,
     VisualMode,
     AutoDayNight,
@@ -114,7 +116,8 @@ enum class SetId : int {
     RescanStorage,
 
     // Tab 6: System & Power
-    ClockFormat = 700,
+    SysCheckUpdate = 700,
+    ClockFormat,
     SyncClockHttps,
     SetManualClock,
     NativeAlbum,
@@ -275,6 +278,52 @@ bool hasInstalledExefsNsp() {
     return std::filesystem::exists("sdmc:/atmosphere/contents/0100000000001000/exefs.nsp", ec);
 }
 
+std::string formatUpdaterValue(const UpdateSnapshot& up) {
+    switch (up.state) {
+        case UpdateState::Checking:
+            return "Checking GitHub...";
+        case UpdateState::UpToDate:
+            return "Up to Date (v" + up.currentVersion + ")";
+        case UpdateState::UpdateAvailable:
+            return "v" + up.latestVersion + " Available — Install!";
+        case UpdateState::Downloading: {
+            if (up.totalBytes > 0) {
+                const int pct = std::clamp(static_cast<int>((up.downloadedBytes * 100ULL) / up.totalBytes), 0, 100);
+                char buf[64]{};
+                std::snprintf(buf, sizeof(buf), "Downloading %d%% (%.1f/%.1f MB)",
+                              pct,
+                              static_cast<double>(up.downloadedBytes) / 1048576.0,
+                              static_cast<double>(up.totalBytes) / 1048576.0);
+                return buf;
+            }
+            return "Downloading...";
+        }
+        case UpdateState::Installing: {
+            if (up.extractTotal > 0) {
+                return "Installing " + std::to_string(up.extractDone) + "/" +
+                       std::to_string(up.extractTotal) + " files...";
+            }
+            return "Installing update...";
+        }
+        case UpdateState::ReadyToReboot:
+            return "v" + up.latestVersion + " Ready — Reboot!";
+        case UpdateState::Error:
+            return up.errorText.empty() ? "Update Failed (Retry)" : (up.errorText + " (Retry)");
+        case UpdateState::Idle:
+        default:
+            return "v" + up.currentVersion + "  •  Check GitHub";
+    }
+}
+
+uint32_t updaterIcon(const UpdateSnapshot& up) {
+    if (up.state == UpdateState::ReadyToReboot) return draw::icon::kRestart;
+    if (up.state == UpdateState::UpdateAvailable || up.state == UpdateState::Downloading ||
+        up.state == UpdateState::Installing) return draw::icon::kDownload;
+    if (up.state == UpdateState::UpToDate) return draw::icon::kCheckCircle;
+    if (up.state == UpdateState::Error) return draw::icon::kWarning;
+    return draw::icon::kRefresh;
+}
+
 } // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -356,6 +405,7 @@ void CocoonApp::rebootToHekateStandalone() {
 void CocoonApp::prepareSafePowerAction() {
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
+    m_updater.cancelDownload();
     m_sgdb.cancelFetchAll();
     m_utilStop.store(true);
     if (m_utilThread.joinable()) m_utilThread.join();
@@ -593,9 +643,15 @@ static std::vector<SettingRow> buildSettingsRows(
     const MtpService& mtp,
     const SteamGridDbClient& sgdb,
     const LibraryManager& lib,
-    const SystemSettingsCache& ss)
+    const SystemSettingsCache& ss,
+    const UpdaterService& updater)
 {
     std::vector<SettingRow> rows;
+    const auto upSnap = updater.snapshot();
+    const bool upHighlight = (upSnap.state == UpdateState::UpdateAvailable ||
+                              upSnap.state == UpdateState::Downloading ||
+                              upSnap.state == UpdateState::Installing ||
+                              upSnap.state == UpdateState::ReadyToReboot);
     if (tab == 0) {
         // ── Tab 0: Cocoon & Home ─────────────────────────────────────────────
         const auto mtpSnap = mtp.snapshot();
@@ -632,8 +688,10 @@ static std::vector<SettingRow> buildSettingsRows(
             }
         }
 
-        rows.push_back({SetId::MtpToggle,      "USB MTP (SD Card)",           mtpVal,                                              draw::icon::kUsb,      mtpSnap.active, false, false, false});
-        rows.push_back({SetId::FetchAllSgdb,   "Fetch All SGDB Art",          bulkVal,                                             draw::icon::kHeroView, bulk.active,    false, false, false});
+        rows.push_back({SetId::MtpToggle,        "USB MTP (SD Card)",           mtpVal,                                              draw::icon::kUsb,      mtpSnap.active, false, false, false});
+        rows.push_back({SetId::CheckUpdate,      "Chrysalis Update",            formatUpdaterValue(upSnap),                          updaterIcon(upSnap),   upHighlight,    false, false, false});
+        rows.push_back({SetId::AutoCheckUpdates, "Auto-Check Updates on Boot",  cfg.autoCheckUpdates ? "On (GitHub)" : "Off",        draw::icon::kRefresh,  cfg.autoCheckUpdates, false, true, false});
+        rows.push_back({SetId::FetchAllSgdb,     "Fetch All SGDB Art",          bulkVal,                                             draw::icon::kHeroView, bulk.active,    false, false, false});
         rows.push_back({SetId::VisualMode,     "Visual Mode",                 modeName,                                            draw::icon::kPalette,  false,          false, true,  false});
         rows.push_back({SetId::AutoDayNight,   "Auto Day / Night Theme",      cfg.autoDayNightTheme ? "On (7am–7pm)" : "Off",      draw::icon::kSun,      cfg.autoDayNightTheme, false, true, false});
         rows.push_back({SetId::ThemePack,      "SD Theme Pack",               packName,                                            draw::icon::kSparkle,  false,          false, true,  false});
@@ -728,6 +786,7 @@ static std::vector<SettingRow> buildSettingsRows(
         rows.push_back({SetId::RescanStorage, "Rescan Storage & Libraries",  "Refresh Free Space & Games",                draw::icon::kRefresh,  false, false, false, false});
     } else if (tab == 6) {
         // ── Tab 6: System & Power ────────────────────────────────────────────
+        rows.push_back({SetId::SysCheckUpdate,  "Chrysalis Update (GitHub)",     formatUpdaterValue(upSnap),                updaterIcon(upSnap), upHighlight, false, false, false});
         rows.push_back({SetId::ClockFormat,     "Clock Format",                  cfg.use24HourClock ? "24-Hour" : "12-Hour", draw::icon::kClock,    false, false, true,  false});
         rows.push_back({SetId::SyncClockHttps,  "Sync Clock via Internet",       "Public HTTPS Time Sync",                   draw::icon::kRefresh,  false, false, false, false});
         rows.push_back({SetId::SetManualClock,  "Set Date & Time Manually",      "YYYY-MM-DD HH:MM",                         draw::icon::kEdit,     false, false, false, false});
@@ -752,6 +811,79 @@ static std::vector<SettingRow> buildSettingsRows(
 // ═════════════════════════════════════════════════════════════════════════════
 // SYSTEM SETTINGS INPUT
 // ═════════════════════════════════════════════════════════════════════════════
+
+void CocoonApp::triggerChrysalisUpdateAction(bool forceReinstall) {
+    const auto up = m_updater.snapshot();
+    if (up.state == UpdateState::Checking) {
+        showToast("Already checking GitHub for updates...", 2.0f);
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    if (up.state == UpdateState::Installing) {
+        showToast("Installing update — please do not power off!", 2.5f);
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    if (up.state == UpdateState::Downloading) {
+        m_updater.cancelDownload();
+        showToast("Cancelling update download...", 2.0f);
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    if (up.state == UpdateState::ReadyToReboot) {
+        openConfirmModal(
+            "Restart to Apply v" + up.latestVersion + "?",
+            "Chrysalis v" + up.latestVersion + " is installed on your microSD card.\n\nReboot now to launch the updated HOME menu?",
+            "Restart Now", false,
+            [this]() {
+                prepareSafePowerAction();
+                if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
+                else spsmShutdown(true);
+            });
+        return;
+    }
+    if (up.state == UpdateState::UpdateAvailable ||
+        (forceReinstall && up.hasCheckedOnce && (!up.assetApiUrl.empty() || !up.assetBrowserUrl.empty()))) {
+        if (m_lib.moveStatus().active) {
+            showToast("Wait for software transfer to finish first!", 2.5f);
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        std::string sizeStr;
+        if (up.assetSize > 0) {
+            char b[32]{};
+            std::snprintf(b, sizeof(b), "%.1f MB", static_cast<double>(up.assetSize) / 1048576.0);
+            sizeStr = b;
+        }
+        std::string title = forceReinstall
+            ? ("Reinstall Chrysalis v" + up.latestVersion + "?")
+            : ("Update to Chrysalis v" + up.latestVersion + "?");
+        std::string body = "Current: v" + up.currentVersion + "  ->  Latest: v" + up.latestVersion;
+        if (!sizeStr.empty()) body += "  (" + sizeStr + ")";
+        body += "\n\nYour settings, accounts, music, themes & caches are preserved.";
+        if (!up.releaseNotes.empty()) {
+            body += "\n\n" + up.releaseNotes;
+        }
+        openConfirmModal(
+            title, body,
+            forceReinstall ? "Download & Reinstall" : "Download & Install",
+            false,
+            [this]() {
+                if (m_mtp.snapshot().active) {
+                    m_mtp.stop();
+                    syncExternalConfigAfterMtp(false);
+                }
+                m_updateRebootPrompted = false;
+                m_updater.startInstall();
+                showToast("Downloading Chrysalis update from GitHub...", 2.6f);
+            });
+        return;
+    }
+    m_updateAvailNotified = false;
+    m_updater.checkNow(true);
+    showToast("Checking GitHub for Chrysalis updates...", 2.2f);
+    m_audio.play(SoundId::Select);
+}
 
 void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
     auto& in = app().input();
@@ -791,7 +923,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         return;
     }
 
-    auto rows = buildSettingsRows(m_settingsTab, m_cfg, m_theme, m_sys, m_mtp, m_sgdb, m_lib, m_sysSet);
+    auto rows = buildSettingsRows(m_settingsTab, m_cfg, m_theme, m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater);
     const int n = static_cast<int>(rows.size());
     if (n > 0) m_settingsCursor = std::clamp(m_settingsCursor, 0, n - 1);
 
@@ -833,10 +965,14 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
 
     const SetId act = rows[m_settingsCursor].id;
 
-    // [X] on Home BGM row skips BGM track
+    // [X] on Home BGM row skips BGM track; [X] on Update row force-reinstalls latest GitHub release
     if (in.isDown(nxui::Button::X) && act == SetId::HomeBgm) {
         std::string track = m_audio.nextTrack();
         if (!track.empty()) showToast("Now Playing: " + track, 2.0f);
+        return;
+    }
+    if (in.isDown(nxui::Button::X) && (act == SetId::CheckUpdate || act == SetId::SysCheckUpdate)) {
+        triggerChrysalisUpdateAction(true);
         return;
     }
 
@@ -850,6 +986,11 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         // ── Tab 0: Cocoon & Home ─────────────────────────────────────────────
         case SetId::MtpToggle: {
             if (!pressA) return;
+            if (m_updater.isInstalling()) {
+                showToast("Wait for Chrysalis update to finish installing!", 2.5f);
+                m_audio.play(SoundId::Back);
+                return;
+            }
             bool on = m_mtp.toggle();
             m_audio.play(on ? SoundId::ToggleOn : SoundId::ToggleOff);
             if (on) showToast("USB MTP Active — plug Switch into PC!", 2.4f);
@@ -864,6 +1005,19 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     showToast("USB MTP Stopped", 2.2f);
                 }
             }
+            return;
+        }
+        case SetId::CheckUpdate:
+        case SetId::SysCheckUpdate: {
+            if (!pressA) return;
+            triggerChrysalisUpdateAction(false);
+            return;
+        }
+        case SetId::AutoCheckUpdates: {
+            m_cfg.autoCheckUpdates = !m_cfg.autoCheckUpdates;
+            m_audio.play(m_cfg.autoCheckUpdates ? SoundId::ToggleOn : SoundId::ToggleOff);
+            m_cfg.save();
+            showToast(m_cfg.autoCheckUpdates ? "Auto-check updates on launch enabled" : "Auto-check updates disabled", 2.0f);
             return;
         }
         case SetId::FetchAllSgdb: {
@@ -1554,8 +1708,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::RebootHekate:
             if (pressA) {
-                if (m_lib.moveStatus().active) {
-                    showToast("Wait for software transfer to finish first!", 2.5f);
+                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                    showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -1575,8 +1729,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::RestartConsole:
             if (pressA) {
-                if (m_lib.moveStatus().active) {
-                    showToast("Wait for software transfer to finish first!", 2.5f);
+                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                    showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -1593,8 +1747,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::PowerOffConsole:
             if (pressA) {
-                if (m_lib.moveStatus().active) {
-                    showToast("Wait for software transfer to finish first!", 2.5f);
+                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                    showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -1611,8 +1765,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::DisableCocoon:
             if (pressA) {
-                if (m_lib.moveStatus().active) {
-                    showToast("Wait for software transfer to finish first!", 2.5f);
+                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                    showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -1790,7 +1944,7 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
         listTopY += 106.f;
     }
 
-    auto rows = buildSettingsRows(m_settingsTab, m_cfg, m_theme, m_sys, m_mtp, m_sgdb, m_lib, m_sysSet);
+    auto rows = buildSettingsRows(m_settingsTab, m_cfg, m_theme, m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater);
     const int n = static_cast<int>(rows.size());
     m_settingsRowRects.assign(rows.size(), nxui::Rect{});
 
@@ -2086,10 +2240,9 @@ std::vector<ManageRow> buildManageRows(
     const SoftwareStorageInfo& info,
     const SoftwareMoveStatus& mv,
     const Config& cfg,
-    uint64_t suspendedTid)
+    bool isSuspended)
 {
     std::vector<ManageRow> opts;
-    const bool isSuspended = (suspendedTid != 0 && ent.titleId == suspendedTid);
     const std::string dispTitle = LibraryManager::displayTitle(ent, cfg);
 
     if (isSuspended) {
@@ -2161,7 +2314,7 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
         m_cachedSoftInfoKey = sel->key;
     }
 
-    auto rows = buildManageRows(*sel, m_cachedSoftInfo, m_lib.moveStatus(), m_cfg, m_daemon.suspendedAppId());
+    auto rows = buildManageRows(*sel, m_cachedSoftInfo, m_lib.moveStatus(), m_cfg, isEntrySuspended(*sel));
     const int n = static_cast<int>(rows.size());
     if (n == 0) return;
     m_gameManageCursor = std::clamp(m_gameManageCursor, 0, n - 1);
@@ -2397,7 +2550,7 @@ void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& ar
                     : "Managed by Core",
                 m_cachedSoftInfo.hasSaveData ? pal.badgeTime : pal.textSecondary);
 
-    auto opts = buildManageRows(ent, m_cachedSoftInfo, m_lib.moveStatus(), m_cfg, m_daemon.suspendedAppId());
+    auto opts = buildManageRows(ent, m_cachedSoftInfo, m_lib.moveStatus(), m_cfg, isEntrySuspended(ent));
     for (auto& r : m_gameManageRowRects) r = {};
 
     const int n = static_cast<int>(opts.size());

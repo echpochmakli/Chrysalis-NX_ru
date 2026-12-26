@@ -226,7 +226,9 @@ struct SystemStatus {
     uint8_t   lock_wake;
     // PlayGuard / stock pctl: menu must show Lock and require PIN to leave.
     uint8_t   parental_lock;
-    uint8_t   _pad[4];
+    // Non-zero when suspended_app_id is a Full-RAM homebrew/port/Tico donor takeover (NOT the donor game itself!).
+    uint8_t   suspended_is_homebrew;
+    uint8_t   _pad[3];
     OperationOutcome last_failure;
 };
 static_assert(sizeof(SystemStatus) == 56);

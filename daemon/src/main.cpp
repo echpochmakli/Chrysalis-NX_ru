@@ -318,9 +318,13 @@ static void clearFullRamHomebrewEcs(const char* reason) {
     if (g_fullRamHomebrewDonorId != 0) {
         const uint64_t donor = g_fullRamHomebrewDonorId;
         g_fullRamHomebrewDonorId = 0;
+        switchu::daemon::presence::detail::g_activeDonorTid.store(0, std::memory_order_release);
         const Result rc = daemon::unregisterExternalContent(donor);
         switchu::FileLog::log("[homebrew-fullram] clear ECS donor=0x%016lX reason=%s rc=0x%X",
                               donor, reason ? reason : "-", rc);
+    }
+    if (!reason || (std::strcmp(reason, "chrysalis-hb-args") != 0 && std::strcmp(reason, "re-launch") != 0)) {
+        std::remove("sdmc:/switch/ChrysalisNX/cache/active_fullram.txt");
     }
     restoreChainloaderState(reason);
 }
@@ -1310,6 +1314,8 @@ static smi::SystemStatus buildSystemStatus() {
     st.web_clock_synced = g_webClockSyncedThisBoot ? 1 : 0;
     st.lock_wake = g_nextStatusLockWake.exchange(0);
     st.parental_lock = g_parentalLockActive.load() ? 1 : 0;
+    st.suspended_is_homebrew = (st.app_running && g_fullRamHomebrewDonorId != 0 &&
+                                st.suspended_app_id == g_fullRamHomebrewDonorId) ? 1 : 0;
     st.last_failure = g_lastOperationFailure;
     return st;
 }
@@ -3875,6 +3881,7 @@ static bool handleAction(daemon::SystemAction& action) {
                 return true;
             }
             g_fullRamHomebrewDonorId = donor;
+            switchu::daemon::presence::detail::g_activeDonorTid.store(donor, std::memory_order_release);
             rc = daemon::app::launch(donor, action.uid);
             recordOperationResult(action.requestId,
                                   smi::SystemMessage::LaunchHomebrewFullRam, rc, donor);
@@ -3912,6 +3919,7 @@ static bool handleAction(daemon::SystemAction& action) {
                         Result rc = daemon::registerExternalContent(donor, loaderPath);
                         if (R_SUCCEEDED(rc)) {
                             g_fullRamHomebrewDonorId = donor;
+                            switchu::daemon::presence::detail::g_activeDonorTid.store(donor, std::memory_order_release);
                             AccountUid uid = resolveDefaultLaunchUid();
                             switchu::FileLog::log("[action] Full-RAM launch donor=0x%016lX loader=%s directHb=%d uidValid=%d",
                                                   donor, loaderPath, isDirectHbmenu ? 1 : 0, accountUidIsValid(&uid) ? 1 : 0);

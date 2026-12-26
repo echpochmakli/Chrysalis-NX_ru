@@ -57,7 +57,7 @@ void CocoonApp::handleLockScreenInput(float dt) {
 
 void CocoonApp::renderLockScreen(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
-    const LibraryEntry* bgEnt = m_daemon.hasSuspendedApp()
+    const LibraryEntry* bgEnt = (m_daemon.hasSuspendedApp() && !m_daemon.suspendedIsHomebrew())
         ? m_lib.findByTitleId(m_daemon.suspendedAppId())
         : selectedEntry();
 
@@ -98,8 +98,8 @@ void CocoonApp::renderLockScreen(nxui::Renderer& ren) {
                  {clkCard.center().x - csz.x * sc * 0.5f, clkCard.y + 74.f},
                  &m_fonts.title, nxui::Color::white(), sc);
 
-    if (m_daemon.hasSuspendedApp() && bgEnt) {
-        std::string sus = "Suspended: " + LibraryManager::displayTitle(*bgEnt, m_cfg) + "   •   [X] Resume";
+    if (m_daemon.hasSuspendedApp()) {
+        std::string sus = "Suspended: " + suspendedDisplayName() + "   •   [X] Resume";
         sus = draw::ellipsize(sus, m_fonts.small, clkCard.width - 40.f);
         nxui::Vec2 bsz = m_fonts.small.measure(sus);
         ren.drawText(sus, {clkCard.center().x - bsz.x * 0.5f, clkCard.bottom() - 36.f},

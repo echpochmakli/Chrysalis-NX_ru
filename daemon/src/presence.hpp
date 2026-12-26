@@ -50,6 +50,20 @@ inline Thread g_thread;
 inline std::atomic<bool> g_run{false};
 inline bool g_started = false;
 inline std::atomic<long long> g_discordEpochOffsetMs{0}; // (Discord server UTC ms - monotonic tick ms)
+inline std::atomic<uint64_t>  g_activeDonorTid{0};       // Non-zero while Full-RAM homebrew/port/Tico borrows a donor TID
+
+inline std::string readActiveFullRamTitle() {
+    std::FILE* f = std::fopen("sdmc:/switch/ChrysalisNX/cache/active_fullram.txt", "rb");
+    if (!f) return {};
+    char line1[512]{}, line2[512]{};
+    const bool ok1 = (std::fgets(line1, sizeof(line1), f) != nullptr);
+    const bool ok2 = ok1 && (std::fgets(line2, sizeof(line2), f) != nullptr);
+    std::fclose(f);
+    if (!ok2) return {};
+    std::string t(line2);
+    while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back();
+    return t;
+}
 
 inline int abortIfStopped(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     return g_run.load(std::memory_order_acquire) ? 0 : 1;
@@ -703,7 +717,9 @@ inline void threadFunc(void*) {
             hbStartSec = horizonUtcSec();
             startMs = utcMsForTick(startTickMs);
             plog("game %016lX started (startMs=%lld)", static_cast<unsigned long>(tid), startMs);
-            name = gameName(tid);
+            const u64 donorTid = g_activeDonorTid.load(std::memory_order_acquire);
+            std::string fullRamName = (donorTid != 0 && tid == donorTid) ? readActiveFullRamTitle() : std::string();
+            name = !fullRamName.empty() ? fullRamName : gameName(tid);
             plog("its name: %s", name.c_str());
             icon.clear();
             hbPath.clear();
@@ -711,17 +727,28 @@ inline void threadFunc(void*) {
         }
         if (t >= hbCheckAt) { // homebrew: the .nro by its own name, not the game it borrowed
             hbCheckAt = t + 2000;
-            std::string nro = homebrewNow(hbStartSec);
-            if (isForwarder(tid)) nro.clear(); // (a forwarder: its own title, with its picture)
-            if (nro != hbPath) {
-                hbPath = nro;
-                startTickMs = t;
-                startMs = utcMsForTick(startTickMs);
-                const std::string own = nro.empty() ? std::string() : nroName(nro);
-                name = own.size() >= 2 ? own : gameName(tid);
-                icon.clear();
-                shownTid = 0; // (shown again, signed in already)
-                plog("now: %s%s", name.c_str(), nro.empty() ? "" : " (homebrew)");
+            const u64 donorTid = g_activeDonorTid.load(std::memory_order_acquire);
+            const std::string fullRamName = (donorTid != 0 && tid == donorTid) ? readActiveFullRamTitle() : std::string();
+            if (!fullRamName.empty()) {
+                if (name != fullRamName) {
+                    name = fullRamName;
+                    icon.clear();
+                    shownTid = 0;
+                    plog("now: %s (chrysalis full-ram)", name.c_str());
+                }
+            } else {
+                std::string nro = homebrewNow(hbStartSec);
+                if (isForwarder(tid)) nro.clear(); // (a forwarder: its own title, with its picture)
+                if (nro != hbPath) {
+                    hbPath = nro;
+                    startTickMs = t;
+                    startMs = utcMsForTick(startTickMs);
+                    const std::string own = nro.empty() ? std::string() : nroName(nro);
+                    name = own.size() >= 2 ? own : gameName(tid);
+                    icon.clear();
+                    shownTid = 0; // (shown again, signed in already)
+                    plog("now: %s%s", name.c_str(), nro.empty() ? "" : " (homebrew)");
+                }
             }
         }
         if (!gw.isOpen() && t >= retryAt) { // probe newlib's 8 MiB heap (compiler barrier prevents dead-store elision)

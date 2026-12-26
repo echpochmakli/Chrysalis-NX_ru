@@ -26,8 +26,9 @@ inline constexpr const char* kLegacyHomeCerts = "sdmc:/switch/CocoonNX/assets/ce
 inline constexpr const char* kHomeCerts = "romfs:/certs/";
 inline constexpr const char* kLegacyHomeCerts = "";
 #endif
-inline constexpr const char* kRootFiles[] = {"gts-root-r4.pem",  "gts-root-r1.pem", "isrg-root-x1.pem",
-                                             "isrg-root-x2.pem", "gts-root-r3.pem", "globalsign-root-r3.pem"};
+inline constexpr const char* kRootFiles[] = {"gts-root-r4.pem",        "gts-root-r1.pem",      "isrg-root-x1.pem",
+                                             "isrg-root-x2.pem",       "gts-root-r3.pem",      "globalsign-root-r3.pem",
+                                             "sectigo-root-e46.pem",   "usertrust-ecc-ca.pem"};
 
 inline bool certRefused(CURLcode rc) {
     return rc == CURLE_PEER_FAILED_VERIFICATION || rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_SSL_ISSUER_ERROR

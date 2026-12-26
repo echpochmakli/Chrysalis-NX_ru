@@ -10,6 +10,7 @@
 #include "services/SocialClient.hpp"
 #include "services/SteamGridDbClient.hpp"
 #include "services/SystemInfo.hpp"
+#include "services/UpdaterService.hpp"
 #include "services/VideoPlayer.hpp"
 #include "services/YtMusicService.hpp"
 #include "social/DiscordService.hpp"
@@ -105,7 +106,8 @@ public:
     void onRender(nxui::Renderer& ren) override;
     nxui::Widget* focusRoot() override { return nullptr; }
     bool wantsActiveFrameRate() const override {
-        return m_picnicVideoOpen && m_videoPlayer.isOpen() && !m_videoPlayer.isPaused();
+        return (m_picnicVideoOpen && m_videoPlayer.isOpen() && !m_videoPlayer.isPaused()) ||
+               m_updater.isBusy();
     }
 
 private:
@@ -141,6 +143,9 @@ private:
     void prepareSafePowerAction();
     void prepareForSleep();
     bool syncExternalConfigAfterMtp(bool restartServices);
+    void triggerChrysalisUpdateAction(bool forceReinstall = false);
+    bool isEntrySuspended(const LibraryEntry& e) const;
+    std::string suspendedDisplayName() const;
     void rebootToHekateStandalone();
     void closePicnicVideo();
     void openControllerTester();
@@ -227,6 +232,10 @@ private:
     DiscordService          m_discord;
     YtMusicService          m_ytMusic;
     AlbumManager            m_album;
+    UpdaterService          m_updater;
+    uint64_t                m_lastUpdateRev = 0;
+    bool                    m_updateAvailNotified = false;
+    bool                    m_updateRebootPrompted = false;
     VideoPlayer             m_videoPlayer;
     std::unique_ptr<nxui::Texture> m_videoTex[3];
     int                     m_videoTexAt = -1;

@@ -82,20 +82,36 @@ public:
     switchu::smi::MenuStartMode startMode() const { return m_startMode; }
     uint64_t suspendedAppId() const { return m_suspendedAppId; }
     bool hasSuspendedApp() const { return m_suspendedAppId != 0; }
+    bool suspendedIsHomebrew() const { return m_suspendedAppId != 0 && m_suspendedIsHomebrew; }
+    const std::string& suspendedHomebrewKey() const { return m_suspendedHbKey; }
+    const std::string& suspendedHomebrewTitle() const { return m_suspendedHbTitle; }
     bool lockWakeRequested() const { return m_lockWake; }
     bool parentalLockActive() const { return m_parentalLock; }
     const switchu::smi::MenuTimeSeed& timeSeed() const { return m_timeSeed; }
     const switchu::smi::OperationOutcome& lastFailure() const { return m_lastFailure; }
 
-    void setSuspendedAppId(uint64_t tid) { m_suspendedAppId = tid; }
+    void setSuspendedAppId(uint64_t tid) {
+        m_suspendedAppId = tid;
+        if (tid == 0) {
+            m_suspendedIsHomebrew = false;
+            m_suspendedHbKey.clear();
+            m_suspendedHbTitle.clear();
+        }
+    }
+    void recordFullRamLaunch(const std::string& entryKey, const std::string& displayTitle);
+    void clearFullRamLaunch();
 
 private:
     bool sendRawCommand(uint32_t msgId, const void* payload = nullptr, size_t payloadSize = 0);
+    void loadActiveFullRamMeta();
 
     bool m_initialized = false;
     bool m_readySent = false;
     switchu::smi::MenuStartMode m_startMode = switchu::smi::MenuStartMode::MainMenu;
     uint64_t m_suspendedAppId = 0;
+    bool m_suspendedIsHomebrew = false;
+    std::string m_suspendedHbKey;
+    std::string m_suspendedHbTitle;
     bool m_lockWake = false;
     bool m_parentalLock = false;
     switchu::smi::MenuTimeSeed m_timeSeed{};

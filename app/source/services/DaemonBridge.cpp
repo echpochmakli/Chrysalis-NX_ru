@@ -1,8 +1,54 @@
 #include "services/DaemonBridge.hpp"
 #include <switchu/smi_helpers.hpp>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace cocoon {
+
+namespace {
+constexpr const char* kActiveFullRamMetaPath = "sdmc:/switch/ChrysalisNX/cache/active_fullram.txt";
+}
+
+void DaemonBridge::loadActiveFullRamMeta() {
+    m_suspendedHbKey.clear();
+    m_suspendedHbTitle.clear();
+    FILE* f = std::fopen(kActiveFullRamMetaPath, "rb");
+    if (!f) return;
+    char l1[512]{}, l2[512]{};
+    if (std::fgets(l1, sizeof(l1), f)) {
+        m_suspendedHbKey = l1;
+        while (!m_suspendedHbKey.empty() &&
+               (m_suspendedHbKey.back() == '\n' || m_suspendedHbKey.back() == '\r'))
+            m_suspendedHbKey.pop_back();
+    }
+    if (std::fgets(l2, sizeof(l2), f)) {
+        m_suspendedHbTitle = l2;
+        while (!m_suspendedHbTitle.empty() &&
+               (m_suspendedHbTitle.back() == '\n' || m_suspendedHbTitle.back() == '\r'))
+            m_suspendedHbTitle.pop_back();
+    }
+    std::fclose(f);
+}
+
+void DaemonBridge::recordFullRamLaunch(const std::string& entryKey, const std::string& displayTitle) {
+    m_suspendedHbKey = entryKey;
+    m_suspendedHbTitle = displayTitle;
+    std::error_code ec;
+    std::filesystem::create_directories("sdmc:/switch/ChrysalisNX/cache", ec);
+    if (FILE* f = std::fopen(kActiveFullRamMetaPath, "wb")) {
+        std::fprintf(f, "%s\n%s\n", entryKey.c_str(), displayTitle.c_str());
+        std::fflush(f);
+        std::fclose(f);
+    }
+}
+
+void DaemonBridge::clearFullRamLaunch() {
+    m_suspendedIsHomebrew = false;
+    m_suspendedHbKey.clear();
+    m_suspendedHbTitle.clear();
+    std::remove(kActiveFullRamMetaPath);
+}
 
 void DaemonBridge::initialize() {
     if (m_initialized) return;
@@ -37,11 +83,17 @@ void DaemonBridge::initialize() {
             if (sz >= static_cast<s64>(sizeof(switchu::smi::SystemStatus))) {
                 switchu::smi::SystemStatus status{};
                 if (R_SUCCEEDED(appletStorageRead(&st, 0, &status, sizeof(status)))) {
-                    m_suspendedAppId = status.app_running ? status.suspended_app_id : 0;
-                    m_lockWake       = (status.lock_wake != 0) ||
-                                       (m_startMode == switchu::smi::MenuStartMode::LockScreen);
-                    m_parentalLock   = (status.parental_lock != 0);
-                    m_lastFailure    = status.last_failure;
+                    m_suspendedAppId      = status.app_running ? status.suspended_app_id : 0;
+                    m_suspendedIsHomebrew = status.app_running && (status.suspended_is_homebrew != 0);
+                    m_lockWake            = (status.lock_wake != 0) ||
+                                            (m_startMode == switchu::smi::MenuStartMode::LockScreen);
+                    m_parentalLock        = (status.parental_lock != 0);
+                    m_lastFailure         = status.last_failure;
+                    if (m_suspendedIsHomebrew) {
+                        loadActiveFullRamMeta();
+                    } else if (m_suspendedAppId == 0) {
+                        clearFullRamLaunch();
+                    }
                 }
             }
             appletStorageClose(&st);
@@ -115,8 +167,12 @@ std::vector<switchu::smi::DaemonNotification> DaemonBridge::pollNotifications() 
                 if (notif.msg == switchu::smi::MenuMessage::ApplicationSuspended) {
                     m_suspendedAppId = notif.app_id;
                 } else if (notif.msg == switchu::smi::MenuMessage::ApplicationExited) {
-                    if (m_suspendedAppId == notif.app_id || notif.app_id == 0)
+                    if (m_suspendedAppId == notif.app_id || notif.app_id == 0) {
                         m_suspendedAppId = 0;
+                        m_suspendedIsHomebrew = false;
+                        m_suspendedHbKey.clear();
+                        m_suspendedHbTitle.clear();
+                    }
                 }
                 out.push_back(notif);
             }

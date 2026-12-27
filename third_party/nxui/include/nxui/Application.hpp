@@ -2,6 +2,7 @@
 #include <nxui/core/GpuDevice.hpp>
 #include <nxui/core/Renderer.hpp>
 #include <nxui/core/Input.hpp>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -19,8 +20,8 @@ struct FrameStats {
     uint32_t missed      = 0;     // intervals that missed their vblank
     float    maxUpdateMs = 0.f;   // input + activity/widget update
     float    maxRenderMs = 0.f;   // record + submit + present (vblank wait excluded)
-    uint32_t idleFrames  = 0;     // frames presented at an idle rate (30 or 20 Hz)
-    uint32_t longIdleFrames = 0;  // of those, frames at the long-idle 20 Hz
+    uint32_t idleFrames  = 0;     // frames presented at an idle rate (20 Hz calm or ~2 Hz deep idle)
+    uint32_t longIdleFrames = 0;  // of those, frames at the deep-idle ~2 Hz cadence
 };
 
 /// Top-level application object.
@@ -63,14 +64,31 @@ public:
     /// Disable/enable GPU rendering.  When disabled the main loop still
     /// runs input + update, but skips beginFrame/endFrame so the GPU is
     /// free for whichever app currently owns the foreground.
-    void setRenderEnabled(bool e) { m_renderEnabled = e; }
+    void setRenderEnabled(bool e) {
+        if (e && !m_renderEnabled)
+            requestRedraw();
+        m_renderEnabled = e;
+    }
     bool renderEnabled() const    { return m_renderEnabled; }
+
+    /// Wake the GPU immediately on the current/next tick while in Deep Idle
+    /// (e.g. clock minute tick, battery change, async texture upload, toast).
+    /// Safe to call from any thread; does not reset the idle timer.
+    void requestRedraw() { m_redrawRequested.store(true, std::memory_order_release); }
+
+    /// True while the main loop is parked in the Deep Idle tier (>25s quiet,
+    /// ~30 Hz input poll / ~2 Hz GPU present).
+    bool isDeepIdle() const { return m_deepIdle; }
 
     /// Low-power console sleep.  No frame is presented, no input is dispatched
     /// and the loop parks until the next daemon message (or a 50 ms tick where
     /// that wait is unavailable); the activity is still updated so it can read
     /// the wake notification and resume.
-    void setSleeping(bool s) { m_sleeping = s; }
+    void setSleeping(bool s) {
+        if (!s && m_sleeping)
+            requestRedraw();
+        m_sleeping = s;
+    }
     bool sleeping() const    { return m_sleeping; }
 
     /// Receives frame timing (called on the main thread).
@@ -92,6 +110,8 @@ private:
     bool m_running = true;
     bool m_renderEnabled = true;
     bool m_sleeping = false;
+    bool m_deepIdle = false;
+    std::atomic<bool> m_redrawRequested{false};
     uint64_t m_navHeldMask = 0;
     int m_navHeldFrames = 0;
     int m_navRepeatCountdown = 0;

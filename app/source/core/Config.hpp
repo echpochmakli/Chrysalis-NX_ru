@@ -14,8 +14,19 @@ enum class VisualMode : int {
 };
 
 enum class HomeLayoutMode : int {
-    HeroShelf = 0,   // Default: Cocoon Hero + Logo + Pills top, Glass Shelf + Dock bottom
-    FullGrid = 1,    // 1-button toggle: Cocoon full-screen Squircle Grid + Dock
+    HeroShelf    = 0, // Default: Cocoon Hero + Logo + Pills top, Glass Shelf + Dock bottom
+    FullGrid     = 1, // Cocoon full-screen Squircle Grid + Dock
+    CinemaCovers = 2, // Portrait 600x900 Cover Showcase + Hero Backdrop
+    DeckStage    = 3, // SteamOS / PS5-style Stage + Bottom-Left Accent Glow + Left Rail
+};
+
+enum class GameStatus : uint8_t {
+    None    = 0,
+    Playing = 1,
+    Backlog = 2,
+    Beaten  = 3,
+    Perfect = 4, // 100%
+    Dropped = 5,
 };
 
 enum class SortMode : int {
@@ -68,6 +79,28 @@ struct Config {
     float sfxVolume = 0.78f;
     float bgmVolume = 0.45f;
 
+    // v2.0 visual, artwork, audio & QoL settings
+    bool adaptiveAccentGlow = true;   // Dynamic game-art accent color tinting
+    bool showNowPlayingPill = true;   // Animated HOME Now Playing + mini FFT bars
+    bool showFftVisualizer = true;    // Music drawer FFT spectrum bars
+    bool zeroKeyArtFallback = true;   // Steam Store CDN + nlib.cc/tinfoil.media + Libretro zero-key fallback
+    bool oledIdleDim = true;          // Gentle OLED idle dim overlay
+    float mediaVolume = 0.85f;        // Separate YouTube Music / Video volume from HOME bgmVolume
+    std::string customLockWallpaper;  // Optional custom lock screen image path
+    int returnAnimStyle = 0;          // 0=Smooth Shrink, 1=Crossfade, 2=Off
+
+    // v2.0 iiSU / Cocoon / OG Nintendo audio, aesthetic & QoL settings
+    int sfxPack = 1;                  // 0=Chrysalis Glass, 1=Plaza Warm, 2=Pocket Crisp, 3=Wii Minimal, 4=Classic RomFS
+    int ambientBgmMode = 1;           // 0=Off, 1=Auto Fallback, 2=Always Cozy Ambient
+    int accentPreset = 5;             // 0=Cocoon Mint, 1=Wii U Sky, 2=iiSU Violet, 3=Famicom Coral, 4=Sakura Peach, 5=Adaptive Game Art
+    int gridColumns = 5;              // Full Grid tile density (4..7 columns)
+    bool showCategoryPills = true;    // iiSU quick category filter pill bar on HOME
+    bool tactileHaptics = true;       // Subtle Joy-Con HD Rumble micro-clicks on UI actions
+    bool zlZrPageSkip = true;         // ZL/ZR fast page-skip on HOME shelf & grid
+    bool folderPeekIcons = true;      // Wii U/3DS-style 2x2 mini-thumbnail peek inside folder tiles
+    bool showPlatformBadges = true;   // iiSU corner system/platform badges on game tiles
+    bool showGreetingBanner = true;   // Cozy boot/wake time-of-day greeting pill
+
     std::string activeThemePack;  // folder name under sdmc:/switch/ChrysalisNX/themes/
     std::string sgdbApiKey;
     std::string raUsername;
@@ -89,21 +122,25 @@ struct Config {
     std::unordered_map<std::string, std::vector<std::string>> customFolderOrders; // Manual icon order inside built-in folders
     std::unordered_map<std::string, HeroCrop> heroCrops;
     std::vector<std::string> seenGiftKeys;
+    std::unordered_map<std::string, uint8_t> gameStatus;                          // 0=None, 1=Playing, 2=Backlog, 3=Beaten, 4=100%, 5=Dropped
 
     // O(1) lookup mirrors (rebuilt on load/mutators so render loops never do O(N^2) scans!)
     std::unordered_set<uint64_t> favoriteSet;
     std::unordered_set<std::string> hiddenSet;
     std::unordered_set<std::string> seenGiftSet;
 
-    static constexpr const char* kBaseDir      = "sdmc:/switch/ChrysalisNX";
-    static constexpr const char* kLegacyBase   = "sdmc:/switch/CocoonNX";
-    static constexpr const char* kConfigPath   = "sdmc:/switch/ChrysalisNX/config.json";
-    static constexpr const char* kOverridePath = "sdmc:/switch/ChrysalisNX/config.override.json";
-    static constexpr const char* kThemesDir    = "sdmc:/switch/ChrysalisNX/themes";
-    static constexpr const char* kMusicDir     = "sdmc:/switch/ChrysalisNX/music";
-    static constexpr const char* kSoundsDir    = "sdmc:/switch/ChrysalisNX/sounds";
-    static constexpr const char* kSgdbCacheDir = "sdmc:/switch/ChrysalisNX/cache/sgdb";
-    static constexpr const char* kRaCacheDir   = "sdmc:/switch/ChrysalisNX/cache/ra";
+    static constexpr const char* kBaseDir       = "sdmc:/switch/ChrysalisNX";
+    static constexpr const char* kLegacyBase    = "sdmc:/switch/CocoonNX";
+    static constexpr const char* kConfigPath    = "sdmc:/switch/ChrysalisNX/config.json";
+    static constexpr const char* kOverridePath  = "sdmc:/switch/ChrysalisNX/config.override.json";
+    static constexpr const char* kThemesDir     = "sdmc:/switch/ChrysalisNX/themes";
+    static constexpr const char* kMusicDir      = "sdmc:/switch/ChrysalisNX/music";
+    static constexpr const char* kSoundsDir     = "sdmc:/switch/ChrysalisNX/sounds";
+    static constexpr const char* kSgdbCacheDir  = "sdmc:/switch/ChrysalisNX/cache/sgdb";
+    static constexpr const char* kRaCacheDir    = "sdmc:/switch/ChrysalisNX/cache/ra";
+    static constexpr const char* kWallpapersDir = "sdmc:/switch/ChrysalisNX/wallpapers";
+    static constexpr const char* kCustomArtDir  = "sdmc:/switch/ChrysalisNX/custom_art";
+    static constexpr const char* kBackupsDir    = "sdmc:/switch/ChrysalisNX/backups";
 
     mutable uint64_t m_diskSize = 0;
     mutable uint64_t m_diskHash = 0;
@@ -118,6 +155,11 @@ struct Config {
     void toggleHidden(const std::string& key);
     bool isGiftSeen(const std::string& key) const;
     void markGiftSeen(const std::string& key);
+    uint8_t getGameStatus(const std::string& key) const;
+    void setGameStatus(const std::string& key, uint8_t status);
+    static const char* gameStatusLabel(uint8_t status);
+    static const char* sfxPackName(int pack);
+    static const char* accentPresetName(int preset);
 };
 
 } // namespace cocoon

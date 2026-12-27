@@ -43,6 +43,11 @@ struct CocoonPalette {
     float cardRadius = 24.f;
     bool useLiquidGlass = false;
     bool isDark = false;
+
+    // v2.0 semantic accent & porcelain specular tokens (synchronized by applyAccentColor)
+    nxui::Color focusRing{0x28E09EFFu};
+    nxui::Color glow{0x28E09E4Du};
+    nxui::Color specularTop{0xFFFFFF88u};
 };
 
 struct ThemePackInfo {
@@ -66,6 +71,18 @@ public:
                nxui::GpuDevice& gpu, nxui::Renderer& ren);
     void pumpWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren);
 
+    // v2.0 Accent Presets (0=Cocoon Mint, 1=Wii U Sky, 2=iiSU Violet, 3=Famicom Coral,
+    // 4=Sakura Peach, 5=Adaptive Game Art) & live dynamic accent tinting
+    static nxui::Color accentColorForPreset(int preset,
+                                            const nxui::Color* adaptiveAccent = nullptr,
+                                            bool hasAdaptive = false);
+    void applyAccentColor(const nxui::Color& accent);
+    void lerpAccentToward(const nxui::Color& target, float dt, float speed = 7.5f);
+
+    const nxui::Color& accentColor() const { return m_palette.accentMint; }
+    const nxui::Color& baseAccentColor() const { return m_baseAccent; }
+    bool hasPackAccentOverride() const { return m_hasPackAccent; }
+
     const CocoonPalette& palette() const { return m_palette; }
     const ThemePackInfo* activePack() const {
         return (m_activePackIdx >= 0 && m_activePackIdx < static_cast<int>(m_packs.size()))
@@ -81,6 +98,8 @@ private:
 
     std::vector<ThemePackInfo> m_packs;
     CocoonPalette m_palette;
+    nxui::Color m_baseAccent{0x28E09EFFu};
+    bool m_hasPackAccent = false;
     int m_activePackIdx = -1;
     std::unique_ptr<nxui::Texture> m_wallpaper;
     std::string m_loadedWallpaperPath;

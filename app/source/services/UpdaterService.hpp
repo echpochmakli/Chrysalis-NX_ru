@@ -44,6 +44,8 @@ class UpdaterService {
 public:
     static constexpr const char* kRepoApiLatest =
         "https://api.github.com/repos/sakata32/Chrysalis-NX/releases/latest";
+    static constexpr const char* kStagedNroPath =
+        "sdmc:/switch/ChrysalisNX/ChrysalisNX.nro.new";
 
     UpdaterService() = default;
     ~UpdaterService() { shutdown(); }

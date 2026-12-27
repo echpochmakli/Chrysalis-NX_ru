@@ -142,15 +142,21 @@ void AlbumManager::startScan() {
         std::vector<AlbumShot> found;
 
         // 1. Primary: Horizon OS caps:a service (gives exact ApplicationId per screenshot & movie!)
+        // P1 FIX: capsaGetAlbumFileList returns entries oldest-first! Read the full list (up to 20,000
+        // entries ~= 640 KiB transient buffer) and sort newest-first BEFORE capping at 2000 so recent
+        // screenshots/videos are NEVER dropped on large albums.
+        constexpr u64 kMaxRawCapsaEntries = 20000;
+        constexpr size_t kMaxAlbumShots   = 2000;
         for (CapsAlbumStorage stor : {CapsAlbumStorage_Sd, CapsAlbumStorage_Nand}) {
             if (m_stop.load()) break;
             u64 count = 0;
             if (R_FAILED(capsaGetAlbumFileCount(stor, &count)) || count == 0)
                 continue;
-            const u64 cap = std::min<u64>(count, 2000);
-            std::vector<CapsAlbumEntry> entries(cap);
+            const u64 fetchCap = std::min<u64>(count, kMaxRawCapsaEntries);
+            std::vector<CapsAlbumEntry> entries(fetchCap);
             u64 outCount = 0;
-            if (R_SUCCEEDED(capsaGetAlbumFileList(stor, &outCount, entries.data(), cap))) {
+            if (R_SUCCEEDED(capsaGetAlbumFileList(stor, &outCount, entries.data(), fetchCap))) {
+                found.reserve(found.size() + static_cast<size_t>(outCount));
                 for (u64 i = 0; i < outCount && !m_stop.load(); ++i) {
                     const u8 c = entries[i].file_id.content;
                     if (c == CapsAlbumFileContents_ScreenShot ||
@@ -164,7 +170,7 @@ void AlbumManager::startScan() {
             }
         }
 
-        // 2. Fallback: filesystem scan if caps:a returned nothing
+        // 2. Fallback: filesystem scan if caps:a returned nothing (collect before sorting newest-first!)
         if (found.empty() && !m_stop.load()) {
             std::error_code ec;
             const char* roots[] = {
@@ -185,7 +191,7 @@ void AlbumManager::startScan() {
                     } else if (ext == ".mp4") {
                         found.push_back(parseFsShotPath(entry.path().string(), true));
                     }
-                    if (found.size() >= 600) break;
+                    if (found.size() >= kMaxRawCapsaEntries) break;
                 }
                 if (!found.empty()) break;
             }
@@ -195,6 +201,9 @@ void AlbumManager::startScan() {
                   [](const AlbumShot& a, const AlbumShot& b) {
                       return a.sortKey > b.sortKey;
                   });
+        if (found.size() > kMaxAlbumShots) {
+            found.resize(kMaxAlbumShots);
+        }
 
         {
             std::lock_guard<std::mutex> lk(m_mutex);
@@ -261,6 +270,13 @@ std::vector<int> AlbumManager::shotIndicesForTitle(uint64_t titleId) const {
     auto it = m_byTitleId.find(titleId);
     if (it == m_byTitleId.end()) return {};
     return it->second;
+}
+
+int AlbumManager::shotCountForTitle(uint64_t titleId) const {
+    if (titleId == 0) return 0;
+    std::lock_guard<std::mutex> lk(m_mutex);
+    auto it = m_byTitleId.find(titleId);
+    return (it != m_byTitleId.end()) ? static_cast<int>(it->second.size()) : 0;
 }
 
 std::string AlbumManager::deleteShot(int index) {
@@ -340,8 +356,9 @@ void AlbumManager::workerLoop() {
 
         img::DecodedImage decoded;
         if (job.useCapsa) {
+            constexpr size_t kMaxCapsaImageBytes = 4u * 1024u * 1024u; // P1 FIX: 4 MiB cap for high-res/custom PNGs
             const bool wantThumbOnly = (job.isVideo || job.maxSide <= 640);
-            const size_t needBuf = wantThumbOnly ? (256 * 1024) : (1024 * 1024);
+            const size_t needBuf = wantThumbOnly ? (256u * 1024u) : kMaxCapsaImageBytes;
             if (capsaBuf.size() < needBuf) capsaBuf.resize(needBuf);
 
             u64 outSize = 0;
@@ -350,7 +367,7 @@ void AlbumManager::workerLoop() {
                 // Fast Horizon native thumbnail (~12 KB, 15x faster than full 1280x720 decode!)
                 rc = capsaLoadAlbumFileThumbnail(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
                 if ((R_FAILED(rc) || outSize <= 32) && !job.isVideo) {
-                    if (capsaBuf.size() < 1024 * 1024) capsaBuf.resize(1024 * 1024);
+                    if (capsaBuf.size() < kMaxCapsaImageBytes) capsaBuf.resize(kMaxCapsaImageBytes);
                     rc = capsaLoadAlbumFile(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
                 }
             } else {

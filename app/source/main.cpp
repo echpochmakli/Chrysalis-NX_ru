@@ -302,17 +302,63 @@ int main(int argc, char** argv) {
     if (okSock && !lingering) socketExit();
     if (okRomfs && !lingering) romfsExit();
 
-    // Safe in-app self-updater for standalone NRO preview mode
+    // Safe atomic in-app self-updater for standalone NRO mode (supports both v2.0 .nro.new
+    // and legacy v1.2.3 _update.nro, verifying NRO0 header + .bak rollback so it can never brick!)
     if (!lingering) {
         namespace fs = std::filesystem;
-        std::error_code ec;
-        const fs::path staged = "sdmc:/switch/ChrysalisNX/ChrysalisNX_update.nro";
         const fs::path target = "sdmc:/switch/ChrysalisNX/ChrysalisNX.nro";
-        if (fs::is_regular_file(staged, ec) && fs::file_size(staged, ec) > 1024u * 1024u) {
-            fs::remove(target, ec);
+        const fs::path backup = "sdmc:/switch/ChrysalisNX/ChrysalisNX.nro.bak";
+        const fs::path candidates[2] = {
+            "sdmc:/switch/ChrysalisNX/ChrysalisNX.nro.new",
+            "sdmc:/switch/ChrysalisNX/ChrysalisNX_update.nro",
+        };
+        auto isValidNroFile = [](const fs::path& p) -> bool {
+            std::error_code ec;
+            if (!fs::is_regular_file(p, ec) || ec) return false;
+            const auto sz = fs::file_size(p, ec);
+            if (ec || sz <= 1024u * 1024u) return false;
+            FILE* f = std::fopen(p.string().c_str(), "rb");
+            if (!f) return false;
+            uint8_t hdr[0x14]{};
+            const bool ok = (std::fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr)) &&
+                            (std::memcmp(hdr + 0x10, "NRO0", 4) == 0);
+            std::fclose(f);
+            return ok;
+        };
+        for (const fs::path& staged : candidates) {
+            if (!isValidNroFile(staged)) continue;
+            std::error_code ec;
+            const bool hadTarget = fs::is_regular_file(target, ec) && !ec;
+            bool backedUp = false;
+            if (hadTarget) {
+                fs::remove(backup, ec);
+                ec.clear();
+                fs::rename(target, backup, ec);
+                if (ec) continue;
+                backedUp = true;
+            }
             ec.clear();
             fs::rename(staged, target, ec);
-            fsdevCommitDevice("sdmc");
+            if (ec) {
+                if (backedUp) {
+                    ec.clear();
+                    fs::rename(backup, target, ec);
+                }
+            } else {
+                if (backedUp) {
+                    ec.clear();
+                    fs::remove(backup, ec);
+                }
+                // Clean up any leftover secondary candidate after successful promotion
+                for (const fs::path& other : candidates) {
+                    if (other != staged) {
+                        ec.clear();
+                        fs::remove(other, ec);
+                    }
+                }
+                fsdevCommitDevice("sdmc");
+                break;
+            }
         }
     }
 #endif

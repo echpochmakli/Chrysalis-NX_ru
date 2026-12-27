@@ -120,8 +120,68 @@ void VideoPlayer::setError(const std::string& msg) {
     m_lastError = msg;
 }
 
+void VideoPlayer::setVolume(float vol) {
+    m_volume.store(std::clamp(vol, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+void VideoPlayer::unhookAudioOnMainThread() {
+    m_audioReady.store(false, std::memory_order_seq_cst);
+    if (m_hooked.exchange(false, std::memory_order_acq_rel)) {
+        Mix_HookMusic(nullptr, nullptr);
+    }
+}
+
+uint32_t VideoPlayer::queuedAudioFrames() const {
+    const uint32_t w = m_ringWrite.load(std::memory_order_acquire);
+    const uint32_t r = m_ringRead.load(std::memory_order_acquire);
+    return (w - r) / 2u;
+}
+
+void VideoPlayer::pushAudioSamples(const int16_t* samples, uint32_t sampleCount) {
+    if (!samples || sampleCount == 0 || m_ringBuf.size() != kAudioRingSamples) return;
+    // Keep stereo-aligned sample pairs
+    sampleCount &= ~1u;
+    uint32_t offset = 0;
+    while (offset < sampleCount && !m_stop.load(std::memory_order_relaxed) &&
+           !m_seekWanted.load(std::memory_order_relaxed)) {
+        const uint32_t w = m_ringWrite.load(std::memory_order_relaxed);
+        const uint32_t r = m_ringRead.load(std::memory_order_acquire);
+        const uint32_t used = w - r;
+        const uint32_t freeSpace = (used < kAudioRingSamples) ? (kAudioRingSamples - used) : 0u;
+        if (freeSpace < 2u) {
+            napMs(2);
+            continue;
+        }
+        const uint32_t toWrite = std::min<uint32_t>(sampleCount - offset, freeSpace) & ~1u;
+        if (toWrite == 0u) {
+            napMs(2);
+            continue;
+        }
+        const uint32_t idx = w & kAudioRingMask;
+        const uint32_t first = std::min<uint32_t>(toWrite, kAudioRingSamples - idx);
+        const uint32_t second = toWrite - first;
+        std::memcpy(m_ringBuf.data() + idx, samples + offset, first * sizeof(int16_t));
+        if (second > 0u) {
+            std::memcpy(m_ringBuf.data(), samples + offset + first, second * sizeof(int16_t));
+        }
+        m_ringWrite.store(w + toWrite, std::memory_order_release);
+        offset += toWrite;
+    }
+}
+
+void VideoPlayer::resetAudioRingSafe() {
+    // Dekker handshake: stop mixHook from reading ring, wait for any in-flight callback to exit
+    m_audioReady.store(false, std::memory_order_seq_cst);
+    while (m_inMixHook.load(std::memory_order_seq_cst) && !m_stop.load(std::memory_order_relaxed)) {
+        napMs(1);
+    }
+    m_ringRead.store(0u, std::memory_order_relaxed);
+    m_ringWrite.store(0u, std::memory_order_release);
+}
+
 void VideoPlayer::close() {
     m_stop.store(true);
+    m_audioReady.store(false, std::memory_order_seq_cst);
 #ifdef __SWITCH__
     if (m_nxThreadActive) {
         threadWaitForExit(&m_nxThread);
@@ -132,17 +192,13 @@ void VideoPlayer::close() {
 #else
     if (m_thread.joinable()) m_thread.join();
 #endif
-    if (m_hooked) {
-        Mix_HookMusic(nullptr, nullptr);
-        m_hooked = false;
-    }
+    // Main/UI thread ONLY: unhook SDL_mixer music callback BEFORE releasing m_ringBuf!
+    unhookAudioOnMainThread();
     m_open.store(false);
-    {
-        std::lock_guard<std::mutex> lk(m_soundMu);
-        m_sound.clear();
-        m_sound.shrink_to_fit();
-        m_soundAt = 0;
-    }
+    m_ringRead.store(0u, std::memory_order_relaxed);
+    m_ringWrite.store(0u, std::memory_order_relaxed);
+    m_ringBuf.clear();
+    m_ringBuf.shrink_to_fit();
     {
         std::lock_guard<std::mutex> lk(m_frameMu);
         m_frame.clear();
@@ -153,6 +209,10 @@ void VideoPlayer::close() {
 }
 
 bool VideoPlayer::takeFrame(std::vector<uint8_t>& rgba, int& w, int& h) {
+    // If decoder failed or stopped, cleanly unhook on the UI thread immediately
+    if (m_failed.load(std::memory_order_relaxed) || m_stop.load(std::memory_order_relaxed)) {
+        unhookAudioOnMainThread();
+    }
     std::lock_guard<std::mutex> lk(m_frameMu);
     if (!m_fresh) return false;
     rgba.swap(m_frame);
@@ -167,29 +227,55 @@ void VideoPlayer::skip(float deltaSec) {
     m_seekWanted.store(true);
 }
 
-// CardsNX SDL_mixer music hook: smoothly hands video audio to mixer in place of HOME BGM
+// Lock-free real-time SDL_mixer audout callback: ZERO mutexes, ZERO allocations, ZERO vector::erase!
 void VideoPlayer::mixHook(void* self, uint8_t* stream, int len) {
     auto* p = static_cast<VideoPlayer*>(self);
+    if (!stream || len <= 0) return;
     std::memset(stream, 0, static_cast<size_t>(len));
-    if (p->m_paused.load()) return;
-    std::lock_guard<std::mutex> lk(p->m_soundMu);
-    const size_t want = static_cast<size_t>(len) / sizeof(int16_t);
-    const size_t have = p->m_sound.size() - p->m_soundAt;
-    const size_t n = std::min(want, have);
-    if (n > 0) {
-        std::memcpy(stream, p->m_sound.data() + p->m_soundAt, n * sizeof(int16_t));
-        p->m_soundAt += n;
-        if (p->m_soundAt > (1u << 16)) {
-            p->m_sound.erase(p->m_sound.begin(),
-                             p->m_sound.begin() + static_cast<std::ptrdiff_t>(p->m_soundAt));
-            p->m_soundAt = 0;
+    if (!p) return;
+
+    p->m_inMixHook.store(true, std::memory_order_seq_cst);
+    if (!p->m_paused.load(std::memory_order_relaxed) &&
+        p->m_audioReady.load(std::memory_order_seq_cst) &&
+        p->m_ringBuf.size() == kAudioRingSamples) {
+        const uint32_t want = (static_cast<uint32_t>(len) / sizeof(int16_t)) & ~1u;
+        const uint32_t r = p->m_ringRead.load(std::memory_order_relaxed);
+        const uint32_t w = p->m_ringWrite.load(std::memory_order_acquire);
+        const uint32_t have = w - r;
+        const uint32_t n = std::min<uint32_t>(want, have) & ~1u;
+        if (n > 0u) {
+            auto* dst = reinterpret_cast<int16_t*>(stream);
+            const uint32_t idx = r & kAudioRingMask;
+            const uint32_t first = std::min<uint32_t>(n, kAudioRingSamples - idx);
+            const uint32_t second = n - first;
+            const float vol = p->m_volume.load(std::memory_order_relaxed);
+            if (vol >= 0.999f) {
+                std::memcpy(dst, p->m_ringBuf.data() + idx, first * sizeof(int16_t));
+                if (second > 0u) {
+                    std::memcpy(dst + first, p->m_ringBuf.data(), second * sizeof(int16_t));
+                }
+            } else if (vol > 0.001f) {
+                const int16_t* src1 = p->m_ringBuf.data() + idx;
+                for (uint32_t i = 0; i < first; ++i) {
+                    dst[i] = static_cast<int16_t>(
+                        std::clamp(static_cast<int>(src1[i] * vol), -32768, 32767));
+                }
+                const int16_t* src2 = p->m_ringBuf.data();
+                for (uint32_t i = 0; i < second; ++i) {
+                    dst[first + i] = static_cast<int16_t>(
+                        std::clamp(static_cast<int>(src2[i] * vol), -32768, 32767));
+                }
+            }
+            p->m_ringRead.store(r + n, std::memory_order_release);
+            p->m_heard.fetch_add(n / 2u, std::memory_order_relaxed);
         }
-        p->m_heard.fetch_add(n / 2);
     }
+    p->m_inMixHook.store(false, std::memory_order_release);
 }
 
 double VideoPlayer::clockSec() const {
-    if (m_rate > 0) return m_base.load() + static_cast<double>(m_heard.load()) / m_rate;
+    const int rate = m_rate.load(std::memory_order_relaxed);
+    if (rate > 0) return m_base.load() + static_cast<double>(m_heard.load()) / rate;
     return m_base.load() + static_cast<double>(nowNs() - m_wallStart.load()) / 1e9;
 }
 
@@ -203,9 +289,24 @@ bool VideoPlayer::startSource(Source src) {
     m_seekBy.store(0.f);
     m_pos.store(0.f);
     m_dur.store(0.f);
-    m_rate = 0;
+    m_rate.store(0, std::memory_order_relaxed);
+    m_audioReady.store(false, std::memory_order_seq_cst);
+    m_inMixHook.store(false, std::memory_order_relaxed);
+    m_ringRead.store(0u, std::memory_order_relaxed);
+    m_ringWrite.store(0u, std::memory_order_relaxed);
     m_fresh = false;
     setError("");
+
+    // Pre-allocate fixed-capacity lock-free audio ring and register Mix_HookMusic
+    // strictly on the main/UI thread BEFORE starting the decoder thread!
+    int freq = 0, channels = 0;
+    Uint16 format = 0;
+    if (Mix_QuerySpec(&freq, &format, &channels) && channels == 2 && freq > 0) {
+        m_ringBuf.assign(kAudioRingSamples, 0);
+        Mix_HookMusic(&VideoPlayer::mixHook, this);
+        m_hooked.store(true, std::memory_order_release);
+    }
+
     m_open.store(true);
 
 #ifdef __SWITCH__
@@ -220,6 +321,9 @@ bool VideoPlayer::startSource(Source src) {
         c->self->run(std::move(c->src));
     }, ctx.get(), nullptr, 512 * 1024, 0x2D, -2);
     if (R_FAILED(rc)) {
+        unhookAudioOnMainThread();
+        m_ringBuf.clear();
+        m_ringBuf.shrink_to_fit();
         m_open.store(false);
         setError("Could not start video decoder thread");
         return false;
@@ -230,6 +334,9 @@ bool VideoPlayer::startSource(Source src) {
         delete raw;
         threadClose(&m_nxThread);
         m_nxThread = {};
+        unhookAudioOnMainThread();
+        m_ringBuf.clear();
+        m_ringBuf.shrink_to_fit();
         m_open.store(false);
         setError("Could not launch video decoder thread");
         return false;
@@ -390,7 +497,8 @@ void VideoPlayer::run(Source src) {
     SwrContext* swr = nullptr;
     int freq = 0, channels = 0;
     Uint16 format = 0;
-    if (ac && Mix_QuerySpec(&freq, &format, &channels) && channels == 2) {
+    if (ac && m_hooked.load(std::memory_order_acquire) &&
+        Mix_QuerySpec(&freq, &format, &channels) && channels == 2 && freq > 0) {
         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
         AVChannelLayout inLayout = {};
         if (ac->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC && ac->ch_layout.nb_channels > 0) {
@@ -401,7 +509,7 @@ void VideoPlayer::run(Source src) {
         if (swr_alloc_set_opts2(&swr, &stereo, AV_SAMPLE_FMT_S16, freq,
                                 &inLayout, ac->sample_fmt, ac->sample_rate, 0, nullptr) >= 0 &&
             swr_init(swr) >= 0) {
-            m_rate = freq;
+            m_rate.store(freq, std::memory_order_release);
         } else {
             swr_free(&swr);
         }
@@ -410,6 +518,7 @@ void VideoPlayer::run(Source src) {
 
     SwsContext* sws = nullptr;
     std::vector<uint8_t> rgba;
+    std::vector<int16_t> swrOutBuf;
     AVPacket* readPkt = av_packet_alloc();
     AVFrame* vFrame = av_frame_alloc();
     AVFrame* aFrame = av_frame_alloc();
@@ -425,24 +534,19 @@ void VideoPlayer::run(Source src) {
         videoQueue.clear();
     };
 
-    auto queuedAudioFrames = [&]() -> size_t {
-        std::lock_guard<std::mutex> lk(m_soundMu);
-        return (m_sound.size() - m_soundAt) / 2;
-    };
-
     auto decodeAudioPacket = [&](const AVPacket* pkt) {
         if (!ac || !swr) return;
         if (avcodec_send_packet(ac, pkt) < 0) return;
         while (!m_stop.load() && avcodec_receive_frame(ac, aFrame) == 0) {
             const int cap = swr_get_out_samples(swr, aFrame->nb_samples);
             if (cap > 0) {
-                std::vector<int16_t> out(static_cast<size_t>(cap) * 2u);
-                uint8_t* dst = reinterpret_cast<uint8_t*>(out.data());
+                const size_t need = static_cast<size_t>(cap) * 2u;
+                if (swrOutBuf.size() < need) swrOutBuf.resize(need);
+                uint8_t* dst = reinterpret_cast<uint8_t*>(swrOutBuf.data());
                 const int n = swr_convert(swr, &dst, cap,
                                           const_cast<const uint8_t**>(aFrame->extended_data), aFrame->nb_samples);
                 if (n > 0) {
-                    std::lock_guard<std::mutex> lk(m_soundMu);
-                    m_sound.insert(m_sound.end(), out.begin(), out.begin() + n * 2);
+                    pushAudioSamples(swrOutBuf.data(), static_cast<uint32_t>(n) * 2u);
                 }
             }
             av_frame_unref(aFrame);
@@ -452,8 +556,9 @@ void VideoPlayer::run(Source src) {
     // Pre-read helper: pulls packets from the MP4 container so Switch's 1-second chunked GOPs
     // NEVER starve audio while waiting to present a video frame!
     auto pumpAudioAhead = [&]() {
-        if (demuxEof || !ac || !swr || m_rate <= 0) return;
-        const size_t targetSamples = static_cast<size_t>(m_rate / 2); // Keep ~0.5s of PCM buffered ahead
+        const int rate = m_rate.load(std::memory_order_relaxed);
+        if (demuxEof || !ac || !swr || rate <= 0) return;
+        const size_t targetSamples = static_cast<size_t>(rate / 2); // Keep ~0.5s of PCM buffered ahead
         while (!m_stop.load() && !m_seekWanted.load() && !demuxEof &&
                queuedAudioFrames() < targetSamples && videoQueue.size() < 90) {
             const int r = av_read_frame(fmt, readPkt);
@@ -482,14 +587,13 @@ void VideoPlayer::run(Source src) {
         }
     };
 
-    // Pre-buffer initial audio chunk BEFORE engaging Mix_HookMusic so audio clock starts at 0.000s cleanly!
+    // Pre-buffer initial audio chunk BEFORE enabling audio consumption so audio clock starts at 0.000s cleanly!
     pumpAudioAhead();
     m_base.store(0.0);
     m_heard.store(0);
     m_wallStart.store(nowNs());
-    if (m_rate > 0) {
-        Mix_HookMusic(&VideoPlayer::mixHook, this);
-        m_hooked = true;
+    if (m_rate.load(std::memory_order_relaxed) > 0 && m_hooked.load(std::memory_order_acquire)) {
+        m_audioReady.store(true, std::memory_order_seq_cst);
     }
 
     auto presentFrame = [&](AVFrame* f) {
@@ -499,7 +603,7 @@ void VideoPlayer::run(Source src) {
             if (m_paused.load() && !pausedAt) pausedAt = nowNs();
             pumpAudioAhead();
             // If audio stream has completely drained at EOF, don't stall on final video frames
-            if (m_rate > 0 && demuxEof && queuedAudioFrames() == 0) break;
+            if (m_rate.load(std::memory_order_relaxed) > 0 && demuxEof && queuedAudioFrames() == 0) break;
             napMs(4);
         }
         if (pausedAt && !m_paused.load()) {
@@ -547,15 +651,11 @@ void VideoPlayer::run(Source src) {
             const float by = m_seekBy.exchange(0.f);
             const double target = std::clamp(clockSec() + by, 0.0,
                                              std::max(0.0, static_cast<double>(m_dur.load()) - 0.5));
+            resetAudioRingSafe();
             av_seek_frame(fmt, -1, static_cast<int64_t>(target * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
             clearVideoQueue();
             avcodec_flush_buffers(vc);
             if (ac) avcodec_flush_buffers(ac);
-            {
-                std::lock_guard<std::mutex> lk(m_soundMu);
-                m_sound.clear();
-                m_soundAt = 0;
-            }
             demuxEof = false;
             videoFlushed = false;
             audioFlushed = false;
@@ -566,6 +666,10 @@ void VideoPlayer::run(Source src) {
             m_wallStart.store(nowNs());
             pausedAt = m_paused.load() ? nowNs() : 0;
             pumpAudioAhead();
+            if (m_rate.load(std::memory_order_relaxed) > 0 && m_hooked.load(std::memory_order_acquire) &&
+                !m_stop.load()) {
+                m_audioReady.store(true, std::memory_order_seq_cst);
+            }
             continue;
         }
         if (m_paused.load()) {
@@ -627,7 +731,7 @@ void VideoPlayer::run(Source src) {
         }
 
         // Wait for remaining buffered audio to finish playing, then mark ended (stays alive for A=Replay!)
-        if (m_rate == 0 || queuedAudioFrames() == 0) {
+        if (m_rate.load(std::memory_order_relaxed) == 0 || queuedAudioFrames() == 0) {
             m_ended.store(true);
             napMs(25);
         } else {
@@ -635,10 +739,8 @@ void VideoPlayer::run(Source src) {
         }
     }
 
-    if (m_hooked) {
-        Mix_HookMusic(nullptr, nullptr);
-        m_hooked = false;
-    }
+    // NEVER call Mix_HookMusic() from decoder thread — simply halt consumption; main thread unhooks in close()!
+    m_audioReady.store(false, std::memory_order_seq_cst);
     clearVideoQueue();
     sws_freeContext(sws);
     swr_free(&swr);

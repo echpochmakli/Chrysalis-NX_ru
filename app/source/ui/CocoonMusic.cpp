@@ -3,6 +3,7 @@
 #include <nxui/Application.hpp>
 #include <nxui/core/Input.hpp>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace cocoon {
@@ -62,6 +63,7 @@ bool playlistHasTrack(const YtSavedPlaylist& pl, const std::string& trackId) {
 void CocoonApp::openMusicOverlay() {
     m_audioStartTriggered = true;
     m_audio.ensureReadyNow();
+    m_audio.setMediaVolume(m_cfg.mediaVolume);
     m_musicOpen = true;
     m_musicTab = 0;
     m_musicOpenPlaylist = -1;
@@ -78,13 +80,40 @@ void CocoonApp::openMusicOverlay() {
         m_ytMusic.requestAutoSyncAccount();
     }
     m_audio.play(SoundId::OpenModal);
+    triggerHapticTick(0.06f, 12);
 }
 
 void CocoonApp::handleMusicInput(const NavDirs& nav, float dt) {
-    (void)dt;
     auto& in = app().input();
     m_ytMusic.refreshSnapshot(m_musicSnapCache, m_musicSnapRev);
     const auto& snap = m_musicSnapCache;
+
+    // Right-Stick horizontal smoothly adjusts YouTube Music / Media volume (decoupled from HOME BGM!)
+    if (!m_playlistPickerOpen) {
+        const float rx = in.rightStickX();
+        if (std::abs(rx) > 0.35f) {
+            const float prevVol = m_cfg.mediaVolume;
+            m_cfg.mediaVolume = std::clamp(m_cfg.mediaVolume + rx * dt * 0.65f, 0.f, 1.f);
+            if (std::abs(m_cfg.mediaVolume - prevVol) > 0.001f) {
+                m_audio.setMediaVolume(m_cfg.mediaVolume);
+                m_videoPlayer.setVolume(m_cfg.mediaVolume);
+            }
+        } else if (in.isTouching() && m_musicVolBarRect.width > 20.f) {
+            const float tx = in.touchX(), ty = in.touchY();
+            if (tx >= m_musicVolBarRect.x - 8.f && tx <= m_musicVolBarRect.right() + 8.f &&
+                ty >= m_musicVolBarRect.y - 10.f && ty <= m_musicVolBarRect.bottom() + 10.f) {
+                // Account for the right % badge width (~56px) inside drawSliderBar
+                const float trackX = m_musicVolBarRect.x + 9.f;
+                const float trackW = std::max(24.f, m_musicVolBarRect.width - 74.f);
+                const float nv = std::clamp((tx - trackX) / trackW, 0.f, 1.f);
+                if (std::abs(nv - m_cfg.mediaVolume) > 0.004f) {
+                    m_cfg.mediaVolume = nv;
+                    m_audio.setMediaVolume(m_cfg.mediaVolume);
+                    m_videoPlayer.setVolume(m_cfg.mediaVolume);
+                }
+            }
+        }
+    }
 
     // ── Save-to-Playlist Picker Modal (takes priority while open!) ───────────
     if (m_playlistPickerOpen) {
@@ -206,6 +235,7 @@ void CocoonApp::handleMusicInput(const NavDirs& nav, float dt) {
             m_audio.play(SoundId::Back);
         } else {
             m_musicOpen = false;
+            m_cfg.save();
             m_audio.play(SoundId::Back);
         }
         return;
@@ -651,6 +681,22 @@ void CocoonApp::handleMusicInput(const NavDirs& nav, float dt) {
     // Touch controls (C8 FIX: exact cached rects, zero overlap!)
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
+        // Media Volume slider tap / commit (decoupled from HOME BGM!)
+        if (m_musicVolBarRect.width > 20.f &&
+            tx >= m_musicVolBarRect.x - 8.f && tx <= m_musicVolBarRect.right() + 8.f &&
+            ty >= m_musicVolBarRect.y - 10.f && ty <= m_musicVolBarRect.bottom() + 10.f) {
+            const float trackX = m_musicVolBarRect.x + 9.f;
+            const float trackW = std::max(24.f, m_musicVolBarRect.width - 74.f);
+            const float nv = std::clamp((tx - trackX) / trackW, 0.f, 1.f);
+            const bool up = nv >= m_cfg.mediaVolume;
+            m_cfg.mediaVolume = nv;
+            m_audio.setMediaVolume(m_cfg.mediaVolume);
+            m_videoPlayer.setVolume(m_cfg.mediaVolume);
+            m_cfg.save();
+            m_audio.play(up ? SoundId::SliderUp : SoundId::SliderDown);
+            triggerHapticTick(0.05f, 10);
+            return;
+        }
         // Progress / Seek bar tap (expands vertically +/-12px for comfortable finger scrubbing!)
         if (m_musicProgBarRect.width > 10.f && snap.durationMs > 0 && snap.playing &&
             tx >= m_musicProgBarRect.x && tx <= m_musicProgBarRect.right() &&
@@ -867,9 +913,18 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
     ren.drawText(stateBadge, {sbPill.center().x - sbsz.x * 0.5f, sbPill.center().y - sbsz.y * 0.5f},
                  &m_fonts.micro, snap.playing ? pal.accentMint : pal.textMuted);
 
-    // Big Rounded Album Art Square (slightly tighter 204px so all controls breathe cleanly!)
-    const float artSz = 204.f;
-    const nxui::Rect artRect{leftCard.center().x - artSz * 0.5f, leftCard.y + 62.f, artSz, artSz};
+    // Album Art Square + Live 32-Band FFT Spectrum Visualizer (behind & beneath album art!)
+    const bool showFft = m_cfg.showFftVisualizer;
+    const float artSz = showFft ? 176.f : 196.f;
+    const nxui::Rect artRect{leftCard.center().x - artSz * 0.5f, leftCard.y + 60.f, artSz, artSz};
+
+    // Subtle mirrored ambient FFT spectrum aura glowing behind the album art
+    if (showFft && (m_fftActive || (snap.playing && !snap.paused))) {
+        const nxui::Rect auraRect{leftCard.x + 22.f, artRect.y + 18.f, leftCard.width - 44.f, artRect.height - 36.f};
+        draw::drawFftVisualizer(ren, m_theme, auraRect, m_fftBands,
+                                AudioService::kSpectrumBands, 0.30f * m_musicSlide, true);
+    }
+
     draw::drawShadow(ren, artRect, 24.f, 0.28f);
     if (!snap.current.imageUrl.empty()) {
         if (const auto* tex = m_social.getAvatarTexture(snap.current.imageUrl)) {
@@ -877,14 +932,27 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
         } else {
             ren.drawRoundedRect(artRect, pal.cardSubtle, 22.f);
             draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic, artRect.center(),
-                                    nxui::Color(0xFF4258FFu), 56.f);
+                                    nxui::Color(0xFF4258FFu), 52.f);
         }
     } else {
         ren.drawGradientRect(artRect, nxui::Color(0xFF4258DDu), nxui::Color(0x5865F2DDu));
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic, artRect.center(),
-                                nxui::Color::white(), 64.f);
+                                nxui::Color::white(), 58.f);
     }
     ren.drawRoundedRectOutline(artRect, pal.surfacePillBorder, 22.f, 1.5f);
+
+    float infoTopY = artRect.bottom() + 12.f;
+
+    // Live 32-Band FFT Spectrum Visualizer Strip beneath Album Art
+    if (showFft) {
+        const nxui::Rect fftCard{leftCard.x + 28.f, artRect.bottom() + 10.f, leftCard.width - 56.f, 34.f};
+        ren.drawRoundedRect(fftCard, pal.isDark ? nxui::Color(0x13161ED8u) : nxui::Color(0xE6ECF5E8u), 12.f);
+        ren.drawRoundedRectOutline(fftCard, pal.accentMint.withAlpha(0.32f), 12.f, 1.f);
+        const nxui::Rect fftInner{fftCard.x + 6.f, fftCard.y + 5.f, fftCard.width - 12.f, fftCard.height - 10.f};
+        draw::drawFftVisualizer(ren, m_theme, fftInner, m_fftBands,
+                                AudioService::kSpectrumBands, 0.96f * m_musicSlide, false);
+        infoTopY = fftCard.bottom() + 10.f;
+    }
 
     // Track Title & Artist
     std::string nowTitle = snap.current.title.empty() ? "Pick a song to stream" : snap.current.title;
@@ -895,13 +963,13 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
     nowArtist = draw::ellipsize(nowArtist, m_fonts.small, leftCard.width - 48.f);
     nxui::Vec2 ntsz = m_fonts.heading.measure(nowTitle);
     nxui::Vec2 nasz = m_fonts.small.measure(nowArtist);
-    ren.drawText(nowTitle, {leftCard.center().x - ntsz.x * 0.5f, artRect.bottom() + 14.f},
+    ren.drawText(nowTitle, {leftCard.center().x - ntsz.x * 0.5f, infoTopY},
                  &m_fonts.heading, pal.textPrimary);
-    ren.drawText(nowArtist, {leftCard.center().x - nasz.x * 0.5f, artRect.bottom() + 42.f},
+    ren.drawText(nowArtist, {leftCard.center().x - nasz.x * 0.5f, infoTopY + 27.f},
                  &m_fonts.small, pal.textSecondary);
 
     // Live Touchable Progress / Seek Bar
-    const float barY = artRect.bottom() + 76.f;
+    const float barY = infoTopY + 58.f;
     const nxui::Rect progBg{leftCard.x + 28.f, barY, leftCard.width - 56.f, 8.f};
     m_musicProgBarRect = progBg;
     ren.drawRoundedRect(progBg, pal.cardSubtle, 4.f);
@@ -1010,10 +1078,20 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
                            m_musicStopBtnRect.center().y - stsz.y * 0.5f - 0.5f},
                  &m_fonts.small, pal.textSecondary);
 
+    // Dedicated Media / YouTube Music Volume Slider (decoupled from HOME BGM!)
+    const float volY = sec2Y + 46.f;
+    const nxui::Rect volCard{leftCard.x + 28.f, volY, leftCard.width - 56.f, 34.f};
+    ren.drawRoundedRect(volCard, pal.cardSubtle.withAlpha(0.72f), 17.f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kVolume,
+                            {volCard.x + 18.f, volCard.center().y}, pal.accentMint, 17.f);
+    ren.drawText("Media", {volCard.x + 32.f, volCard.center().y - 7.5f}, &m_fonts.micro, pal.textSecondary);
+    m_musicVolBarRect = {volCard.x + 76.f, volCard.y + 4.f, volCard.width - 84.f, volCard.height - 8.f};
+    draw::drawSliderBar(ren, m_fonts.micro, m_theme, m_musicVolBarRect, m_cfg.mediaVolume, nullptr, false);
+
     // Status / Error line
     std::string foot = !snap.errorText.empty() ? snap.errorText
                      : (!snap.statusText.empty() ? snap.statusText
-                     : "Tap bar to Seek   •   R on Queue: Remove   •   B: Hide");
+                     : "Tap bar to Seek   •   R-Stick: Media Vol   •   B: Hide");
     foot = draw::ellipsize(foot, m_fonts.micro, leftCard.width - 40.f);
     nxui::Vec2 fsz = m_fonts.micro.measure(foot);
     ren.drawText(foot, {leftCard.center().x - fsz.x * 0.5f, leftCard.bottom() - 22.f},
@@ -1485,16 +1563,22 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
             ren.drawText(loadMsg, {rowsArea.center().x - lsz.x * 0.5f, rowsArea.center().y - 10.f},
                          &m_fonts.heading, pal.textSecondary);
         } else if (list.empty()) {
-            std::string emptyMsg = (m_musicTab == 0)
-                ? "Press Y to search songs or playlists, or R for Home Feed!"
+            const char* emptyTitle = (m_musicTab == 0) ? "No Tracks Loaded"
+                                   : (m_musicTab == 1) ? "Up Next Queue is Empty"
+                                   : (m_musicTab == 2) ? "No Recent History Yet"
+                                                       : "Empty Playlist";
+            const char* emptySub   = (m_musicTab == 0)
+                ? "Search songs, artists, game OSTs, or load the Home Feed."
                 : (m_musicTab == 1)
-                    ? "Queue is empty — play a song from Browse, Recent, or Playlists!"
+                    ? "Start playing a song from Browse, Recent, or Playlists."
                     : (m_musicTab == 2)
-                        ? "No recently played songs yet — songs you play appear here!"
-                        : "This playlist is empty — press R3 on any song to save it here!";
-            nxui::Vec2 esz = m_fonts.body.measure(emptyMsg);
-            ren.drawText(emptyMsg, {rowsArea.center().x - esz.x * 0.5f, rowsArea.center().y - esz.y * 0.5f},
-                         &m_fonts.body, pal.textSecondary);
+                        ? "Songs you stream will automatically appear here."
+                        : "Save songs from Browse or Queue to build this playlist.";
+            const char* emptyHint  = (m_musicTab == 0) ? "Y: Search   •   R: Home Feed"
+                                   : (m_musicTab == 3) ? "R3 on any song to Save Here"
+                                                       : "L / D-Pad: Switch Tabs";
+            const nxui::Rect card{rowsArea.center().x - 240.f, rowsArea.center().y - 102.f, 480.f, 204.f};
+            draw::drawEmptyStateCard(ren, m_fonts.body, m_theme, card, emptyTitle, emptySub, emptyHint);
         } else {
             ren.pushClipRect(rowsArea);
             constexpr float rowH = 66.f;

@@ -1,0 +1,1354 @@
+#include "services/HbUpdaterService.hpp"
+#include "core/ClockWrap.hpp"
+#include "core/WorkerAffinity.hpp"
+#include "switchu/tls_roots.hpp"
+#include "third_party/yyjson.h"
+
+#include <curl/curl.h>
+#include <minizip/unzip.h>
+#include <nlohmann/json.hpp>
+#include <switch.h>
+#include <switchu/sd_commit.hpp>
+#include <sys/statvfs.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace fs = std::filesystem;
+
+namespace cocoon {
+
+namespace {
+
+constexpr size_t kMaxRepoJsonBytes = 12u * 1024u * 1024u; // 12 MiB ceiling for repo.json
+constexpr size_t kMaxZipBytes      = 128u * 1024u * 1024u;
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string trimAscii(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+std::string stripLeadingV(const std::string& raw) {
+    std::string s = trimAscii(raw);
+    size_t i = 0;
+    while (i < s.size() && (s[i] == 'v' || s[i] == 'V')) ++i;
+    return s.substr(i);
+}
+
+std::string normalizeRelSdPath(std::string p) {
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+    }
+    if (p.rfind("sdmc:/", 0) == 0) p.erase(0, 6);
+    while (!p.empty() && p.front() == '/') p.erase(0, 1);
+    while (p.rfind("./", 0) == 0) p.erase(0, 2);
+    return p;
+}
+
+bool endsWithCI(const std::string& s, const char* suffix) {
+    const size_t slen = std::strlen(suffix);
+    if (s.size() < slen) return false;
+    for (size_t i = 0; i < slen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[s.size() - slen + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool startsWithCI(const std::string& s, const char* prefix) {
+    const size_t plen = std::strlen(prefix);
+    if (s.size() < plen) return false;
+    for (size_t i = 0; i < plen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSafeZipRelPath(const std::string& raw, std::string& outNorm) {
+    outNorm.clear();
+    if (raw.empty() || raw.size() > 240) return false;
+    if (raw[0] == '/' || raw[0] == '\\') return false;
+    if (raw.find('\\') != std::string::npos) return false;
+    if (raw.find(':') != std::string::npos) return false;
+
+    std::string p = raw;
+    while (p.rfind("./", 0) == 0) p.erase(0, 2);
+    if (p.empty() || p[0] == '/') return false;
+
+    for (unsigned char c : p) {
+        if (c < 0x20) return false;
+    }
+
+    // Reject any ".." path segment
+    size_t start = 0;
+    while (start <= p.size()) {
+        size_t slash = p.find('/', start);
+        const std::string seg = (slash == std::string::npos)
+            ? p.substr(start)
+            : p.substr(start, slash - start);
+        if (seg == "..") return false;
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+
+    outNorm = std::move(p);
+    return true;
+}
+
+bool isRootAppStoreMetadata(const std::string& rel) {
+    const std::string low = toLowerAscii(rel);
+    return low == "manifest.install" || low == "info.json" ||
+           low == "icon.png" || low == "screen.png" ||
+           low == "pkgbuild.json" || low == "readme.md";
+}
+
+bool isSafeExtractDestination(const std::string& rel) {
+    const std::string low = toLowerAscii(rel);
+    // Protect Chrysalis QLaunch & user configuration from any third-party package.
+    if (startsWithCI(low, "atmosphere/contents/0100000000001000/")) return false;
+    if (startsWithCI(low, "switch/chrysalisnx/")) return false;
+    if (startsWithCI(low, "switch/chrysalismanager/")) return false;
+    if (startsWithCI(low, "config/chrysalisnx/")) return false;
+    if (HbUpdaterService::isProtectedApp("", rel)) return false;
+
+    // Allow homebrew payload paths under switch/ or config/ (excluding protected areas above).
+    return startsWithCI(low, "switch/") || startsWithCI(low, "config/");
+}
+
+bool parseNumericParts(const std::string& raw, std::vector<int>& outNums) {
+    outNums.clear();
+    const std::string s = stripLeadingV(raw);
+    if (s.empty()) return false;
+
+    size_t i = 0;
+    // Skip leading non-digit noise only if immediate prefix is digits
+    if (!std::isdigit(static_cast<unsigned char>(s[0]))) return false;
+
+    while (i < s.size() && outNums.size() < 6) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) break;
+        int val = 0;
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+            if (val < 10000000) val = val * 10 + (s[i] - '0');
+            ++i;
+        }
+        outNums.push_back(val);
+        if (i < s.size() && (s[i] == '.' || s[i] == '-')) {
+            ++i;
+            if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) break;
+        } else {
+            break;
+        }
+    }
+    return !outNums.empty();
+}
+
+struct InstalledNroInfo {
+    std::string fullPath;      // "sdmc:/switch/..."
+    std::string relPathLower;  // "switch/..."
+    std::string filenameLower; // "jksv.nro"
+    std::string stemLower;     // "jksv"
+    std::string nacpTitle;
+    std::string nacpAuthor;
+    std::string nacpVersion;
+};
+
+bool readInstalledNro(const std::string& path, InstalledNroInfo& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+
+    NroStart start{};
+    NroHeader hdr{};
+    if (std::fread(&start, 1, sizeof(start), f) != sizeof(start) ||
+        std::fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        hdr.magic != NROHEADER_MAGIC) {
+        std::fclose(f);
+        return false;
+    }
+
+    out = InstalledNroInfo{};
+    out.fullPath = path;
+    out.relPathLower = toLowerAscii(normalizeRelSdPath(path));
+    const fs::path p(path);
+    out.filenameLower = toLowerAscii(p.filename().string());
+    out.stemLower = toLowerAscii(p.stem().string());
+    out.nacpTitle = p.stem().string();
+
+    if (std::fseek(f, static_cast<long>(hdr.size), SEEK_SET) == 0) {
+        NroAssetHeader aset{};
+        if (std::fread(&aset, 1, sizeof(aset), f) == sizeof(aset) &&
+            aset.magic == NROASSETHEADER_MAGIC &&
+            aset.nacp.size >= sizeof(NacpStruct)) {
+            NacpStruct nacp{};
+            if (std::fseek(f, static_cast<long>(hdr.size + aset.nacp.offset), SEEK_SET) == 0 &&
+                std::fread(&nacp, 1, sizeof(nacp), f) == sizeof(nacp)) {
+                NacpLanguageEntry* lang = nullptr;
+                if (R_SUCCEEDED(nacpGetLanguageEntry(&nacp, &lang)) && lang) {
+                    if (lang->name[0] != '\0') out.nacpTitle = lang->name;
+                    if (lang->author[0] != '\0') out.nacpAuthor = lang->author;
+                }
+                if (nacp.display_version[0] != '\0') {
+                    char vbuf[sizeof(nacp.display_version) + 1]{};
+                    std::memcpy(vbuf, nacp.display_version, sizeof(nacp.display_version));
+                    out.nacpVersion = trimAscii(vbuf);
+                }
+            }
+        }
+    }
+
+    std::fclose(f);
+    return true;
+}
+
+std::vector<InstalledNroInfo> scanInstalledNros() {
+    std::vector<InstalledNroInfo> list;
+    std::error_code ec;
+    const fs::path switchRoot("sdmc:/switch");
+    if (!fs::is_directory(switchRoot, ec) || ec) return list;
+
+    auto tryAddNro = [&](const fs::path& p) {
+        if (!endsWithCI(p.filename().string(), ".nro")) return;
+        InstalledNroInfo info;
+        if (readInstalledNro(p.string(), info)) {
+            list.push_back(std::move(info));
+        }
+    };
+
+    for (const auto& ent : fs::directory_iterator(switchRoot, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code iec;
+        const std::string name = ent.path().filename().string();
+        if (name.empty() || name[0] == '.') continue;
+        if (ent.is_regular_file(iec) && !iec) {
+            tryAddNro(ent.path());
+        } else if (ent.is_directory(iec) && !iec) {
+            const std::string low = toLowerAscii(name);
+            if (low == ".get") continue;
+            for (const auto& sub : fs::directory_iterator(ent.path(), fs::directory_options::skip_permission_denied, iec)) {
+                if (iec) break;
+                std::error_code sec;
+                if (sub.is_regular_file(sec) && !sec) {
+                    tryAddNro(sub.path());
+                }
+            }
+        }
+    }
+    return list;
+}
+
+struct GetPkgRecord {
+    std::string version;
+    std::string binaryRelLower;
+};
+
+std::unordered_map<std::string, GetPkgRecord> scanAppstoreGetRecords() {
+    std::unordered_map<std::string, GetPkgRecord> records;
+    std::error_code ec;
+    const fs::path pkgRoot("sdmc:/switch/appstore/.get/packages");
+    if (!fs::is_directory(pkgRoot, ec) || ec) return records;
+
+    for (const auto& ent : fs::directory_iterator(pkgRoot, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code iec;
+        if (!ent.is_directory(iec) || iec) continue;
+        const std::string pkgSlug = ent.path().filename().string();
+        const fs::path infoPath = ent.path() / "info.json";
+        if (!fs::is_regular_file(infoPath, iec) || iec) continue;
+
+        std::ifstream in(infoPath);
+        if (!in.is_open()) continue;
+        try {
+            nlohmann::json j;
+            in >> j;
+            if (!j.is_object()) continue;
+            GetPkgRecord rec;
+            if (j.contains("version") && j["version"].is_string()) {
+                rec.version = trimAscii(j["version"].get<std::string>());
+            }
+            if (j.contains("binary") && j["binary"].is_string()) {
+                rec.binaryRelLower = toLowerAscii(normalizeRelSdPath(j["binary"].get<std::string>()));
+            }
+            records[toLowerAscii(pkgSlug)] = std::move(rec);
+        } catch (...) {}
+    }
+    return records;
+}
+
+bool readFileString(const std::string& path, std::string& out, size_t maxBytes) {
+    out.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::vector<char> buf(32 * 1024);
+    while (true) {
+        const size_t n = std::fread(buf.data(), 1, buf.size(), f);
+        if (n > 0) {
+            if (out.size() + n > maxBytes) {
+                std::fclose(f);
+                out.clear();
+                return false;
+            }
+            out.append(buf.data(), n);
+        }
+        if (n < buf.size()) {
+            const bool err = (std::ferror(f) != 0);
+            std::fclose(f);
+            return !err;
+        }
+    }
+}
+
+bool writeFileAtomicBytes(const std::string& path, const void* data, size_t len) {
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(), ec);
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool writeOk = (len == 0) || (std::fwrite(data, 1, len, f) == len);
+    const bool flushOk = (std::fflush(f) == 0);
+    const bool closeOk = (std::fclose(f) == 0);
+    if (!writeOk || !flushOk || !closeOk) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    fs::remove(path, ec);
+    ec.clear();
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool verifyNroFileMagic(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    NroStart start{};
+    NroHeader hdr{};
+    const bool ok = (std::fread(&start, 1, sizeof(start), f) == sizeof(start)) &&
+                    (std::fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr)) &&
+                    (hdr.magic == NROHEADER_MAGIC) &&
+                    (hdr.size >= sizeof(NroStart) + sizeof(NroHeader));
+    std::fclose(f);
+    return ok;
+}
+
+std::string yyStr(yyjson_val* obj, const char* key) {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!v || !yyjson_is_str(v)) return {};
+    const char* s = yyjson_get_str(v);
+    return s ? std::string(s, yyjson_get_len(v)) : std::string{};
+}
+
+uint64_t yyU64(yyjson_val* obj, const char* key) {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!v) return 0;
+    if (yyjson_is_uint(v)) return yyjson_get_uint(v);
+    if (yyjson_is_sint(v)) {
+        const int64_t n = yyjson_get_sint(v);
+        return n > 0 ? static_cast<uint64_t>(n) : 0ULL;
+    }
+    return 0;
+}
+
+size_t curlWriteStringCb(void* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* s = static_cast<std::string*>(userdata);
+    const size_t n = size * nmemb;
+    if (s->size() + n > kMaxRepoJsonBytes) return 0;
+    s->append(static_cast<const char*>(ptr), n);
+    return n;
+}
+
+struct FileDlCtx {
+    FILE* file = nullptr;
+    uint64_t written = 0;
+    bool writeError = false;
+};
+
+size_t curlWriteFileCb(void* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* ctx = static_cast<FileDlCtx*>(userdata);
+    if (!ctx || !ctx->file) return 0;
+    const size_t n = size * nmemb;
+    if (ctx->written + n > kMaxZipBytes) {
+        ctx->writeError = true;
+        return 0;
+    }
+    const size_t w = std::fwrite(ptr, 1, n, ctx->file);
+    ctx->written += w;
+    if (w != n) {
+        ctx->writeError = true;
+        return 0;
+    }
+    return w;
+}
+
+struct CurlCancelProg {
+    const std::atomic<bool>* stop = nullptr;
+    const std::atomic<bool>* cancel = nullptr;
+    std::atomic<float>* progress = nullptr;
+    std::atomic<uint64_t>* revision = nullptr;
+    float basePct = 0.f;
+    float spanPct = 0.f;
+    int lastWholePct = -1;
+};
+
+int curlXferCb(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
+    auto* p = static_cast<CurlCancelProg*>(clientp);
+    if (!p) return 0;
+    if ((p->stop && p->stop->load(std::memory_order_relaxed)) ||
+        (p->cancel && p->cancel->load(std::memory_order_relaxed))) {
+        return 1;
+    }
+    if (p->progress && p->spanPct > 0.f && dltotal > 0 && dlnow >= 0) {
+        const float frac = std::clamp(static_cast<float>(dlnow) / static_cast<float>(dltotal), 0.f, 1.f);
+        const float pct = p->basePct + frac * p->spanPct;
+        const int whole = static_cast<int>(pct);
+        if (whole != p->lastWholePct) {
+            p->lastWholePct = whole;
+            p->progress->store(pct, std::memory_order_relaxed);
+            if (p->revision) p->revision->fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return 0;
+}
+
+std::string urlEncodeSegment(const std::string& raw) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+bool HbUpdaterService::isProtectedApp(const std::string& pkgName, const std::string& path) {
+    const std::string lp = toLowerAscii(trimAscii(pkgName));
+    const std::string lpath = toLowerAscii(normalizeRelSdPath(path));
+    const std::string lfile = toLowerAscii(fs::path(lpath).filename().string());
+
+    auto matches = [](const std::string& s) {
+        return s == "chrysalisnx" || s == "chrysalis-nx" ||
+               s == "chrysalismanager" || s == "chrysalis-manager" ||
+               s == "hbmenu" || s == "hbmenu.nro" ||
+               s == "chainloader" || s == "chainloader.nro";
+    };
+
+    if (matches(lp) || matches(lfile)) return true;
+    if (lpath.find("chrysalisnx") != std::string::npos) return true;
+    if (lpath.find("chrysalismanager") != std::string::npos) return true;
+    if (lpath == "hbmenu.nro" || lpath == "switch/hbmenu.nro") return true;
+    if (lpath == "chainloader.nro" || lpath == "switch/chainloader.nro") return true;
+    return false;
+}
+
+int HbUpdaterService::compareVersions(const std::string& a, const std::string& b) {
+    std::vector<int> na, nb;
+    if (!parseNumericParts(a, na) || !parseNumericParts(b, nb)) {
+        return 0;
+    }
+    const size_t n = std::max(na.size(), nb.size());
+    for (size_t i = 0; i < n; ++i) {
+        const int va = (i < na.size()) ? na[i] : 0;
+        const int vb = (i < nb.size()) ? nb[i] : 0;
+        if (va != vb) return (va < vb) ? -1 : 1;
+    }
+    return 0;
+}
+
+void HbUpdaterService::initialize() {
+    shutdown();
+    m_stop.store(false);
+    m_cancel.store(false);
+    m_busy.store(false);
+    m_progress.store(0.f);
+    m_worker = std::thread(&HbUpdaterService::workerLoop, this);
+}
+
+void HbUpdaterService::shutdown() {
+    m_stop.store(true);
+    m_cancel.store(true);
+    m_cv.notify_all();
+    if (m_worker.joinable()) m_worker.join();
+    m_busy.store(false);
+}
+
+void HbUpdaterService::checkForUpdates(bool forceRefresh) {
+    if (!m_worker.joinable()) initialize();
+    m_cancel.store(false);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_jobs.push_back({Job::Kind::Check, forceRefresh, {}});
+    }
+    m_cv.notify_one();
+}
+
+void HbUpdaterService::updatePackage(const std::string& pkgName) {
+    if (pkgName.empty()) return;
+    if (!m_worker.joinable()) initialize();
+    m_cancel.store(false);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_jobs.push_back({Job::Kind::UpdateOne, false, pkgName});
+    }
+    m_cv.notify_one();
+}
+
+void HbUpdaterService::updateAll() {
+    if (!m_worker.joinable()) initialize();
+    m_cancel.store(false);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_jobs.push_back({Job::Kind::UpdateAll, false, {}});
+    }
+    m_cv.notify_one();
+}
+
+void HbUpdaterService::cancel() {
+    m_cancel.store(true);
+    std::lock_guard<std::mutex> lk(m_mutex);
+    m_jobs.clear();
+}
+
+int HbUpdaterService::availableUpdateCount() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    int n = 0;
+    for (const auto& p : m_packages) {
+        if (p.updateAvailable && !p.isProtected) ++n;
+    }
+    return n;
+}
+
+std::vector<HbPackageInfo> HbUpdaterService::packages() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return m_packages;
+}
+
+std::string HbUpdaterService::statusText() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return m_statusText;
+}
+
+std::string HbUpdaterService::lastError() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return m_lastError;
+}
+
+void HbUpdaterService::setProgress(float pct, const std::string& status) {
+    m_progress.store(std::clamp(pct, 0.f, 100.f), std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_statusText = status;
+    }
+    m_revision.fetch_add(1, std::memory_order_relaxed);
+}
+
+void HbUpdaterService::setError(const std::string& err) {
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_lastError = err;
+        if (!err.empty()) m_statusText = err;
+    }
+    m_revision.fetch_add(1, std::memory_order_relaxed);
+}
+
+void HbUpdaterService::workerLoop() {
+    moveToWorkerCores();
+
+    while (!m_stop.load()) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lk(m_mutex);
+            m_cv.wait(lk, [&] { return m_stop.load() || !m_jobs.empty(); });
+            if (m_stop.load()) break;
+            job = std::move(m_jobs.front());
+            m_jobs.pop_front();
+        }
+
+        m_cancel.store(false);
+        m_busy.store(true, std::memory_order_relaxed);
+        setError("");
+
+        switch (job.kind) {
+            case Job::Kind::Check:
+                runCheck(job.forceRefresh);
+                break;
+            case Job::Kind::UpdateOne:
+                runUpdateSingle(job.pkgName, 0.f, 100.f);
+                break;
+            case Job::Kind::UpdateAll:
+                runUpdateAll();
+                break;
+        }
+
+        m_busy.store(false, std::memory_order_relaxed);
+        m_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, std::string& outErr) {
+    outJson.clear();
+    outErr.clear();
+
+    const uint64_t nowUtc = cocoon::clock::nowUtcSec();
+    if (!forceRefresh) {
+        std::string metaStr;
+        if (readFileString(kCacheMetaPath, metaStr, 128)) {
+            uint64_t cachedUtc = 0;
+            try {
+                cachedUtc = std::stoull(trimAscii(metaStr));
+            } catch (...) {
+                cachedUtc = 0;
+            }
+            if (cachedUtc > 0 && nowUtc >= cachedUtc && (nowUtc - cachedUtc) < kCacheTtlSec) {
+                if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) && !outJson.empty()) {
+                    setProgress(40.f, "Loaded HB App Store catalog from cache");
+                    return true;
+                }
+            }
+        }
+    }
+
+    auto tryUrl = [&](const char* url) -> bool {
+        if (m_stop.load() || m_cancel.load()) return false;
+        outJson.clear();
+        CURL* curl = curl_easy_init();
+        if (!curl) {
+            outErr = "HTTP client initialization failed.";
+            return false;
+        }
+
+        CurlCancelProg prog{&m_stop, &m_cancel, &m_progress, &m_revision, 5.f, 45.f, -1};
+        curl_easy_setopt(curl, CURLOPT_URL, url);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChrysalisNX/2.0");
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStringCb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outJson);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+        curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 35L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &prog);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlXferCb);
+
+        CURLcode rc = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&]() { outJson.clear(); });
+        long code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        curl_easy_cleanup(curl);
+
+        if (m_stop.load() || m_cancel.load()) {
+            outErr = "Cancelled.";
+            return false;
+        }
+        if (rc != CURLE_OK) {
+            outErr = (rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT)
+                   ? "No internet connection."
+                   : (std::string("Catalog download error (") + std::to_string(static_cast<int>(rc)) + ").");
+            return false;
+        }
+        if (code < 200 || code >= 300 || outJson.size() < 32) {
+            outErr = "HB App Store returned HTTP " + std::to_string(code) + ".";
+            return false;
+        }
+        return true;
+    };
+
+    setProgress(5.f, "Fetching HB App Store catalog...");
+    bool ok = tryUrl(kRepoUrl);
+    if (!ok && !m_stop.load() && !m_cancel.load()) {
+        ok = tryUrl(kRepoMirrorUrl);
+    }
+
+    if (ok) {
+        if (writeFileAtomicBytes(kCacheJsonPath, outJson.data(), outJson.size())) {
+            const std::string meta = std::to_string(nowUtc) + "\n";
+            writeFileAtomicBytes(kCacheMetaPath, meta.data(), meta.size());
+            switchu::commitSdCard("hb_repo_cache");
+        }
+        return true;
+    }
+
+    // Fallback to stale disk cache if offline
+    if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) && !outJson.empty()) {
+        outErr.clear();
+        setProgress(45.f, "Using cached HB App Store catalog (offline)");
+        return true;
+    }
+    return false;
+}
+
+void HbUpdaterService::runCheck(bool forceRefresh) {
+    setProgress(2.f, "Scanning installed homebrew...");
+    const auto installed = scanInstalledNros();
+    const auto getRecords = scanAppstoreGetRecords();
+
+    if (m_stop.load() || m_cancel.load()) {
+        setProgress(0.f, "Cancelled");
+        return;
+    }
+
+    std::string rawJson, err;
+    if (!fetchRepoJson(forceRefresh, rawJson, err)) {
+        setError(err.empty() ? "Could not fetch HB App Store catalog." : err);
+        return;
+    }
+
+    if (m_stop.load() || m_cancel.load()) {
+        setProgress(0.f, "Cancelled");
+        return;
+    }
+
+    setProgress(60.f, "Matching installed apps...");
+
+    // Build fast lookup tables for installed NROs
+    std::unordered_map<std::string, size_t> byRelPath;
+    std::unordered_map<std::string, std::vector<size_t>> byFilename;
+    for (size_t i = 0; i < installed.size(); ++i) {
+        byRelPath[installed[i].relPathLower] = i;
+        byFilename[installed[i].filenameLower].push_back(i);
+    }
+
+    yyjson_doc* doc = yyjson_read(rawJson.data(), rawJson.size(), 0);
+    if (!doc) {
+        setError("Failed to parse HB App Store catalog.");
+        return;
+    }
+
+    std::vector<HbPackageInfo> matched;
+    std::unordered_set<size_t> claimedInstalled;
+
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* pkgs = root ? yyjson_obj_get(root, "packages") : nullptr;
+    if (pkgs && yyjson_is_arr(pkgs)) {
+        size_t idx = 0, max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(pkgs, idx, max, item) {
+            if (m_stop.load() || m_cancel.load()) break;
+            if (!yyjson_is_obj(item)) continue;
+
+            const std::string pkgName = trimAscii(yyStr(item, "name"));
+            if (pkgName.empty()) continue;
+
+            const std::string binRel = normalizeRelSdPath(yyStr(item, "binary"));
+            const std::string binRelLow = toLowerAscii(binRel);
+            const std::string pkgLow = toLowerAscii(pkgName);
+
+            // Match strategy:
+            // 1) Exact relative binary path match
+            // 2) .get/packages/<pkg>/info.json binary match
+            // 3) Filename + NACP title (or unambiguous stem) fallback
+            int foundIdx = -1;
+            if (!binRelLow.empty()) {
+                auto it = byRelPath.find(binRelLow);
+                if (it != byRelPath.end()) foundIdx = static_cast<int>(it->second);
+            }
+
+            const GetPkgRecord* getRec = nullptr;
+            if (auto git = getRecords.find(pkgLow); git != getRecords.end()) {
+                getRec = &git->second;
+                if (foundIdx < 0 && !getRec->binaryRelLower.empty()) {
+                    auto it = byRelPath.find(getRec->binaryRelLower);
+                    if (it != byRelPath.end()) foundIdx = static_cast<int>(it->second);
+                }
+            }
+
+            if (foundIdx < 0 && !binRelLow.empty() && endsWithCI(binRelLow, ".nro")) {
+                const std::string wantFile = toLowerAscii(fs::path(binRelLow).filename().string());
+                const std::string repoTitleLow = toLowerAscii(trimAscii(yyStr(item, "title")));
+                auto fit = byFilename.find(wantFile);
+                if (fit != byFilename.end()) {
+                    if (fit->second.size() == 1) {
+                        const auto& cand = installed[fit->second[0]];
+                        const std::string candTitleLow = toLowerAscii(trimAscii(cand.nacpTitle));
+                        if (getRec != nullptr ||
+                            (!repoTitleLow.empty() && (candTitleLow == repoTitleLow || cand.stemLower == pkgLow))) {
+                            foundIdx = static_cast<int>(fit->second[0]);
+                        }
+                    } else if (!repoTitleLow.empty()) {
+                        for (size_t ci : fit->second) {
+                            if (toLowerAscii(trimAscii(installed[ci].nacpTitle)) == repoTitleLow) {
+                                foundIdx = static_cast<int>(ci);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (foundIdx < 0) continue;
+            if (!claimedInstalled.insert(static_cast<size_t>(foundIdx)).second) continue;
+
+            const auto& nro = installed[static_cast<size_t>(foundIdx)];
+
+            HbPackageInfo info;
+            info.pkgName = pkgName;
+            info.title = trimAscii(yyStr(item, "title"));
+            if (info.title.empty()) info.title = nro.nacpTitle.empty() ? pkgName : nro.nacpTitle;
+            info.author = trimAscii(yyStr(item, "author"));
+            info.category = trimAscii(yyStr(item, "category"));
+            info.description = trimAscii(yyStr(item, "description"));
+            info.changelog = trimAscii(yyStr(item, "changelog"));
+            info.updated = trimAscii(yyStr(item, "updated"));
+            info.repoBinary = binRel;
+            info.installedPath = nro.fullPath;
+            info.remoteVersion = trimAscii(yyStr(item, "version"));
+            info.filesizeKb = yyU64(item, "filesize");
+            info.isProtected = isProtectedApp(info.pkgName, info.installedPath);
+
+            // Prefer .get/packages/<pkg>/info.json version when present, falling back to NACP display_version
+            const std::string getVer = getRec ? getRec->version : std::string{};
+            info.installedVersion = !getVer.empty() ? getVer : nro.nacpVersion;
+
+            if (!info.isProtected && !info.remoteVersion.empty()) {
+                const std::string normGet = toLowerAscii(stripLeadingV(getVer));
+                const std::string normRem = toLowerAscii(stripLeadingV(info.remoteVersion));
+                const std::string normInst = toLowerAscii(stripLeadingV(info.installedVersion));
+
+                if (!normGet.empty() && normGet == normRem) {
+                    info.updateAvailable = false;
+                } else if (normInst.empty() || normInst == "nro") {
+                    info.updateAvailable = true;
+                } else {
+                    const int cmp = compareVersions(info.installedVersion, info.remoteVersion);
+                    if (cmp < 0) {
+                        info.updateAvailable = true;
+                    } else if (cmp > 0) {
+                        info.updateAvailable = false; // Anti-downgrade guard
+                    } else {
+                        // Incomparable or equal numeric prefix: only flag update when .get version explicitly differs
+                        info.updateAvailable = (!normGet.empty() && normGet != normRem);
+                    }
+                }
+            }
+
+            matched.push_back(std::move(info));
+        }
+    }
+
+    yyjson_doc_free(doc);
+
+    std::sort(matched.begin(), matched.end(), [](const HbPackageInfo& a, const HbPackageInfo& b) {
+        const bool aUpd = a.updateAvailable && !a.isProtected;
+        const bool bUpd = b.updateAvailable && !b.isProtected;
+        if (aUpd != bUpd) return aUpd && !bUpd;
+        if (a.isProtected != b.isProtected) return !a.isProtected && b.isProtected;
+        return toLowerAscii(a.title) < toLowerAscii(b.title);
+    });
+
+    int updCount = 0;
+    for (const auto& m : matched) {
+        if (m.updateAvailable && !m.isProtected) ++updCount;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_packages = std::move(matched);
+    }
+    m_hasChecked.store(true, std::memory_order_relaxed);
+
+    const std::string doneMsg = (updCount > 0)
+        ? (std::to_string(updCount) + (updCount == 1 ? " homebrew update available" : " homebrew updates available"))
+        : "All matched homebrew apps are up to date";
+    setProgress(100.f, doneMsg);
+}
+
+bool HbUpdaterService::downloadZip(const std::string& pkgName, const std::string& dstPath,
+                                   float progStart, float progSpan, std::string& outErr) {
+    outErr.clear();
+
+    // Check SD free space (>= 32 MiB headroom)
+    struct statvfs st{};
+    if (statvfs("sdmc:/", &st) == 0) {
+        const uint64_t freeBytes = static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_frsize);
+        if (freeBytes < 32ULL * 1024ULL * 1024ULL) {
+            outErr = "Not enough free space on microSD.";
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    fs::create_directories(fs::path(dstPath).parent_path(), ec);
+
+    const std::string slugEnc = urlEncodeSegment(pkgName);
+    const std::string urls[2] = {
+        std::string(kZipBaseUrl) + slugEnc + ".zip",
+        std::string(kZipMirrorBaseUrl) + slugEnc + ".zip"
+    };
+
+    for (const std::string& url : urls) {
+        if (m_stop.load() || m_cancel.load()) {
+            outErr = "Download cancelled.";
+            return false;
+        }
+
+        fs::remove(dstPath, ec);
+        FILE* fp = std::fopen(dstPath.c_str(), "wb");
+        if (!fp) {
+            outErr = "Failed to open temporary download file on SD.";
+            return false;
+        }
+        std::vector<char> ioBuf(64 * 1024);
+        std::setvbuf(fp, ioBuf.data(), _IOFBF, ioBuf.size());
+
+        FileDlCtx wctx{fp, 0, false};
+        CurlCancelProg pctx{&m_stop, &m_cancel, &m_progress, &m_revision, progStart, progSpan, -1};
+
+        CURL* curl = curl_easy_init();
+        if (!curl) {
+            std::fclose(fp);
+            fs::remove(dstPath, ec);
+            outErr = "HTTP client init failed.";
+            return false;
+        }
+
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChrysalisNX/2.0");
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteFileCb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+        curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 512L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 25L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 300L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &pctx);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlXferCb);
+
+        auto resetFile = [&]() {
+            if (wctx.file) {
+                std::rewind(wctx.file);
+                wctx.written = 0;
+                wctx.writeError = false;
+            }
+        };
+
+        CURLcode rc = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, resetFile);
+        long code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        curl_easy_cleanup(curl);
+
+        const bool flushOk = (std::fflush(fp) == 0);
+        const bool closeOk = (std::fclose(fp) == 0);
+
+        if (m_stop.load() || m_cancel.load()) {
+            fs::remove(dstPath, ec);
+            outErr = "Download cancelled.";
+            return false;
+        }
+
+        if (rc == CURLE_OK && code >= 200 && code < 300 && !wctx.writeError && flushOk && closeOk && wctx.written > 64) {
+            return true;
+        }
+
+        fs::remove(dstPath, ec);
+        if (wctx.writeError || !flushOk || !closeOk) {
+            outErr = "microSD write error while downloading.";
+            return false;
+        }
+        outErr = (rc != CURLE_OK)
+               ? (std::string("Download failed (") + std::to_string(static_cast<int>(rc)) + ").")
+               : ("Package download HTTP " + std::to_string(code) + ".");
+    }
+    return false;
+}
+
+bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const HbPackageInfo& pkg,
+                                             float progStart, float progSpan, std::string& outErr) {
+    outErr.clear();
+    unzFile uf = unzOpen64(zipPath.c_str());
+    if (!uf) {
+        outErr = "Invalid or corrupt ZIP archive.";
+        return false;
+    }
+
+    if (unzGoToFirstFile(uf) != UNZ_OK) {
+        unzClose(uf);
+        outErr = "Empty ZIP archive.";
+        return false;
+    }
+
+    struct PlannedEntry {
+        std::string relPath;
+        bool isNro = false;
+    };
+    std::vector<PlannedEntry> plan;
+    int nroCount = 0;
+
+    // Pass 1: Strict safety validation before writing a single byte to SD.
+    do {
+        unz_file_info64 fi{};
+        char nameBuf[512]{};
+        if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
+            unzClose(uf);
+            outErr = "Corrupt ZIP directory entry.";
+            return false;
+        }
+        std::string norm;
+        if (!isSafeZipRelPath(nameBuf, norm)) {
+            unzClose(uf);
+            outErr = "Refused unsafe path inside ZIP archive.";
+            return false;
+        }
+        if (norm.back() == '/') continue; // Directory entry
+        if (isRootAppStoreMetadata(norm)) continue;
+
+        if (!isSafeExtractDestination(norm)) {
+            unzClose(uf);
+            outErr = "Refused protected destination inside ZIP: " + norm;
+            return false;
+        }
+
+        const bool isNro = endsWithCI(norm, ".nro");
+        if (isNro) {
+            ++nroCount;
+            // Verify NRO0 magic at offset 0x10 inside the archive before touching SD!
+            if (fi.uncompressed_size < sizeof(NroStart) + sizeof(NroHeader)) {
+                unzClose(uf);
+                outErr = "Invalid NRO payload (too small).";
+                return false;
+            }
+            if (unzOpenCurrentFile(uf) != UNZ_OK) {
+                unzClose(uf);
+                outErr = "Failed to inspect NRO inside ZIP.";
+                return false;
+            }
+            uint8_t head[sizeof(NroStart) + sizeof(NroHeader)]{};
+            size_t got = 0;
+            while (got < sizeof(head)) {
+                const int r = unzReadCurrentFile(uf, head + got, static_cast<unsigned>(sizeof(head) - got));
+                if (r <= 0) break;
+                got += static_cast<size_t>(r);
+            }
+            unzCloseCurrentFile(uf);
+            if (got < sizeof(head)) {
+                unzClose(uf);
+                outErr = "Truncated NRO header inside ZIP.";
+                return false;
+            }
+            NroHeader nroHdr{};
+            std::memcpy(&nroHdr, head + sizeof(NroStart), sizeof(nroHdr));
+            if (nroHdr.magic != NROHEADER_MAGIC) {
+                unzClose(uf);
+                outErr = "Invalid NRO0 magic header in archive.";
+                return false;
+            }
+        }
+
+        plan.push_back({std::move(norm), isNro});
+    } while (unzGoToNextFile(uf) == UNZ_OK);
+
+    if (plan.empty() || nroCount == 0) {
+        unzClose(uf);
+        outErr = "Package ZIP does not contain a valid .nro application.";
+        return false;
+    }
+
+    // If this is a single-NRO package and user has it installed at a custom /switch/... path,
+    // update their actual installed .nro in-place rather than creating a duplicate!
+    const bool singleNroInPlace = (plan.size() == 1 && plan[0].isNro &&
+                                   startsWithCI(pkg.installedPath, "sdmc:/switch/") &&
+                                   endsWithCI(pkg.installedPath, ".nro") &&
+                                   !isProtectedApp(pkg.pkgName, pkg.installedPath));
+
+    // Pass 2: Atomic per-file extraction (.new -> verify CRC32 & NRO0 -> rename)
+    if (unzGoToFirstFile(uf) != UNZ_OK) {
+        unzClose(uf);
+        outErr = "Failed to rewind ZIP archive.";
+        return false;
+    }
+
+    std::vector<uint8_t> buf(64 * 1024);
+    size_t doneCount = 0;
+    bool allOk = true;
+
+    do {
+        if (m_stop.load() || m_cancel.load()) {
+            allOk = false;
+            outErr = "Update cancelled.";
+            break;
+        }
+        unz_file_info64 fi{};
+        char nameBuf[512]{};
+        if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
+            allOk = false;
+            outErr = "ZIP entry read error.";
+            break;
+        }
+        std::string norm;
+        if (!isSafeZipRelPath(nameBuf, norm) || norm.back() == '/' || isRootAppStoreMetadata(norm)) {
+            continue;
+        }
+
+        const bool isNro = endsWithCI(norm, ".nro");
+        const std::string dstPath = singleNroInPlace ? pkg.installedPath : ("sdmc:/" + norm);
+        const std::string newPath = dstPath + ".new";
+
+        std::error_code ec;
+        fs::create_directories(fs::path(dstPath).parent_path(), ec);
+
+        if (unzOpenCurrentFile(uf) != UNZ_OK) {
+            allOk = false;
+            outErr = "Failed to open ZIP entry.";
+            break;
+        }
+
+        FILE* out = std::fopen(newPath.c_str(), "wb");
+        if (!out) {
+            unzCloseCurrentFile(uf);
+            allOk = false;
+            outErr = "Failed to create .new staging file on SD.";
+            break;
+        }
+
+        bool fileOk = true;
+        while (true) {
+            if (m_stop.load() || m_cancel.load()) {
+                fileOk = false;
+                outErr = "Update cancelled.";
+                break;
+            }
+            const int n = unzReadCurrentFile(uf, buf.data(), static_cast<unsigned>(buf.size()));
+            if (n < 0) {
+                fileOk = false;
+                outErr = "ZIP decompression failed.";
+                break;
+            }
+            if (n == 0) break;
+            if (std::fwrite(buf.data(), 1, static_cast<size_t>(n), out) != static_cast<size_t>(n)) {
+                fileOk = false;
+                outErr = "microSD write failed during extraction.";
+                break;
+            }
+        }
+
+        const bool flushOk = (std::fflush(out) == 0);
+        const bool closeOk = (std::fclose(out) == 0);
+        const int crcRes = unzCloseCurrentFile(uf);
+
+        if (!fileOk || !flushOk || !closeOk || crcRes != UNZ_OK) {
+            fs::remove(newPath, ec);
+            allOk = false;
+            if (outErr.empty()) {
+                outErr = (crcRes != UNZ_OK) ? "ZIP CRC32 verification failed." : "SD write failed.";
+            }
+            break;
+        }
+
+        if (isNro && !verifyNroFileMagic(newPath)) {
+            fs::remove(newPath, ec);
+            allOk = false;
+            outErr = "Extracted NRO failed NRO0 verification.";
+            break;
+        }
+
+        fs::remove(dstPath, ec);
+        ec.clear();
+        fs::rename(newPath, dstPath, ec);
+        if (ec) {
+            fs::remove(newPath, ec);
+            allOk = false;
+            outErr = "Failed to replace " + fs::path(dstPath).filename().string();
+            break;
+        }
+
+        ++doneCount;
+        const float frac = static_cast<float>(doneCount) / static_cast<float>(std::max<size_t>(1, plan.size()));
+        setProgress(progStart + frac * progSpan, "Installing " + pkg.title + "...");
+    } while (unzGoToNextFile(uf) == UNZ_OK);
+
+    unzClose(uf);
+    return allOk;
+}
+
+bool HbUpdaterService::writePackageInfoMarker(const HbPackageInfo& pkg) const {
+    const fs::path pkgDir = fs::path("sdmc:/switch/appstore/.get/packages") / pkg.pkgName;
+    const fs::path infoPath = pkgDir / "info.json";
+
+    nlohmann::json j = nlohmann::json::object();
+    std::error_code ec;
+    if (fs::is_regular_file(infoPath, ec) && !ec) {
+        std::ifstream in(infoPath);
+        if (in.is_open()) {
+            try {
+                nlohmann::json existing;
+                in >> existing;
+                if (existing.is_object()) j = std::move(existing);
+            } catch (...) {}
+        }
+    }
+
+    j["title"] = pkg.title;
+    j["author"] = pkg.author;
+    j["category"] = pkg.category;
+    j["version"] = pkg.remoteVersion;
+    j["description"] = pkg.description;
+    j["changelog"] = pkg.changelog;
+    j["updated"] = pkg.updated;
+    if (!pkg.repoBinary.empty()) {
+        j["binary"] = "/" + pkg.repoBinary;
+    }
+
+    std::string serialized;
+    try {
+        serialized = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+    } catch (...) {
+        return false;
+    }
+    return writeFileAtomicBytes(infoPath.string(), serialized.data(), serialized.size());
+}
+
+bool HbUpdaterService::runUpdateSingle(const std::string& pkgName, float progStart, float progSpan) {
+    HbPackageInfo target;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        for (const auto& p : m_packages) {
+            if (p.pkgName == pkgName) {
+                target = p;
+                found = true;
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        setError("Homebrew package not found: " + pkgName);
+        return false;
+    }
+    if (target.isProtected || isProtectedApp(target.pkgName, target.installedPath)) {
+        setError(target.title + " is a protected system app.");
+        return false;
+    }
+
+    const std::string zipPart = "sdmc:/switch/ChrysalisNX/cache/hb_upd_" + target.pkgName + ".zip.part";
+    std::string err;
+
+    setProgress(progStart, "Downloading " + target.title + "...");
+    if (!downloadZip(target.pkgName, zipPart, progStart, progSpan * 0.70f, err)) {
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            for (auto& p : m_packages) {
+                if (p.pkgName == target.pkgName) {
+                    p.lastError = err;
+                    break;
+                }
+            }
+        }
+        setError(err);
+        return false;
+    }
+
+    setProgress(progStart + progSpan * 0.72f, "Verifying " + target.title + "...");
+    const bool ok = validateAndExtractZip(zipPart, target, progStart + progSpan * 0.72f, progSpan * 0.25f, err);
+    std::error_code ec;
+    fs::remove(zipPart, ec);
+
+    if (!ok) {
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            for (auto& p : m_packages) {
+                if (p.pkgName == target.pkgName) {
+                    p.lastError = err;
+                    break;
+                }
+            }
+        }
+        setError(err);
+        return false;
+    }
+
+    writePackageInfoMarker(target);
+    switchu::commitSdCard("hb_updater_install");
+
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        for (auto& p : m_packages) {
+            if (p.pkgName == target.pkgName) {
+                p.installedVersion = p.remoteVersion;
+                p.updateAvailable = false;
+                p.updatedThisSession = true;
+                p.lastError.clear();
+                break;
+            }
+        }
+    }
+    setProgress(progStart + progSpan, "Updated " + target.title + " to " + target.remoteVersion);
+    return true;
+}
+
+void HbUpdaterService::runUpdateAll() {
+    std::vector<std::string> targets;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        for (const auto& p : m_packages) {
+            if (p.updateAvailable && !p.isProtected) {
+                targets.push_back(p.pkgName);
+            }
+        }
+    }
+
+    if (targets.empty()) {
+        setProgress(100.f, "No homebrew updates available");
+        return;
+    }
+
+    const float slice = 100.f / static_cast<float>(targets.size());
+    int succeeded = 0;
+    int failed = 0;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (m_stop.load() || m_cancel.load()) {
+            setProgress(static_cast<float>(i) * slice, "Update All cancelled");
+            return;
+        }
+        if (runUpdateSingle(targets[i], static_cast<float>(i) * slice, slice)) {
+            ++succeeded;
+        } else {
+            ++failed;
+        }
+    }
+
+    if (failed == 0) {
+        setProgress(100.f, "Updated " + std::to_string(succeeded) +
+                           (succeeded == 1 ? " app successfully" : " apps successfully"));
+    } else {
+        setProgress(100.f, "Updated " + std::to_string(succeeded) + ", failed " + std::to_string(failed));
+    }
+}
+
+} // namespace cocoon

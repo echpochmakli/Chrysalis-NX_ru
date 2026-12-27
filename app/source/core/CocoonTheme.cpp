@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 
@@ -27,6 +28,7 @@ CocoonPalette CocoonTheme::builtinPalette(VisualMode mode) {
     CocoonPalette p{};
     p.accentMint     = nxui::Color(0x28E09EFFu);
     p.accentMintSoft = nxui::Color(0x28E09E58u);
+    p.focusRing      = p.accentMint;
     p.badgeTrophy    = nxui::Color(0xF69238FFu);
     p.badgeTime      = nxui::Color(0x5AA8F8FFu);
     p.badgeSessions  = nxui::Color(0x5556E8FFu);
@@ -53,6 +55,8 @@ CocoonPalette CocoonTheme::builtinPalette(VisualMode mode) {
         p.textMuted         = nxui::Color(0x7B8394FFu);
         p.btnBadgeBg        = nxui::Color(0x3B404CFFu);
         p.btnBadgeText      = nxui::Color(0xE8ECF4FFu);
+        p.glow              = p.accentMint.withAlpha(0.42f);
+        p.specularTop       = nxui::Color(0xFFFFFF2Au);
     } else if (mode == VisualMode::FrostedGlass) {
         p.isDark            = true;
         p.useLiquidGlass    = true;
@@ -74,28 +78,84 @@ CocoonPalette CocoonTheme::builtinPalette(VisualMode mode) {
         p.btnBadgeText      = nxui::Color(0xFFFFFFFFu);
         p.glassOpacity      = 0.78f;
         p.glassBlur         = 1.8f;
+        p.glow              = p.accentMint.withAlpha(0.45f);
+        p.specularTop       = nxui::Color(0xFFFFFF58u);
     } else {
-        // Cocoon 3 Light Mode (matches preview1.webp & hltbgameinfo.webp)
+        // Warm Wii U / Cocoon porcelain Light Mode (#F2F4F8 -> #E3E8F0)
         p.isDark            = false;
         p.useLiquidGlass    = false;
-        p.bgTop             = nxui::Color(0xEEF0F4FFu);
-        p.bgBottom          = nxui::Color(0xDFE3E9FFu);
-        p.surfacePill       = nxui::Color(0xFFFFFFF7u);
-        p.surfacePillBorder = nxui::Color(0x00000010u);
-        p.cardBg            = nxui::Color(0xFFFFFFFAu);
-        p.cardSubtle        = nxui::Color(0xECEFF4FFu);
-        p.cardDivider       = nxui::Color(0x00000014u);
+        p.bgTop             = nxui::Color(0xF2F4F8FFu);
+        p.bgBottom          = nxui::Color(0xE3E8F0FFu);
+        p.surfacePill       = nxui::Color(0xFBFCFEF6u);
+        p.surfacePillBorder = nxui::Color(0x16223816u);
+        p.cardBg            = nxui::Color(0xFCFDFEFAu);
+        p.cardSubtle        = nxui::Color(0xEAEEF5FFu);
+        p.cardDivider       = nxui::Color(0x16223814u);
         p.tileFrame         = nxui::Color(0xFFFFFFFFu);
-        p.tileShadow        = nxui::Color(0x141A2828u);
-        p.dockBg            = nxui::Color(0xFFFFFFF2u);
-        p.dockBorder        = nxui::Color(0x00000012u);
-        p.textPrimary       = nxui::Color(0x1B1F28FFu);
-        p.textSecondary     = nxui::Color(0x555E6EFFu);
-        p.textMuted         = nxui::Color(0x8891A2FFu);
-        p.btnBadgeBg        = nxui::Color(0x78808EFFu);
+        p.tileShadow        = nxui::Color(0x1620342Au);
+        p.dockBg            = nxui::Color(0xFAFDFEF2u);
+        p.dockBorder        = nxui::Color(0x16223816u);
+        p.textPrimary       = nxui::Color(0x1A202CFFu);
+        p.textSecondary     = nxui::Color(0x525C70FFu);
+        p.textMuted         = nxui::Color(0x838DA0FFu);
+        p.btnBadgeBg        = nxui::Color(0x747E90FFu);
         p.btnBadgeText      = nxui::Color(0xFFFFFFFFu);
+        p.glow              = p.accentMint.withAlpha(0.30f);
+        p.specularTop       = nxui::Color(0xFFFFFFB8u);
     }
     return p;
+}
+
+nxui::Color CocoonTheme::accentColorForPreset(int preset,
+                                              const nxui::Color* adaptiveAccent,
+                                              bool hasAdaptive) {
+    static const nxui::Color kCocoonMint(0x28E09EFFu);
+    switch (preset) {
+        case 0: return kCocoonMint;                    // Cocoon Mint (#28E09E)
+        case 1: return nxui::Color(0x1EB4F5FFu);       // Wii U Sky (#1EB4F5)
+        case 2: return nxui::Color(0x8B6CFFFFu);       // iiSU Violet (#8B6CFF)
+        case 3: return nxui::Color(0xFF5D6CFFu);       // Famicom Coral (#FF5D6C)
+        case 4: return nxui::Color(0xFF7AA8FFu);       // Sakura Peach (#FF7AA8)
+        case 5: {                                      // Adaptive Game Art
+            if (hasAdaptive && adaptiveAccent && adaptiveAccent->a > 0.01f) {
+                float h = 0.f, s = 0.f, l = 0.f;
+                adaptiveAccent->toHSL(h, s, l);
+                // Keep UI accent crisp & legible on both Light porcelain and Dark/Glass surfaces
+                if (s < 0.14f) {
+                    const float tint = std::clamp(s / 0.14f, 0.f, 1.f);
+                    const nxui::Color lifted = nxui::Color::fromHSL(h, std::max(s, 0.25f),
+                                                                    std::clamp(l, 0.48f, 0.62f), 1.f);
+                    return nxui::Color::lerp(kCocoonMint, lifted, tint * 0.55f);
+                }
+                const float clampedS = std::clamp(s, 0.48f, 0.90f);
+                const float clampedL = std::clamp(l, 0.46f, 0.64f);
+                return nxui::Color::fromHSL(h, clampedS, clampedL, 1.f);
+            }
+            return kCocoonMint;
+        }
+        default: return kCocoonMint;
+    }
+}
+
+void CocoonTheme::applyAccentColor(const nxui::Color& accent) {
+    const nxui::Color solid{
+        std::clamp(accent.r, 0.f, 1.f),
+        std::clamp(accent.g, 0.f, 1.f),
+        std::clamp(accent.b, 0.f, 1.f),
+        1.f
+    };
+    m_palette.accentMint     = solid;
+    m_palette.accentMintSoft = solid.withAlpha(0.35f);
+    m_palette.focusRing      = solid;
+    m_palette.glow           = solid.withAlpha(m_palette.isDark ? 0.42f : 0.30f);
+}
+
+void CocoonTheme::lerpAccentToward(const nxui::Color& target, float dt, float speed) {
+    if (dt <= 0.f) return;
+    const float clampedDt = std::min(dt, 0.1f);
+    const float alpha = 1.f - std::exp(-std::max(0.1f, speed) * clampedDt);
+    const nxui::Color blended = nxui::Color::lerp(m_palette.accentMint, target.withAlpha(1.f), alpha);
+    applyAccentColor(blended);
 }
 
 bool CocoonTheme::parseHexColor(const std::string& hex, nxui::Color& out) {
@@ -191,6 +251,7 @@ void CocoonTheme::apply(VisualMode mode, const std::string& packId,
     (void)gpu;
     (void)ren;
     m_palette = builtinPalette(mode);
+    m_hasPackAccent = false;
     m_activePackIdx = -1;
 
     for (size_t i = 0; i < m_packs.size(); ++i) {
@@ -213,12 +274,15 @@ void CocoonTheme::apply(VisualMode mode, const std::string& packId,
             try {
                 nlohmann::json j;
                 f >> j;
-                auto applyColor = [&](const char* key, nxui::Color& dst) {
+                auto applyColor = [&](const char* key, nxui::Color& dst) -> bool {
                     if (j.contains(key) && j[key].is_string())
-                        parseHexColor(j[key].get<std::string>(), dst);
+                        return parseHexColor(j[key].get<std::string>(), dst);
+                    return false;
                 };
-                applyColor("accent", m_palette.accentMint);
-                m_palette.accentMintSoft = m_palette.accentMint.withAlpha(0.35f);
+                if (applyColor("accent", m_palette.accentMint)) {
+                    m_hasPackAccent = true;
+                }
+                applyAccentColor(m_palette.accentMint);
                 applyColor("bg_top", m_palette.bgTop);
                 applyColor("bg_bottom", m_palette.bgBottom);
                 applyColor("surface_pill", m_palette.surfacePill);
@@ -235,6 +299,7 @@ void CocoonTheme::apply(VisualMode mode, const std::string& packId,
             } catch (...) {}
         }
     }
+    m_baseAccent = m_palette.accentMint;
 
     // Load or release custom theme wallpaper asynchronously (zero UI-thread SD hitch!)
     const std::string wantWall = pack ? pack->wallpaperPath : std::string{};

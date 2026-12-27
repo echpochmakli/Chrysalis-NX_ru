@@ -38,16 +38,56 @@ nxui::Color statusColor(const std::string& st, const CocoonPalette& pal) {
     return pal.textMuted;
 }
 
-// UTF-8 safe single-character initial (H5 fix: never slices multi-byte characters mid-codepoint!)
+// UTF-8 safe helpers (never slice multi-byte CJK/emoji/accented characters mid-codepoint!)
+bool isUtf8Continuation(unsigned char b) {
+    return (b & 0xC0u) == 0x80u;
+}
+
+size_t utf8SeqLen(unsigned char lead) {
+    if ((lead & 0x80u) == 0x00u) return 1;
+    if ((lead & 0xE0u) == 0xC0u) return 2;
+    if ((lead & 0xF0u) == 0xE0u) return 3;
+    if ((lead & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+void utf8PopLastCodepoint(std::string& s) {
+    while (!s.empty() && isUtf8Continuation(static_cast<unsigned char>(s.back()))) {
+        s.pop_back();
+    }
+    if (!s.empty()) s.pop_back();
+}
+
+size_t utf8AlignForward(const std::string& s, size_t idx) {
+    if (idx > s.size()) return s.size();
+    while (idx < s.size() && isUtf8Continuation(static_cast<unsigned char>(s[idx]))) {
+        ++idx;
+    }
+    return idx;
+}
+
+size_t utf8NextBoundary(const std::string& s, size_t idx) {
+    if (idx >= s.size()) return s.size();
+    size_t step = utf8SeqLen(static_cast<unsigned char>(s[idx]));
+    size_t next = std::min(s.size(), idx + step);
+    while (next < s.size() && isUtf8Continuation(static_cast<unsigned char>(s[next]))) {
+        ++next;
+    }
+    return next;
+}
+
 std::string utf8Initial(const std::string& s) {
-    if (s.empty()) return "?";
-    const unsigned char c = static_cast<unsigned char>(s[0]);
-    size_t len = 1;
-    if ((c & 0xE0u) == 0xC0u) len = 2;
-    else if ((c & 0xF0u) == 0xE0u) len = 3;
-    else if ((c & 0xF8u) == 0xF0u) len = 4;
-    if (len > s.size()) len = 1;
-    return s.substr(0, len);
+    size_t start = utf8AlignForward(s, 0);
+    if (start >= s.size()) return "?";
+    size_t len = utf8SeqLen(static_cast<unsigned char>(s[start]));
+    if (start + len > s.size()) return "?";
+    for (size_t i = 1; i < len; ++i) {
+        if (!isUtf8Continuation(static_cast<unsigned char>(s[start + i]))) {
+            len = 1;
+            break;
+        }
+    }
+    return s.substr(start, len);
 }
 
 // Native Cocoon On-Screen Keyboard layout (zero Horizon swkbdShow!)
@@ -728,19 +768,15 @@ void CocoonApp::handleKeyboardInput(const NavDirs& nav, float dt) {
             m_kbdSymbols = false;
             m_audio.play(SoundId::Tab);
         } else if (k == "SPACE") {
-            if (m_kbdText.size() < 4096) m_kbdText.push_back(' ');
+            if (m_kbdText.size() + 1 <= 4096) m_kbdText.push_back(' ');
             m_audio.play(SoundId::Move);
         } else if (k == "BACK") {
-            while (!m_kbdText.empty() &&
-                   (static_cast<unsigned char>(m_kbdText.back()) & 0xC0u) == 0x80u) {
-                m_kbdText.pop_back();
-            }
-            if (!m_kbdText.empty()) m_kbdText.pop_back();
+            utf8PopLastCodepoint(m_kbdText);
             m_audio.play(SoundId::Back);
         } else if (k == "SEND") {
             submitMessage();
         } else {
-            if (m_kbdText.size() < 4096) m_kbdText += k;
+            if (m_kbdText.size() + k.size() <= 4096) m_kbdText += k;
             if (m_kbdShift) m_kbdShift = false; // Auto-unshift after one capital letter!
             m_audio.play(SoundId::Move);
         }
@@ -758,16 +794,12 @@ void CocoonApp::handleKeyboardInput(const NavDirs& nav, float dt) {
         return;
     }
     if (in.isDown(nxui::Button::X)) {
-        while (!m_kbdText.empty() &&
-               (static_cast<unsigned char>(m_kbdText.back()) & 0xC0u) == 0x80u) {
-            m_kbdText.pop_back();
-        }
-        if (!m_kbdText.empty()) m_kbdText.pop_back();
+        utf8PopLastCodepoint(m_kbdText);
         m_audio.play(SoundId::Back);
         return;
     }
     if (in.isDown(nxui::Button::Y)) {
-        if (m_kbdText.size() < 4096) m_kbdText.push_back(' ');
+        if (m_kbdText.size() + 1 <= 4096) m_kbdText.push_back(' ');
         m_audio.play(SoundId::Move);
         return;
     }
@@ -857,11 +889,21 @@ void CocoonApp::renderKeyboardOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(inp, pal.cardDivider, 16.f, 1.2f);
 
     const bool blink = (static_cast<int>(m_time * 2.2f) % 2) == 0;
-    std::string shown = m_kbdText.empty() ? m_kbdPrompt : (m_kbdText + (blink ? "|" : ""));
+    const char* caret = blink ? "|" : "";
+    std::string shown = m_kbdText.empty() ? m_kbdPrompt : (m_kbdText + caret);
     if (!m_kbdText.empty() && m_fonts.body.measure(shown).x > inp.width - 32.f) {
-        // Keep rightmost tail visible while typing
-        size_t start = m_kbdText.size() > 54 ? m_kbdText.size() - 54 : 0;
-        shown = "..." + m_kbdText.substr(start) + (blink ? "|" : "");
+        // Keep rightmost UTF-8-aligned tail visible while typing (never splits multi-byte codepoints!)
+        const float maxW = inp.width - 32.f;
+        size_t start = m_kbdText.size() > 192
+            ? utf8AlignForward(m_kbdText, m_kbdText.size() - 192)
+            : 0;
+        shown = "..." + m_kbdText.substr(start) + caret;
+        while (start < m_kbdText.size() && m_fonts.body.measure(shown).x > maxW) {
+            const size_t next = utf8NextBoundary(m_kbdText, start);
+            if (next <= start) break;
+            start = next;
+            shown = "..." + m_kbdText.substr(start) + caret;
+        }
     }
     ren.drawText(draw::ellipsize(shown, m_fonts.body, inp.width - 28.f),
                  {inp.x + 16.f, inp.center().y - 10.f}, &m_fonts.body,

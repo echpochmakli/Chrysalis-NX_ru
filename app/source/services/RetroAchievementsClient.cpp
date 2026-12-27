@@ -76,6 +76,27 @@ bool strictNormMatch(const std::string& a, const std::string& b) {
     return false;
 }
 
+std::string toLowerTrim(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prevSp = true;
+    for (unsigned char c : raw) {
+        if (std::isspace(c)) {
+            if (!prevSp) { out.push_back(' '); prevSp = true; }
+        } else {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            prevSp = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+int64_t steadyNowSec() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 int parseIntField(const nlohmann::json& j, const char* key, int def = 0) {
     if (!j.contains(key)) return def;
     const auto& v = j[key];
@@ -95,6 +116,44 @@ std::string parseStrField(const nlohmann::json& j, const char* key) {
 }
 } // namespace
 
+int RetroAchievementsClient::consoleIdForSystem(const std::string& platformOrSlug) {
+    const std::string s = toLowerTrim(platformOrSlug);
+    if (s.empty()) return 0;
+
+    // Non-RetroAchievements platforms: NEVER attach retro achievements to Switch/Homebrew/Folders!
+    if (s == "switch" || s == "nintendo switch" || s == "homebrew" ||
+        s == "folder" || s == "custom folder") {
+        return -1;
+    }
+
+    // Exact RetroAchievements ConsoleIDs
+    if (s == "md" || s == "genesis" || s == "genesis / md" || s == "mega drive" ||
+        s == "genesis/mega drive" || s == "sega genesis") return 1;
+    if (s == "n64" || s == "nintendo 64") return 2;
+    if (s == "snes" || s == "sfc" || s == "super nintendo" ||
+        s == "snes/super famicom" || s == "super famicom") return 3;
+    if (s == "gb" || s == "game boy") return 4;
+    if (s == "gba" || s == "game boy adv" || s == "game boy advance") return 5;
+    if (s == "gbc" || s == "game boy color") return 6;
+    if (s == "nes" || s == "fc" || s == "famicom" || s == "nes/famicom") return 7;
+    if (s == "pce" || s == "pc engine" || s == "turbografx-16" || s == "pc engine/turbografx-16") return 8;
+    if (s == "sms" || s == "master system") return 11;
+    if (s == "ps1" || s == "psx" || s == "playstation") return 12;
+    if (s == "ngp" || s == "ngc" || s == "neo geo pocket") return 14;
+    if (s == "gg" || s == "game gear") return 15;
+    if (s == "gc" || s == "gamecube" || s == "nintendo gamecube") return 16;
+    if (s == "nds" || s == "ds" || s == "nintendo ds") return 18;
+    if (s == "wii" || s == "nintendo wii") return 19;
+    if (s == "ps2" || s == "playstation 2") return 21;
+    if (s == "dc" || s == "dreamcast") return 40;
+    if (s == "psp" || s == "playstation portable") return 41;
+    if (s == "ws" || s == "wsc" || s == "wonderswan") return 53;
+    if (s == "3ds" || s == "nintendo 3ds") return 62;
+    if (s == "dsi" || s == "nintendo dsi") return 78;
+
+    return 0;
+}
+
 void RetroAchievementsClient::initialize(const std::string& username, const std::string& apiKey) {
     {
         std::lock_guard<std::mutex> lk(m_mutex);
@@ -106,6 +165,9 @@ void RetroAchievementsClient::initialize(const std::string& username, const std:
         m_gameDetails.clear();
         m_gameDetailsOrder.clear();
         m_gameQueue.clear();
+        m_gameInFlight.clear();
+        m_gameFailedUntil.clear();
+        m_gameFailCount.clear();
         m_totalPoints.store(0);
         m_revision.fetch_add(1);
     }
@@ -129,6 +191,9 @@ void RetroAchievementsClient::shutdown() {
         m_badgeFailedUntil.clear();
         m_readyBadges.clear();
         m_gameQueue.clear();
+        m_gameInFlight.clear();
+        m_gameFailedUntil.clear();
+        m_gameFailCount.clear();
         m_gameDetails.clear();
         m_gameDetailsOrder.clear();
         m_matchCache.clear();
@@ -140,19 +205,37 @@ void RetroAchievementsClient::shutdown() {
 }
 
 void RetroAchievementsClient::refreshUserSummary() {
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_gameFailedUntil.clear();
+        m_gameFailCount.clear();
+    }
     m_wantSummary.store(true);
     m_cv.notify_one();
 }
 
+bool RetroAchievementsClient::enqueueGameDetailsLocked(int gameId) {
+    if (gameId <= 0) return false;
+    if (m_gameDetails.find(gameId) != m_gameDetails.end()) return false;
+    if (m_gameInFlight.find(gameId) != m_gameInFlight.end()) return false;
+    if (auto fit = m_gameFailedUntil.find(gameId); fit != m_gameFailedUntil.end()) {
+        if (steadyNowSec() < fit->second) return false;
+        m_gameFailedUntil.erase(fit);
+    }
+    if (std::find(m_gameQueue.begin(), m_gameQueue.end(), gameId) != m_gameQueue.end()) return false;
+    m_gameQueue.push_front(gameId);
+    if (m_gameQueue.size() > 32) m_gameQueue.pop_back();
+    return true;
+}
+
 void RetroAchievementsClient::requestGameDetails(int gameId) {
     if (gameId <= 0) return;
+    bool wake = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        if (m_gameDetails.find(gameId) != m_gameDetails.end()) return;
-        if (std::find(m_gameQueue.begin(), m_gameQueue.end(), gameId) == m_gameQueue.end())
-            m_gameQueue.push_front(gameId);
+        wake = enqueueGameDetailsLocked(gameId);
     }
-    m_cv.notify_one();
+    if (wake) m_cv.notify_one();
 }
 
 RaUserProfile RetroAchievementsClient::profileSnapshot() {
@@ -162,28 +245,54 @@ RaUserProfile RetroAchievementsClient::profileSnapshot() {
 
 RaGameProgress RetroAchievementsClient::getProgressForGame(const std::string& gameTitle,
                                                            const std::string& platform,
-                                                           bool& outMatched) {
-    (void)platform;
+                                                           bool& outMatched,
+                                                           const std::string& ticoSystem) {
     outMatched = false;
     if (gameTitle.empty()) return {};
+
+    // P1 FIX: Scope matching strictly to the entry's platform / ticoSystem ConsoleID!
+    const int slugCid = !ticoSystem.empty() ? consoleIdForSystem(ticoSystem) : 0;
+    const int platCid = consoleIdForSystem(platform);
+    const int expectedCid = (slugCid != 0) ? slugCid : platCid;
+    if (expectedCid < 0) {
+        // Native Switch / Homebrew / Folder entries never belong to RetroAchievements
+        return {};
+    }
+    const bool allowGbOrGbc = (slugCid == 0 && expectedCid == 4 && toLowerTrim(platform) == "game boy");
+
+    auto matchesConsole = [&](const RaGameProgress& gp) -> bool {
+        if (expectedCid == 0) return true; // Generic "Port / Retro" checked via exact title match below
+        const int actualCid = (gp.consoleId > 0) ? gp.consoleId : consoleIdForSystem(gp.consoleName);
+        if (actualCid <= 0) return false;
+        if (allowGbOrGbc) return (actualCid == 4 || actualCid == 6);
+        if (expectedCid == 18) return (actualCid == 18 || actualCid == 78); // NDS / DSi
+        return actualCid == expectedCid;
+    };
 
     std::lock_guard<std::mutex> lk(m_mutex);
     if (m_profile.recentGames.empty()) return {};
 
+    // Key cache by platform + ticoSystem + title so GBA vs DS vs PS1 entries never collide!
+    const std::string cacheKey = ticoSystem + "|" + platform + "|" + gameTitle;
     int idx = -1;
-    auto cit = m_matchCache.find(gameTitle);
+    auto cit = m_matchCache.find(cacheKey);
     if (cit != m_matchCache.end()) {
         idx = cit->second;
     } else {
         const std::string normQ = compactNorm(gameTitle);
         for (size_t i = 0; i < m_profile.recentGames.size(); ++i) {
-            if (strictNormMatch(normQ, m_profile.recentGames[i].normTitle)) {
+            const auto& gp = m_profile.recentGames[i];
+            if (!matchesConsole(gp)) continue;
+            const bool titleOk = (expectedCid > 0)
+                ? strictNormMatch(normQ, gp.normTitle)
+                : (!normQ.empty() && normQ.size() >= 4 && normQ == gp.normTitle);
+            if (titleOk) {
                 idx = static_cast<int>(i);
                 break;
             }
         }
         if (m_matchCache.size() > 512) m_matchCache.clear();
-        m_matchCache[gameTitle] = idx;
+        m_matchCache[cacheKey] = idx;
     }
 
     if (idx < 0 || idx >= static_cast<int>(m_profile.recentGames.size()))
@@ -198,8 +307,7 @@ RaGameProgress RetroAchievementsClient::getProgressForGame(const std::string& ga
     if (it != m_gameDetails.end())
         return it->second;
 
-    if (std::find(m_gameQueue.begin(), m_gameQueue.end(), matchedId) == m_gameQueue.end()) {
-        m_gameQueue.push_front(matchedId);
+    if (enqueueGameDetailsLocked(matchedId)) {
         m_cv.notify_one();
     }
     return summary;
@@ -218,8 +326,7 @@ RaGameProgress RetroAchievementsClient::getGlobalGame(int index) {
     auto it = m_gameDetails.find(g.gameId);
     if (it != m_gameDetails.end())
         return it->second;
-    if (g.gameId > 0 && std::find(m_gameQueue.begin(), m_gameQueue.end(), g.gameId) == m_gameQueue.end()) {
-        m_gameQueue.push_front(g.gameId);
+    if (enqueueGameDetailsLocked(g.gameId)) {
         m_cv.notify_one();
     }
     return g;
@@ -418,9 +525,11 @@ void RetroAchievementsClient::workerLoop() {
                             for (const auto& g : j["RecentlyPlayed"]) {
                                 RaGameProgress gp;
                                 gp.gameId = parseIntField(g, "GameID");
+                                gp.consoleId = parseIntField(g, "ConsoleID");
                                 gp.title = parseStrField(g, "Title");
                                 gp.normTitle = compactNorm(gp.title);
                                 gp.consoleName = parseStrField(g, "ConsoleName");
+                                if (gp.consoleId <= 0) gp.consoleId = consoleIdForSystem(gp.consoleName);
                                 if (j.contains("Awarded") && j["Awarded"].is_object()) {
                                     std::string gidStr = std::to_string(gp.gameId);
                                     if (j["Awarded"].contains(gidStr)) {
@@ -438,11 +547,11 @@ void RetroAchievementsClient::workerLoop() {
                     } catch (...) {}
                 }
 
-                // 2. Full user completion history (up to 200 played RA games for accurate per-game matching!)
+                // 2. Full user completion history (up to 500 played RA games for accurate per-game matching!)
                 if (!m_stop.load()) {
                     const std::string compUrl =
                         "https://retroachievements.org/API/API_GetUserCompletionProgress.php?z=" + user +
-                        "&y=" + key + "&u=" + user + "&c=200";
+                        "&y=" + key + "&u=" + user + "&c=500";
                     const std::string compBody = httpGet(compUrl);
                     if (!compBody.empty()) {
                         try {
@@ -453,9 +562,11 @@ void RetroAchievementsClient::workerLoop() {
                                     if (gid <= 0 || !seenIds.insert(gid).second) continue;
                                     RaGameProgress gp;
                                     gp.gameId = gid;
+                                    gp.consoleId = parseIntField(g, "ConsoleID");
                                     gp.title = parseStrField(g, "Title");
                                     gp.normTitle = compactNorm(gp.title);
                                     gp.consoleName = parseStrField(g, "ConsoleName");
+                                    if (gp.consoleId <= 0) gp.consoleId = consoleIdForSystem(gp.consoleName);
                                     gp.numTotal = parseIntField(g, "MaxPossible");
                                     gp.numUnlocked = std::max(
                                         parseIntField(g, "NumAwarded"),
@@ -497,6 +608,7 @@ void RetroAchievementsClient::workerLoop() {
             if (!m_gameQueue.empty()) {
                 gameId = m_gameQueue.front();
                 m_gameQueue.pop_front();
+                m_gameInFlight.insert(gameId);
             }
         }
         if (gameId > 0) {
@@ -506,6 +618,7 @@ void RetroAchievementsClient::workerLoop() {
                 user = m_user;
                 key = m_apiKey;
             }
+            bool fetchSucceeded = false;
             if (!user.empty() && !key.empty()) {
                 m_fetching.store(true);
                 const std::string url =
@@ -517,8 +630,11 @@ void RetroAchievementsClient::workerLoop() {
                         auto j = nlohmann::json::parse(body);
                         RaGameProgress gp;
                         gp.gameId = gameId;
+                        gp.consoleId = parseIntField(j, "ConsoleID");
                         gp.title = parseStrField(j, "Title");
+                        gp.normTitle = compactNorm(gp.title);
                         gp.consoleName = parseStrField(j, "ConsoleName");
+                        if (gp.consoleId <= 0) gp.consoleId = consoleIdForSystem(gp.consoleName);
 
                         if (j.contains("Achievements") && j["Achievements"].is_object()) {
                             for (auto& [aid, a] : j["Achievements"].items()) {
@@ -557,10 +673,26 @@ void RetroAchievementsClient::workerLoop() {
                             m_gameDetailsOrder.push_back(gameId);
                         }
                         m_gameDetails[gameId] = std::move(gp);
+                        m_gameFailedUntil.erase(gameId);
+                        m_gameFailCount.erase(gameId);
+                        m_gameInFlight.erase(gameId);
                         m_revision.fetch_add(1);
+                        fetchSucceeded = true;
                     } catch (...) {}
                 }
                 m_fetching.store(false);
+            }
+            if (!fetchSucceeded) {
+                // P1 FIX: Record exponential backoff cooldown (60s -> 180s -> 300s) so failed lookups
+                // never hammer the RetroAchievements API on every focus change!
+                const int64_t nowSec = steadyNowSec();
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_gameInFlight.erase(gameId);
+                if (!m_stop.load()) {
+                    const int fails = ++m_gameFailCount[gameId];
+                    const int64_t cooldownSec = (fails <= 1) ? 60 : (fails == 2 ? 180 : 300);
+                    m_gameFailedUntil[gameId] = nowSec + cooldownSec;
+                }
             }
             continue;
         }

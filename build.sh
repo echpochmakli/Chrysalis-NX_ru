@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
 TOOLCHAIN="${DEVKITPRO}/cmake/Switch.cmake"
 JOBS="${JOBS:-$(nproc)}"
-VERSION="${VERSION:-1.2.3}"
+VERSION="${VERSION:-2.0.0}"
 
 export DEVKITPRO
 export PATH="${DEVKITPRO}/tools/bin:${DEVKITPRO}/devkitA64/bin:${PATH}"

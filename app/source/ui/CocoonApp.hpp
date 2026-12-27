@@ -3,12 +3,16 @@
 #include "core/Config.hpp"
 #include "services/AlbumManager.hpp"
 #include "services/AudioService.hpp"
+#include "services/BackupService.hpp"
+#include "services/CompanionServer.hpp"
 #include "services/DaemonBridge.hpp"
+#include "services/HbUpdaterService.hpp"
 #include "services/LibraryManager.hpp"
 #include "services/MtpService.hpp"
 #include "services/RetroAchievementsClient.hpp"
 #include "services/SocialClient.hpp"
 #include "services/SteamGridDbClient.hpp"
+#include "services/SysmoduleManager.hpp"
 #include "services/SystemInfo.hpp"
 #include "services/UpdaterService.hpp"
 #include "services/VideoPlayer.hpp"
@@ -16,10 +20,12 @@
 #include "social/DiscordService.hpp"
 #include "ui/CocoonDraw.hpp"
 #include <nxui/Activity.hpp>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -38,6 +44,43 @@ enum class DetailsTab : int {
     Achievements = 1,
     ActivityLog = 2,
     Manage = 3,
+};
+
+// v2.0 Modal / Drawer Overlay Screens (managed cleanly alongside existing modals)
+enum class OverlayScreen : int {
+    None = 0,
+    QuickDrawer,
+    QuickActions,
+    Companion,
+    PickForMe,
+    Sysmodules,
+    HbUpdater,
+    Backups,
+    PlaytimeChart,
+};
+
+// iiSU Quick Category Filter Pills on HOME
+enum class CategoryFilter : int {
+    All = 0,
+    Switch = 1,
+    Retro = 2,
+    Homebrew = 3,
+    Favorites = 4,
+    Playing = 5,
+    Backlog = 6,
+    Count = 7,
+};
+
+// "Pick for Me" Weighted Backlog Roulette filter modes
+enum class PickForMeFilter : int {
+    All = 0,
+    Unplayed = 1,
+    Under5h = 2,
+    Switch = 3,
+    Retro = 4,
+    Favorites = 5,
+    Backlog = 6,
+    Count = 7,
 };
 
 struct SystemSettingsCache {
@@ -96,6 +139,12 @@ struct SystemSettingsCache {
     uint64_t sgdbCacheBytes = 0;
     bool sgdbCacheScanning = false;
     bool hasExefsNsp = false;
+
+    // v2.0 Storage breakdown & Atmosphère USB 3.0 status
+    uint64_t albumBytes = 0;
+    uint64_t gamesEstBytes = 0;
+    bool usb30Enabled = false;
+    bool usb30ActiveHos = false;
 };
 
 class CocoonApp : public nxui::Activity {
@@ -105,10 +154,7 @@ public:
     void onUpdate(float dt) override;
     void onRender(nxui::Renderer& ren) override;
     nxui::Widget* focusRoot() override { return nullptr; }
-    bool wantsActiveFrameRate() const override {
-        return (m_picnicVideoOpen && m_videoPlayer.isOpen() && !m_videoPlayer.isPaused()) ||
-               m_updater.isBusy();
-    }
+    bool wantsActiveFrameRate() const override;
 
 private:
     struct NavDirs {
@@ -116,6 +162,7 @@ private:
     };
     NavDirs pollNavDirs(float dt);
 
+    // Core screen & legacy modal input handlers
     void handleHomeInput(const NavDirs& nav, float dt);
     void handleDetailsInput(const NavDirs& nav, float dt);
     void handlePicnicInput(const NavDirs& nav, float dt);
@@ -134,6 +181,17 @@ private:
     void handleFolderPickerInput(const NavDirs& nav);
     void handlePicnicVideoInput(float dt);
 
+    // v2.0 Overlay & Drawer input handlers
+    void handleQuickDrawerInput(const NavDirs& nav, float dt);
+    void handleQuickActionsInput(const NavDirs& nav);
+    void handleCompanionInput(const NavDirs& nav, float dt);
+    void handlePickForMeInput(const NavDirs& nav, float dt);
+    void handleSysmodulesInput(const NavDirs& nav, float dt);
+    void handleHbUpdaterInput(const NavDirs& nav, float dt);
+    void handleBackupsInput(const NavDirs& nav, float dt);
+    void handlePlaytimeChartInput(const NavDirs& nav, float dt);
+
+    // Modal / Overlay openers
     void openSettings(int tab = 0);
     void refreshSystemSettingsCache();
     void startAsyncCacheSizeScan();
@@ -157,8 +215,43 @@ private:
     void openAccountPickerForLaunch(const LibraryEntry& entry);
     void openAccountPickerForSwitch();
     void openArtPickerModal(const std::string& key, uint64_t titleId, const std::string& title, bool isLogo);
+    void openArtStudioModal(const LibraryEntry& entry, int initialTab = 0);
+    void openArtStudioModal(const ArtRequest& req, int initialTab = 0);
     void openHeroCropEditor(const std::string& key, const std::string& title);
     void openFolderPickerForEntry(const std::string& key, const std::string& title);
+
+    // v2.0 Overlay openers & shared helpers (CocoonApp.cpp + CocoonModals.cpp)
+    void openQuickDrawer();
+    void closeQuickDrawer(bool silent = false);
+    void openQuickActionsForSelected();
+    void closeQuickActions(bool silent = false);
+    void openCompanionModal();
+    void openPickForMe();
+    void openSysmodulesModal();
+    void openHbUpdaterModal();
+    void openBackupsModal();
+    void openPlaytimeChartModal();
+
+    // v2.0 Live Companion, Lock Wallpaper, Tactile Haptics, Audio & Accent helpers (implemented in CocoonApp.cpp)
+    void pollCompanionEvents();
+    void loadLockWallpaper();
+    void clearLockWallpaper();
+    void pumpLockWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren);
+    void triggerHapticTick(float amp = 0.08f, int durationMs = 14);
+    void applyAudioSettings();
+    void updateDynamicAccent(float dt);
+    void resetTileSpring(bool snapFocusRing = false);
+    void applyGridColumns(int cols);
+    void cycleHomeLayout(int delta = 1);
+    void setCategoryFilter(CategoryFilter filter, bool playSfx = true);
+    void cycleCategoryFilter(int delta = 1);
+    void triggerGreetingBanner();
+    void beginReturnFromGameCapture();
+    void clearReturnCaptureTex();
+    std::vector<const nxui::Texture*> collectFolderPeekIcons(const LibraryEntry& folder);
+    static const char* layoutModeLabel(HomeLayoutMode m);
+    static const char* categoryFilterLabel(CategoryFilter f);
+    static const char* pickForMeFilterLabel(PickForMeFilter f);
 
     // Unified safe launch helper (fixes C4: never kills Discord/MTP before launch succeeds, supports QLaunch + Multi-User!)
     void launchSelectedEntry(const LibraryEntry& entry, const AccountUid* forcedUid = nullptr);
@@ -192,9 +285,18 @@ private:
     void cancelMoveIcon(bool silent = false);
     void showToast(const std::string& msg, float duration = 2.6f);
 
-    // Rendering per screen
+    // Rendering per screen & layout
     void renderHeroShelfHome(nxui::Renderer& ren);
     void renderFullGridHome(nxui::Renderer& ren);
+    void renderCinemaCoversHome(nxui::Renderer& ren);
+    void renderDeckStageHome(nxui::Renderer& ren);
+    void renderCategoryPillsBar(nxui::Renderer& ren, float y, int glassTarget);
+    void renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget);
+    void renderGreetingPill(nxui::Renderer& ren, int glassTarget);
+    void renderAlphaScrubber(nxui::Renderer& ren, float topY, float botY, int glassTarget);
+    void renderReturnCaptureOverlay(nxui::Renderer& ren);
+    void renderOledIdleDimOverlay(nxui::Renderer& ren);
+
     void renderGameDetails(nxui::Renderer& ren);
     void renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
     void renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
@@ -216,6 +318,17 @@ private:
     void renderArtPickerModal(nxui::Renderer& ren);
     void renderHeroCropModal(nxui::Renderer& ren);
     void renderFolderPickerModal(nxui::Renderer& ren);
+
+    // v2.0 Overlay & Drawer renderers
+    void renderQuickDrawer(nxui::Renderer& ren);
+    void renderQuickActionsPopover(nxui::Renderer& ren);
+    void renderCompanionModal(nxui::Renderer& ren);
+    void renderPickForMeModal(nxui::Renderer& ren);
+    void renderSysmodulesModal(nxui::Renderer& ren);
+    void renderHbUpdaterModal(nxui::Renderer& ren);
+    void renderBackupsModal(nxui::Renderer& ren);
+    void renderPlaytimeChartModal(nxui::Renderer& ren);
+
     void renderFloatingStatusPills(nxui::Renderer& ren);
     void renderMoveBanner(nxui::Renderer& ren, int glassTarget);
     void renderMoveDockHints(nxui::Renderer& ren);
@@ -240,6 +353,13 @@ private:
     YtMusicService          m_ytMusic;
     AlbumManager            m_album;
     UpdaterService          m_updater;
+
+    // v2.0 Standalone Services
+    CompanionServer         m_companion;
+    SysmoduleManager        m_sysmodules;
+    HbUpdaterService        m_hbUpdater;
+    BackupService           m_backup;
+
     uint64_t                m_lastUpdateRev = 0;
     bool                    m_updateAvailNotified = false;
     bool                    m_updateRebootPrompted = false;
@@ -251,21 +371,28 @@ private:
     bool                    m_videoPausedYtMusic = false;
     std::string             m_picnicVideoTitle;
 
-    // Async utility worker (cache size scan, ping test, SD benchmark, HTTPS clock sync)
+    // Async utility workers (split cache-size scan from Ping/SD Bench/Clock Sync/Find Controllers!)
     std::thread             m_utilThread;
     std::atomic<bool>       m_utilBusy{false};
     std::atomic<bool>       m_utilStop{false};
+    std::thread             m_cacheScanThread;
+    std::atomic<bool>       m_cacheScanBusy{false};
     std::mutex              m_utilMutex;
     std::string             m_pendingUtilToast;
     uint64_t                m_pendingCacheBytes = 0;
+    uint64_t                m_pendingAlbumBytes = 0;
     bool                    m_pendingCacheReady = false;
     std::string             m_pendingPingResult;
     std::string             m_pendingSdBenchResult;
 
     // Navigation & screen state
     ActiveScreen            m_screen = ActiveScreen::Home;
+    OverlayScreen           m_overlay = OverlayScreen::None;
     std::string             m_activeFolder; // "" = Home, else "fav", "switch", "retro", "hb", "tico:<sys>", "custom:<idx>", "hidden"
     std::string             m_searchQuery;  // Instant Search filter ([L3])
+    CategoryFilter          m_categoryFilter = CategoryFilter::All;
+    bool                    m_categoryBarFocused = false;
+    nxui::Rect              m_categoryPillRects[7]{};
     std::vector<LibraryEntry*> m_visible;
     int                     m_selectedIndex = 0;
     bool                    m_dockFocused = false;
@@ -274,15 +401,30 @@ private:
     float                   m_targetScrollX = 0.f;
     float                   m_gridScrollY = 0.f;
     float                   m_targetGridScrollY = 0.f;
+    float                   m_cinemaScroll = 0.f;
+    float                   m_cinemaTarget = 0.f;
+    float                   m_deckScrollX = 0.f;
+    float                   m_deckTargetScrollX = 0.f;
     bool                    m_safeModeRecovery = false;
     bool                    m_sleeping = false;
     bool                    m_ytPausedForSleep = false;
     bool                    m_lockScreenOpen = false;
     int                     m_lockUnlockTaps = 0;
     float                   m_lockTapTimer = 0.f;
+    uint64_t                m_lockLastButtonMask = 0;
     int                     m_lastAutoThemeHour = -1;
     bool                    m_menuReadySent = false;
     bool                    m_audioStartTriggered = false;
+
+    // Custom Lock Screen Wallpaper (loaded asynchronously via loadLockWallpaper())
+    std::unique_ptr<nxui::Texture> m_lockWallpaperTex;
+    std::string             m_lockWallpaperLoadedPath;
+    std::thread             m_lockWallThread;
+    std::mutex              m_lockWallMutex;
+    std::atomic<uint64_t>   m_lockWallGen{0};
+    bool                    m_lockWallReady = false;
+    uint64_t                m_lockWallReadyGen = 0;
+    img::DecodedImage       m_lockWallDecoded;
 
     // Quick Power Menu modal (Sleep / Restart / Reboot to Hekate / Power Off)
     bool                    m_powerMenuOpen = false;
@@ -296,14 +438,27 @@ private:
     nxui::Rect              m_accPickerRects[8]{};
     nxui::Rect              m_socialSwitchUserRect{};
 
-    // Interactive SteamGridDB Artwork Picker modal
+    // Interactive 4-Part Art Studio Modal (Hero / Logo / Cover / Local + "Wrong Game?" SGDB Search)
     bool                    m_artPickerOpen = false;
     bool                    m_artPickerIsLogo = false;
+    int                     m_artPickerTab = 0; // 0=Hero, 1=Logo, 2=Cover, 3=Local
     int                     m_artPickerCursor = 0;
+    int                     m_artPickerScroll = 0;
+    bool                    m_artGameSearchOpen = false;
+    int                     m_artGameSearchCursor = 0;
+    std::string             m_artGameSearchQuery;
     std::string             m_artPickerKey;
     uint64_t                m_artPickerTitleId = 0;
     std::string             m_artPickerTitle;
+    std::string             m_artKey;
+    std::string             m_artTitle;
+    ArtRequest              m_artEntry;
+    std::vector<std::string> m_artLocalFiles;
+    int                     m_artLocalCursor = 0;
     nxui::Rect              m_artPickerRects[12]{};
+    nxui::Rect              m_artTabRects[4]{};
+    nxui::Rect              m_artWrongGameBtnRect{};
+    nxui::Rect              m_artGameRowRects[8]{};
 
     // Hero Crop / Pan / Zoom / Dim live editor
     bool                    m_heroCropOpen = false;
@@ -319,8 +474,89 @@ private:
     std::string             m_folderPickerTitle;
     nxui::Rect              m_folderPickerRects[10]{};
 
+    // v2.0 R-Button Quick Control Center Slide-Out Drawer state
+    float                   m_quickDrawerSlide = 0.f;
+    int                     m_quickDrawerCursor = 0;
+    int                     m_quickDrawerSubCol = 0;
+    nxui::Rect              m_quickDrawerRect{};
+    nxui::Rect              m_quickDrawerSliderRects[3]{}; // 0=Brightness, 1=BGM, 2=Media
+    nxui::Rect              m_quickDrawerRadioRects[3]{};  // 0=Wi-Fi, 1=Airplane, 2=Bluetooth
+    nxui::Rect              m_quickDrawerCycleRects[3]{};  // 0=Layout, 1=SFX Pack, 2=Accent
+    nxui::Rect              m_quickDrawerMediaRects[3]{};  // 0=Prev, 1=Play/Pause, 2=Next
+    nxui::Rect              m_quickDrawerTileRects[8]{};   // 2x4 Quick Launch grid
+    nxui::Rect              m_quickDrawerPowerRects[4]{};  // Sleep, Reboot, Hekate, Shutdown
+
+    // v2.0 Minus-Button Instant Game Quick-Actions Popover state
+    float                   m_quickActAnim = 0.f;
+    int                     m_quickActCursor = 0;
+    std::string             m_quickActKey;
+    nxui::Rect              m_quickActAnchorRect{};
+    nxui::Rect              m_quickActCardRect{};
+    nxui::Rect              m_quickActRowRects[8]{};
+
+    // v2.0 QR Phone Companion Modal state
+    int                     m_companionCursor = 0;
+    std::string             m_companionLastEvent;
+    float                   m_companionEventFlash = 0.f;
+    nxui::Rect              m_companionStopRect{};
+    nxui::Rect              m_companionRestartRect{};
+
+    // v2.0 "Pick for Me" Weighted Backlog Roulette Modal state
+    PickForMeFilter         m_pickFilter = PickForMeFilter::All;
+    bool                    m_pickSpinning = false;
+    float                   m_pickWheelPos = 0.f;
+    float                   m_pickVelocity = 0.f;
+    int                     m_pickWinnerIdx = -1;
+    std::string             m_pickWinnerKey;
+    std::string             m_pickReason;
+    std::vector<std::string> m_pickPoolKeys;
+    std::vector<float>      m_pickPoolWeights;
+    int                     m_pickLastTickIdx = -1;
+    float                   m_pickRevealAnim = 0.f;
+    nxui::Rect              m_pickFilterRects[7]{};
+    nxui::Rect              m_pickSpinBtnRect{};
+    nxui::Rect              m_pickLaunchBtnRect{};
+
+    // v2.0 Sysmodules Manager Modal state
+    std::vector<SysmoduleInfo> m_sysmodList;
+    int                     m_sysmodCursor = 0;
+    int                     m_sysmodScroll = 0;
+    nxui::Rect              m_sysmodRowRects[8]{};
+    nxui::Rect              m_sysmodRebootBtnRect{};
+
+    // v2.0 HB App Store Updater Modal state
+    std::vector<HbPackageInfo> m_hbPkgList;
+    uint64_t                m_hbLastRev = ~0ULL;
+    int                     m_hbCursor = 0;
+    int                     m_hbScroll = 0;
+    bool                    m_hbFilterUpdatesOnly = false;
+    nxui::Rect              m_hbRowRects[8]{};
+    nxui::Rect              m_hbCheckBtnRect{};
+    nxui::Rect              m_hbUpdateAllBtnRect{};
+
+    // v2.0 Config Backup / Restore Modal state
+    std::vector<BackupEntry> m_backupList;
+    int                     m_backupCursor = 0;
+    int                     m_backupScroll = 0;
+    nxui::Rect              m_backupRowRects[8]{};
+    nxui::Rect              m_backupCreateBtnRect{};
+
+    // v2.0 Playtime Insights / Most Played Bar Chart Modal state
+    std::vector<PlayStatSummary> m_playtimeTop;
+    int                     m_playtimeCursor = 0;
+    int                     m_playtimeScroll = 0;
+    int                     m_playtimeRange = 0; // 0=All-Time, 1=Last 7 Days
+    nxui::Rect              m_playtimeRowRects[10]{};
+    nxui::Rect              m_playtimeRangeRects[2]{};
+
     // Hero artwork focus key tracker (crossfade + GPU slots owned safely by m_sgdb!)
     std::string             m_lastArtKey;
+    uint64_t                m_lastAccentVer = ~0ULL;
+    uint64_t                m_lastMostPlayedStatsRev = ~0ULL;
+    bool                    m_lastHeroPending = false;
+    bool                    m_lastThemeWallValid = false;
+    int                     m_lastClockMinute = -1;
+    int                     m_lastBatteryPct = -1;
 
     // Per-selection cached pill stats & Discord top-bar stats (ZERO 60 FPS hash/vector scans!)
     std::string             m_cachedPillKey;
@@ -341,7 +577,7 @@ private:
     std::string             m_cachedDcAvatarUrl;
     bool                    m_albumScanStarted = false;
 
-    // 3-Tab Game Details state
+    // 4-Tab Game Details state
     DetailsTab              m_detailsTab = DetailsTab::Info;
     int                     m_infoShotIdx = 0;
     int                     m_achFocusIdx = 0;
@@ -356,15 +592,18 @@ private:
     bool                    m_picnicFullscreen = false;
     bool                    m_picnicReturnToDetails = false;
 
-    // Full-screen 7-Tab Switch System Settings ([R] / Dock Settings)
+    // Full-screen 7-Tab Switch System Settings (Dock Settings / Quick Drawer -> All Settings)
     bool                    m_settingsOpen = false;
     int                     m_settingsTab = 0; // 0..6
     bool                    m_settingsFocusContent = true;
     int                     m_settingsCursor = 0;
     int                     m_settingsScroll = 0;
     float                   m_settingsSlide = 0.f;
+    std::string             m_settingsSearchQuery;
+    std::unordered_map<int, float> m_settingsToggleAnim;
     SystemSettingsCache     m_sysSet;
     nxui::Rect              m_settingsTabRects[7]{};
+    nxui::Rect              m_settingsSearchRect{};
     std::vector<nxui::Rect> m_settingsRowRects;
 
     // Built-in Live Controller, Stick & HD Rumble Tester Modal
@@ -482,6 +721,7 @@ private:
     nxui::Rect              m_musicBannerBtnRect;
     nxui::Rect              m_musicBannerRightBtnRect;
     nxui::Rect              m_musicProgBarRect;
+    nxui::Rect              m_musicVolBarRect;
     nxui::Rect              m_musicTransportRects[3]{};
     nxui::Rect              m_musicRepBtnRect;
     nxui::Rect              m_musicShuffleBtnRect;
@@ -494,15 +734,55 @@ private:
     float                   m_discordAlertTimer = 0.f;
     nxui::Rect              m_discordAlertRect;
 
-    // Toast notification
+    // Toast notification & Cozy Boot/Wake Greeting pill
     std::string             m_toastMsg;
     float                   m_toastTimer = 0.f;
+    std::string             m_greetingText;
+    float                   m_greetingTimer = 0.f;
+    bool                    m_bootChimePending = true;
 
-    // Animation clock + D-pad repeat state
+    // Animation clock, spring-physics tile pop, gliding focus ring & D-pad repeat state
     float                   m_time = 0.f;
+    float                   m_lastDt = 0.016f;
     int                     m_heldDir = 0;
     float                   m_repeatTimer = 0.f;
     bool                    m_repeatStarted = false;
+    int                     m_springLastIdx = -1;
+    float                   m_tileSpringVal = 1.f;
+    float                   m_tileSpringVel = 0.f;
+    nxui::Rect              m_focusRingRect{};
+    nxui::Rect              m_focusRingTarget{};
+    bool                    m_focusRingValid = false;
+    bool                    m_focusRingTargetValid = false;
+
+    // Live FFT spectrum cache & HOME Now Playing pill
+    float                   m_fftBands[AudioService::kSpectrumBands]{};
+    bool                    m_fftActive = false;
+    nxui::Rect              m_nowPlayingPillRect{};
+
+    // Full Grid zoom pill, Jump Back In chip, Hero Shots quick-badge, A-Z Alpha Scrubber
+    nxui::Rect              m_gridZoomOutRect{};
+    nxui::Rect              m_gridZoomInRect{};
+    nxui::Rect              m_jumpBackInRect{};
+    nxui::Rect              m_heroShotsPillRect{};
+    nxui::Rect              m_alphaStripRect{};
+    float                   m_rStickZoomCooldown = 0.f;
+    bool                    m_alphaScrubbing = false;
+    char                    m_alphaBubbleChar = 0;
+    float                   m_alphaBubbleTimer = 0.f;
+
+    // Seamless Return-from-Game Capture (transient 320ms texture, freed immediately -> 0 persistent VRAM)
+    std::unique_ptr<nxui::Texture> m_returnCapTex;
+    float                   m_returnCapTimer = 0.f;
+    float                   m_returnCapDuration = 0.32f;
+    bool                    m_returnCapPendingOnUnlock = false;
+
+    // Gentle OLED Idle Dimming (90s idle on HOME -> 0.52 dark scrim; wakes on any input; never during video)
+    float                   m_idleSeconds = 0.f;
+    float                   m_oledDimAlpha = 0.f;
+
+    // Tactile HD Rumble micro-tick auto-stop timer
+    float                   m_hapticTimer = 0.f;
 
     // Interactive Icon Move / Reorder Mode (Home + Folders, Controller + Touch)
     bool                     m_movingIcon = false;

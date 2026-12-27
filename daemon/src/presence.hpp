@@ -684,30 +684,64 @@ inline void threadFunc(void*) {
     int failures = 0;
     std::string status = "online", name, icon;
     auto now = []() { return monotonicMs(); }; // ms
+    auto closePm = [&]() {
+        if (pmUp) {
+            pminfoExit();
+            pmdmntExit();
+            pmUp = false;
+        }
+    };
+    auto openPm = [&]() -> bool {
+        if (pmUp) return true;
+        if (R_FAILED(pmdmntInitialize()))
+            return false;
+        if (R_FAILED(pminfoInitialize())) {
+            // Never leak pm:dmnt if pm:info init fails.
+            pmdmntExit();
+            return false;
+        }
+        pmUp = true;
+        return true;
+    };
     std::vector<std::string> msgs;
-    while (g_run.load()) {
+    while (g_run.load(std::memory_order_acquire)) {
         try { // (nothing in here may take HOME down: anything unexpected waits and tries again)
         const u64 t = now();
-        if (!pmUp) pmUp = R_SUCCEEDED(pmdmntInitialize()) && R_SUCCEEDED(pminfoInitialize());
         if (t >= cfgAt) {
             cfg = readConfig();
             cfgAt = t + 15000;
         }
-        const u64 tid = pmUp ? runningGame() : 0;
-        if (!cfg.enabled || cfg.token.empty() || tid == 0) { // nothing to show: signed out (the status goes)
+        if (!cfg.enabled || cfg.token.empty()) {
+            // Strictly lazy IPC: never pin pm:dmnt or pm:info while Discord RPC
+            // is disabled or unconfigured, and release both immediately when turned off.
+            if (gw.isOpen()) {
+                gw.close();
+                switchu::FileLog::log("[presence] disabled: signed out");
+                plog("disabled: signed out");
+            }
+            closePm();
+            shownTid = 0;
+            startedTid = 0;
+            startTickMs = 0;
+            startMs = 0;
+            hbStartSec = 0;
+            hbPath.clear();
+            sleepAbortableMs(1000);
+            continue;
+        }
+        const u64 tid = openPm() ? runningGame() : 0;
+        if (tid == 0) { // nothing to show: signed out (the status goes)
             if (gw.isOpen()) {
                 gw.close();
                 switchu::FileLog::log("[presence] game closed: signed out");
                 plog("game closed: signed out");
             }
             shownTid = 0;
-            if (tid == 0) {
-                startedTid = 0;
-                startTickMs = 0;
-                startMs = 0;
-                hbStartSec = 0;
-                hbPath.clear();
-            }
+            startedTid = 0;
+            startTickMs = 0;
+            startMs = 0;
+            hbStartSec = 0;
+            hbPath.clear();
             sleepAbortableMs(1000);
             continue;
         }
@@ -857,10 +891,7 @@ inline void threadFunc(void*) {
         }
     }
     gw.close(); // (the network stays: the companion app may still use it)
-    if (pmUp) {
-        pminfoExit();
-        pmdmntExit();
-    }
+    closePm();
 }
 
 } // namespace detail

@@ -137,6 +137,7 @@ void Config::load() {
     sgdbApiKey.clear();
     raUsername.clear();
     raApiKey.clear();
+    customLockWallpaper.clear();
 
     auto tryParseFile = [&](const std::string& path) -> bool {
         std::ifstream in(path);
@@ -151,7 +152,7 @@ void Config::load() {
                 visualMode = static_cast<VisualMode>(m);
             }
             if (j.contains("layout_mode") && j["layout_mode"].is_number_integer()) {
-                int l = std::clamp(j["layout_mode"].get<int>(), 0, 1);
+                int l = std::clamp(j["layout_mode"].get<int>(), 0, 3);
                 layoutMode = static_cast<HomeLayoutMode>(l);
             }
             if (j.contains("sort_mode") && j["sort_mode"].is_number_integer()) {
@@ -196,6 +197,46 @@ void Config::load() {
                 sfxVolume = std::clamp(j["sfx_volume"].get<float>(), 0.f, 1.f);
             if (j.contains("bgm_volume") && j["bgm_volume"].is_number())
                 bgmVolume = std::clamp(j["bgm_volume"].get<float>(), 0.f, 1.f);
+
+            // v2.0 visual, artwork, audio & QoL settings (backward compatible defaults)
+            if (j.contains("adaptive_accent_glow") && j["adaptive_accent_glow"].is_boolean())
+                adaptiveAccentGlow = j["adaptive_accent_glow"].get<bool>();
+            if (j.contains("show_now_playing_pill") && j["show_now_playing_pill"].is_boolean())
+                showNowPlayingPill = j["show_now_playing_pill"].get<bool>();
+            if (j.contains("show_fft_visualizer") && j["show_fft_visualizer"].is_boolean())
+                showFftVisualizer = j["show_fft_visualizer"].get<bool>();
+            if (j.contains("zero_key_art_fallback") && j["zero_key_art_fallback"].is_boolean())
+                zeroKeyArtFallback = j["zero_key_art_fallback"].get<bool>();
+            if (j.contains("oled_idle_dim") && j["oled_idle_dim"].is_boolean())
+                oledIdleDim = j["oled_idle_dim"].get<bool>();
+            if (j.contains("media_volume") && j["media_volume"].is_number())
+                mediaVolume = std::clamp(j["media_volume"].get<float>(), 0.f, 1.f);
+            if (j.contains("custom_lock_wallpaper") && j["custom_lock_wallpaper"].is_string())
+                customLockWallpaper = j["custom_lock_wallpaper"].get<std::string>();
+            if (j.contains("return_anim_style") && j["return_anim_style"].is_number_integer())
+                returnAnimStyle = std::clamp(j["return_anim_style"].get<int>(), 0, 2);
+
+            // v2.0 iiSU / Cocoon / OG Nintendo audio, aesthetic & QoL settings
+            if (j.contains("sfx_pack") && j["sfx_pack"].is_number_integer())
+                sfxPack = std::clamp(j["sfx_pack"].get<int>(), 0, 4);
+            if (j.contains("ambient_bgm_mode") && j["ambient_bgm_mode"].is_number_integer())
+                ambientBgmMode = std::clamp(j["ambient_bgm_mode"].get<int>(), 0, 2);
+            if (j.contains("accent_preset") && j["accent_preset"].is_number_integer())
+                accentPreset = std::clamp(j["accent_preset"].get<int>(), 0, 5);
+            if (j.contains("grid_columns") && j["grid_columns"].is_number_integer())
+                gridColumns = std::clamp(j["grid_columns"].get<int>(), 4, 7);
+            if (j.contains("show_category_pills") && j["show_category_pills"].is_boolean())
+                showCategoryPills = j["show_category_pills"].get<bool>();
+            if (j.contains("tactile_haptics") && j["tactile_haptics"].is_boolean())
+                tactileHaptics = j["tactile_haptics"].get<bool>();
+            if (j.contains("zl_zr_page_skip") && j["zl_zr_page_skip"].is_boolean())
+                zlZrPageSkip = j["zl_zr_page_skip"].get<bool>();
+            if (j.contains("folder_peek_icons") && j["folder_peek_icons"].is_boolean())
+                folderPeekIcons = j["folder_peek_icons"].get<bool>();
+            if (j.contains("show_platform_badges") && j["show_platform_badges"].is_boolean())
+                showPlatformBadges = j["show_platform_badges"].get<bool>();
+            if (j.contains("show_greeting_banner") && j["show_greeting_banner"].is_boolean())
+                showGreetingBanner = j["show_greeting_banner"].get<bool>();
 
             if (j.contains("active_theme_pack") && j["active_theme_pack"].is_string())
                 activeThemePack = j["active_theme_pack"].get<std::string>();
@@ -298,6 +339,14 @@ void Config::load() {
                         seenGiftKeys.push_back(item.get<std::string>());
                 }
             }
+            gameStatus.clear();
+            if (j.contains("game_status") && j["game_status"].is_object()) {
+                for (auto& [k, v] : j["game_status"].items()) {
+                    if (k.empty() || !v.is_number_integer()) continue;
+                    const int st = std::clamp(v.get<int>(), 0, 5);
+                    if (st > 0) gameStatus[k] = static_cast<uint8_t>(st);
+                }
+            }
             return true;
         } catch (...) {
             return false;
@@ -352,6 +401,10 @@ void Config::load() {
                         discordChannelId = oj["discord_channel_id"].get<std::string>();
                         applied = true;
                     }
+                    if (oj.contains("custom_lock_wallpaper") && oj["custom_lock_wallpaper"].is_string()) {
+                        customLockWallpaper = oj["custom_lock_wallpaper"].get<std::string>();
+                        applied = true;
+                    }
                 }
             } catch (...) {}
             oin.close();
@@ -384,7 +437,7 @@ void Config::save() const {
     ensureDirsOnce();
 
     nlohmann::json j;
-    j["config_version"]           = 3;
+    j["config_version"]           = 4;
     j["visual_mode"]              = static_cast<int>(visualMode);
     j["layout_mode"]              = static_cast<int>(layoutMode);
     j["sort_mode"]                = static_cast<int>(sortMode);
@@ -404,6 +457,24 @@ void Config::save() const {
     j["enable_bgm"]               = enableBgm;
     j["sfx_volume"]               = sfxVolume;
     j["bgm_volume"]               = bgmVolume;
+    j["adaptive_accent_glow"]     = adaptiveAccentGlow;
+    j["show_now_playing_pill"]    = showNowPlayingPill;
+    j["show_fft_visualizer"]      = showFftVisualizer;
+    j["zero_key_art_fallback"]    = zeroKeyArtFallback;
+    j["oled_idle_dim"]            = oledIdleDim;
+    j["media_volume"]             = mediaVolume;
+    j["custom_lock_wallpaper"]    = customLockWallpaper;
+    j["return_anim_style"]        = returnAnimStyle;
+    j["sfx_pack"]                 = std::clamp(sfxPack, 0, 4);
+    j["ambient_bgm_mode"]         = std::clamp(ambientBgmMode, 0, 2);
+    j["accent_preset"]            = std::clamp(accentPreset, 0, 5);
+    j["grid_columns"]             = std::clamp(gridColumns, 4, 7);
+    j["show_category_pills"]      = showCategoryPills;
+    j["tactile_haptics"]          = tactileHaptics;
+    j["zl_zr_page_skip"]          = zlZrPageSkip;
+    j["folder_peek_icons"]        = folderPeekIcons;
+    j["show_platform_badges"]     = showPlatformBadges;
+    j["show_greeting_banner"]     = showGreetingBanner;
     j["active_theme_pack"]        = activeThemePack;
     j["sgdb_api_key"]             = sgdbApiKey;
     j["ra_username"]              = raUsername;
@@ -443,6 +514,14 @@ void Config::save() const {
         hcObj[k] = {{"panX", hc.panX}, {"panY", hc.panY}, {"zoom", hc.zoom}, {"dim", hc.dim}};
     }
     j["hero_crops"] = hcObj;
+
+    nlohmann::json gsObj = nlohmann::json::object();
+    for (const auto& [k, st] : gameStatus) {
+        if (!k.empty() && st >= 1 && st <= 5) {
+            gsObj[k] = static_cast<int>(st);
+        }
+    }
+    j["game_status"] = gsObj;
 
     std::string serialized;
     try {
@@ -520,6 +599,58 @@ void Config::markGiftSeen(const std::string& key) {
     seenGiftKeys.push_back(key);
     seenGiftSet.insert(key);
     save();
+}
+
+uint8_t Config::getGameStatus(const std::string& key) const {
+    auto it = gameStatus.find(key);
+    return (it != gameStatus.end()) ? it->second : 0u;
+}
+
+void Config::setGameStatus(const std::string& key, uint8_t status) {
+    if (key.empty()) return;
+    const uint8_t clamped = (status <= 5u) ? status : 0u;
+    if (clamped == 0u) {
+        if (gameStatus.erase(key) == 0) return;
+    } else {
+        auto it = gameStatus.find(key);
+        if (it != gameStatus.end() && it->second == clamped) return;
+        gameStatus[key] = clamped;
+    }
+    save();
+}
+
+const char* Config::gameStatusLabel(uint8_t status) {
+    switch (status) {
+        case 1: return "Playing";
+        case 2: return "Backlog";
+        case 3: return "Beaten";
+        case 4: return "100%";
+        case 5: return "Dropped";
+        default: return "";
+    }
+}
+
+const char* Config::sfxPackName(int pack) {
+    switch (pack) {
+        case 0: return "Chrysalis Glass";
+        case 1: return "Plaza Warm";
+        case 2: return "Pocket Crisp";
+        case 3: return "Wii Minimal";
+        case 4: return "Classic RomFS";
+        default: return "Plaza Warm";
+    }
+}
+
+const char* Config::accentPresetName(int preset) {
+    switch (preset) {
+        case 0: return "Cocoon Mint";
+        case 1: return "Wii U Sky";
+        case 2: return "iiSU Violet";
+        case 3: return "Famicom Coral";
+        case 4: return "Sakura Peach";
+        case 5: return "Adaptive Game Art";
+        default: return "Adaptive Game Art";
+    }
 }
 
 } // namespace cocoon

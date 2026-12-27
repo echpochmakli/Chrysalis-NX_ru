@@ -36,6 +36,13 @@ struct GameActivityStats {
     bool hasData = false;
 };
 
+struct PlayStatSummary {
+    uint64_t titleId = 0;
+    uint64_t playTimeSeconds = 0;
+    uint32_t playCount = 0;
+    uint64_t lastPlayedTimestamp = 0;
+};
+
 struct SystemStatusSnapshot {
     int batteryPercent = 100;
     bool charging = false;
@@ -91,6 +98,14 @@ public:
     uint64_t statsRevision() const { return m_statsRevision.load(std::memory_order_relaxed); }
     // Overall console 7-day & lifetime activity (sums across all played titles)
     GameActivityStats getOverallActivity();
+    // Top played games sorted descending by lifetime playTimeSeconds (for Most Played bar chart & sorting)
+    std::vector<PlayStatSummary> topPlayedGames(size_t maxCount = 10) const;
+    // Fast single-lock snapshot of cached lifetime play seconds by TitleID (for MostPlayed view sort)
+    std::unordered_map<uint64_t, uint64_t> playSecondsSnapshot() const;
+
+    // v2.0 Live SoC temperature polled safely on background thread every ~3s (-1.0f if unavailable)
+    float socTempC() const { return m_socTempC.load(std::memory_order_relaxed); }
+    bool isOverheating() const { return socTempC() >= 60.0f; }
 
     void setBrightness(float b);
 
@@ -107,6 +122,7 @@ public:
 private:
     void pollHardware(bool use24Hour);
     void pollTelemetry();
+    void pollSocTempScoped();
     void loadAllProfiles(nxui::GpuDevice& gpu, nxui::Renderer& ren, const std::string& preferredUidHex);
     void scanRecentPlayEventsAsync();
 
@@ -122,8 +138,10 @@ private:
 
     std::atomic<bool> m_stop{false};
     std::atomic<uint64_t> m_statsRevision{0};
+    std::atomic<float> m_socTempC{-1.0f};
+    std::atomic<float> m_pcbTempC{-1.0f};
     std::thread m_pdmThread;
-    std::mutex m_pdmMutex;
+    mutable std::mutex m_pdmMutex;
     std::condition_variable m_pdmCv;
     std::deque<uint64_t> m_pdmPriorityQueue;
     std::unordered_set<uint64_t> m_pdmRequested;

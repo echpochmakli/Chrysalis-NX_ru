@@ -46,6 +46,7 @@ static bool g_avmReady = false;
 static bool g_psmReady = false;
 static bool g_lblReady = false;
 static bool g_hidReady = false;
+static bool g_btmsysReady = false;
 
 extern "C" {
     u32 __nx_applet_type = AppletType_SystemApplet;
@@ -262,6 +263,11 @@ extern "C" void __appExit(void) {
     switchu::FileLog::log("[daemon] __appExit");
     switchu::FileLog::close();
 
+    if (g_btmsysReady) {
+        btmsysStopAudioDeviceDiscovery();
+        btmsysExit();
+        g_btmsysReady = false;
+    }
     if (g_hidReady) hidExit();
     if (g_lblReady) lblExit();
     if (g_psmReady) psmExit();
@@ -1532,16 +1538,29 @@ static Result setLiveAutomaticCorrection(bool enabled) {
 
 // btm:sys accepts the audio device search from the system applet (stock HOME
 // runs System Settings in qlaunch); the menu's library applet gets 0x4028F.
-// The session stays open for the daemon's lifetime once a search was asked.
+// Open lazily when discovery starts and close immediately when stopped (and in
+// __appExit) so btm:sys never stays pinned across games/sleep.
 static Result setAudioDeviceDiscovery(bool start) {
-    static bool btmsysOpen = false;
-    if (!btmsysOpen) {
+    if (!start) {
+        if (!g_btmsysReady)
+            return 0;
+        const Result rc = btmsysStopAudioDeviceDiscovery();
+        btmsysExit();
+        g_btmsysReady = false;
+        return rc;
+    }
+    if (!g_btmsysReady) {
         const Result rc = btmsysInitialize();
         if (R_FAILED(rc))
             return rc;
-        btmsysOpen = true;
+        g_btmsysReady = true;
     }
-    return start ? btmsysStartAudioDeviceDiscovery() : btmsysStopAudioDeviceDiscovery();
+    const Result rc = btmsysStartAudioDeviceDiscovery();
+    if (R_FAILED(rc)) {
+        btmsysExit();
+        g_btmsysReady = false;
+    }
+    return rc;
 }
 
 static Result setInternetTimeSync(bool enabled) {

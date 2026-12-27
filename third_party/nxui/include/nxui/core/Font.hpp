@@ -73,9 +73,10 @@ private:
     static constexpr std::size_t kGpuHeadroom = 768u * 1024u;
 
     struct CacheEntry {
-        std::string key;
-        Texture     tex;
-        int         w = 0, h = 0;
+        std::string   key;
+        Texture       tex;
+        int           w = 0, h = 0;
+        std::uint64_t lastUsedFrame = 0;
     };
     using LruList = std::list<CacheEntry>;
     using LruMap  = std::unordered_map<std::string, LruList::iterator>;

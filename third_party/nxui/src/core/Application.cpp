@@ -13,8 +13,10 @@ namespace nxui {
 
 namespace {
 
-constexpr float kIdleHalfRateSec  = 2.f;   // no input for this long → 30 Hz
-constexpr float kIdleThirdRateSec = 30.f;  // → 20 Hz
+constexpr float    kIdleCalmSec        = 2.5f;   // > 2.5s quiet → 20 Hz (swapInterval = 3)
+constexpr float    kIdleDeepSec        = 25.f;   // > 25s quiet  → ~2 Hz present, ~30 Hz poll
+constexpr float    kDeepIdlePresentSec = 0.5f;   // ~2 Hz periodic GPU refresh in Deep Idle
+constexpr uint64_t kDeepIdlePollNs     = 33'000'000ULL; // ~30 Hz responsive input/update poll
 
 constexpr uint64_t kAsleepTickNs     = 50'000'000ULL;
 constexpr uint64_t kAsleepMaxWaitNs  = 500'000'000ULL;
@@ -89,6 +91,7 @@ bool Application::applyPendingActivity() {
 
     if (m_activity) {
         m_activity->m_rootBox->setRect({0, 0, (float)m_gpu.width(), (float)m_gpu.height()});
+        requestRedraw();
         return m_activity->onCreate();
     }
     return true;
@@ -102,9 +105,16 @@ bool Application::initialize() {
 
     m_input.initialize();
 
+    if (m_activity) {
+        // Set the root box to cover the entire screen before initial paint
+        // so presentInitialFrame() sees the final layout bounds.
+        m_activity->m_rootBox->setRect({0, 0, (float)m_gpu.width(), (float)m_gpu.height()});
+    }
+
     // Present one clean frame immediately so that stale framebuffer
     // content from a previous process is never visible on screen.
-    // Activities may replace the default black with a leave-frame splash.
+    // Activities may replace the default clear with a seamless return-from-game
+    // capture (via gpu().captureLastApplicationRgba()) or leave-frame splash.
     m_gpu.beginFrame();
     m_renderer->beginFrame();
     if (m_activity)
@@ -113,8 +123,6 @@ bool Application::initialize() {
     m_gpu.endFrame();
 
     if (m_activity) {
-        // Set the root box to cover the entire screen
-        m_activity->m_rootBox->setRect({0, 0, (float)m_gpu.width(), (float)m_gpu.height()});
         if (!m_activity->onCreate()) return false;
     }
     return true;
@@ -316,7 +324,10 @@ void Application::dispatchInput() {
 
 void Application::run() {
     uint64_t prevTick = armGetSystemTick();
+    uint64_t lastPresentTick = prevTick;
     float idleSeconds = 0.f;
+    float deepIdleSincePresent = 0.f;
+    bool wasDeepIdle = false;
 
     constexpr float kFrameStatsWindowSec = 10.f;
     constexpr float kSlowFrameWorkMs = 25.f;   // update + render past this is a visible hitch
@@ -335,9 +346,10 @@ void Application::run() {
         }
 #endif
         uint64_t nowTick = armGetSystemTick();
-        float dt = static_cast<float>(nowTick - prevTick)
-                 / static_cast<float>(armGetSystemTickFreq());
+        const float rawDt = static_cast<float>(nowTick - prevTick)
+                          / static_cast<float>(armGetSystemTickFreq());
         prevTick = nowTick;
+        float dt = rawDt;
         if (dt > 0.1f) dt = 0.016f;
 
         if (m_sleeping) {
@@ -345,6 +357,8 @@ void Application::run() {
             // frames and stop touching input. The activity still gets a slow
             // tick because that is where the sleep/wake notification from the
             // daemon is read; anything else it does is skipped on its side.
+            m_deepIdle = false;
+            wasDeepIdle = false;
             if (m_activity)
                 m_activity->onUpdate(dt);
             if (!m_running) break;
@@ -353,45 +367,92 @@ void Application::run() {
             if (m_sleeping) {
                 waitWhileAsleep();
                 prevTick = armGetSystemTick();
+                lastPresentTick = prevTick;
                 continue;
             }
+            idleSeconds = 0.f;
+            deepIdleSincePresent = 0.f;
+            requestRedraw();
             prevTick = armGetSystemTick();
+            lastPresentTick = prevTick;
         }
 
         m_input.update();
-        if (m_input.hasUserActivity()) {
+        const bool anyButtonHeld =
+            m_input.isHeld(Button::DLeft)  || m_input.isHeld(Button::DRight) ||
+            m_input.isHeld(Button::DUp)    || m_input.isHeld(Button::DDown)  ||
+            m_input.isHeld(Button::A)      || m_input.isHeld(Button::B)      ||
+            m_input.isHeld(Button::X)      || m_input.isHeld(Button::Y)      ||
+            m_input.isHeld(Button::L)      || m_input.isHeld(Button::R)      ||
+            m_input.isHeld(Button::ZL)     || m_input.isHeld(Button::ZR);
+        const bool userActive = m_input.hasUserActivity() || anyButtonHeld;
+        if (userActive) {
             idleSeconds = 0.f;
-        } else {
-            idleSeconds += dt;
+            deepIdleSincePresent = 0.f;
         }
         dispatchInput();
 
         if (m_activity) {
             m_activity->onUpdate(dt);
             if (m_sleeping || !m_running) {
+                m_deepIdle = false;
+                wasDeepIdle = false;
                 prevTick = armGetSystemTick();
+                lastPresentTick = prevTick;
                 continue;
             }
+            const bool activitySwitched = (m_pendingActivity != nullptr);
             if (!applyPendingActivity()) {
                 m_running = false;
                 break;
             }
+            if (activitySwitched) {
+                idleSeconds = 0.f;
+                deepIdleSincePresent = 0.f;
+            }
             m_activity->m_rootBox->update(dt);
 
             if (m_renderEnabled) {
-                // Static menus do not need a full GPU submission at 60 Hz:
-                // once the UI has been idle long enough for transitions to
-                // settle, present every second vblank (a steady 30 Hz; the old
-                // 16 ms sleep drifted off vsync and stuttered anything still
-                // animating), and every third (20 Hz) after a longer idle.
-                // Ambient motion (cursor glow, backgrounds) keeps drawing at
-                // those rates; a moving tween or any new input restores 60 Hz
-                // on the next frame.
+                // 3-tier battery-saving render cadence (CardsNX pattern):
+                //   Tier 1 (Active):    input / animation / wantsActiveFrameRate() → 60 Hz (interval 1)
+                //   Tier 2 (Calm):      > 2.5s quiet → 20 Hz (interval 3)
+                //   Tier 3 (Deep Idle): > 25s quiet  → ~30 Hz input/update poll with ZERO GPU
+                //                       submissions between ~2 Hz refreshes, waking immediately on
+                //                       any input or Application::requestRedraw().
                 const bool moving = AnimationManager::instance().anyMoving()
                                  || m_activity->wantsActiveFrameRate();
-                const bool idle = !moving && idleSeconds >= kIdleHalfRateSec;
-                const bool longIdle = idle && idleSeconds >= kIdleThirdRateSec;
-                const uint32_t interval = longIdle ? 3u : (idle ? 2u : 1u);
+                if (!userActive && !moving) {
+                    idleSeconds += std::min(rawDt, 0.25f);
+                } else if (userActive) {
+                    idleSeconds = 0.f;
+                }
+
+                const bool redrawRequested =
+                    m_redrawRequested.exchange(false, std::memory_order_acq_rel);
+                const bool calm = !moving && idleSeconds >= kIdleCalmSec;
+                const bool deepIdle = calm && idleSeconds >= kIdleDeepSec;
+                m_deepIdle = deepIdle;
+
+                if (deepIdle) {
+                    deepIdleSincePresent += std::min(rawDt, 1.0f);
+                    const bool shouldPresent =
+                        redrawRequested || (deepIdleSincePresent >= kDeepIdlePresentSec);
+                    if (!shouldPresent) {
+                        if (m_frameStatsSink)
+                            window.seconds += std::min(rawDt, 1.0f);
+                        wasDeepIdle = true;
+                        svcSleepThread(kDeepIdlePollNs);
+                        continue;
+                    }
+                    deepIdleSincePresent = 0.f;
+                } else {
+                    deepIdleSincePresent = 0.f;
+                }
+
+                // Present at 1 vblank in Active & single Deep Idle refreshes (so
+                // waking from Deep Idle has zero 3-vblank stall), and 3 vblanks
+                // (20 Hz) during Calm.
+                const uint32_t interval = (calm && !deepIdle) ? 3u : 1u;
                 m_gpu.setSwapInterval(interval);
                 const uint64_t updateEnd = armGetSystemTick();
                 m_gpu.beginFrame();
@@ -407,17 +468,22 @@ void Application::run() {
                 if (m_frameStatsSink) {
                     const float updateMs = static_cast<float>(updateEnd - nowTick) * tickToMs;
                     const float renderMs = static_cast<float>(renderEnd - renderStart) * tickToMs;
-                    const float intervalMs = dt * 1000.f;
+                    const float presentIntervalMs =
+                        static_cast<float>(renderEnd - lastPresentTick) * tickToMs;
+                    const float intervalMs = deepIdle ? presentIntervalMs : (dt * 1000.f);
                     ++window.frames;
-                    if (idle) ++window.idleFrames;
-                    if (longIdle) ++window.longIdleFrames;
-                    window.seconds += dt;
+                    if (calm) ++window.idleFrames;
+                    if (deepIdle) ++window.longIdleFrames;
+                    window.seconds += std::min(rawDt, 1.0f);
                     windowIntervalSumMs += intervalMs;
                     window.maxMs = std::max(window.maxMs, intervalMs);
                     window.maxUpdateMs = std::max(window.maxUpdateMs, updateMs);
                     window.maxRenderMs = std::max(window.maxRenderMs, renderMs);
                     // Budget is one vblank per swap interval, plus half a vblank of slack.
-                    if (intervalMs > 16.7f * static_cast<float>(interval) + 8.3f) ++window.missed;
+                    if (!deepIdle && !wasDeepIdle &&
+                        intervalMs > 16.7f * static_cast<float>(interval) + 8.3f) {
+                        ++window.missed;
+                    }
 
                     if (updateMs + renderMs > kSlowFrameWorkMs
                         && static_cast<float>(renderEnd - lastSlowReport) * tickToMs > 1000.f) {
@@ -430,16 +496,21 @@ void Application::run() {
                         slow.maxRenderMs = renderMs;
                         m_frameStatsSink(slow);
                     }
-                    if (window.seconds >= kFrameStatsWindowSec) {
+                    if (window.seconds >= kFrameStatsWindowSec && window.frames > 0) {
                         window.avgMs = windowIntervalSumMs / static_cast<float>(window.frames);
                         m_frameStatsSink(window);
                         window = {};
                         windowIntervalSumMs = 0.f;
                     }
                 }
+                lastPresentTick = renderEnd;
+                wasDeepIdle = deepIdle;
             } else {
                 // Yield CPU while another app owns the foreground.
+                m_deepIdle = false;
+                wasDeepIdle = false;
                 svcSleepThread(100000000LL); // 100 ms
+                lastPresentTick = armGetSystemTick();
             }
         }
     }

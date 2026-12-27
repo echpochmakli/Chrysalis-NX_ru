@@ -87,6 +87,20 @@ Texture::~Texture() {
 bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
                              const uint8_t* rgba, int w, int h)
 {
+    // deko3d does not return an error for dimensions it cannot lay out: it
+    // calls svcBreak, which kills the process mid-frame. Validate BEFORE
+    // clearing m_slot / m_allocSize so invalid dimensions or null pixel data
+    // NEVER leak descriptor slots or GpuDevice::m_imageMemUsed.
+    constexpr int kMaxSide = 16384;
+    if (!rgba || w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide) {
+        std::printf("[Texture] refusing %dx%d image (rgba=%p)\n",
+                    w, h, static_cast<const void*>(rgba));
+        retireGpuResources();
+        m_mem = nullptr;
+        m_width = m_height = 0;
+        return false;
+    }
+
     m_gpu = &gpu;
     m_renderer = &ren;
     int oldSlot = m_slot;
@@ -96,25 +110,12 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
     // MemBlock is dropped when a bigger one is needed, and the descriptor at
     // oldSlot is rewritten to point at the new image. Both belong to the frame
     // in flight until the GPU says otherwise.
-    if (m_valid && (oldSlot >= 0 || m_mem))
+    if (oldSlot >= 0 || m_mem)
         gpu.waitIdle();
 
     m_valid = false;
     m_slot  = -1;
     m_allocSize = 0;
-
-    // deko3d does not return an error for dimensions it cannot lay out: it
-    // calls svcBreak, which kills the process mid-frame. A corrupt or truncated
-    // image reaching this point must therefore be refused here, while refusing
-    // is still possible. This is a guard, not the fix for the theme-switch
-    // crash -- that one arrived with perfectly valid dimensions; see
-    // retireGpuResources above.
-    constexpr int kMaxSide = 16384;
-    if (w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide) {
-        std::printf("[Texture] refusing %dx%d image\n", w, h);
-        m_width = m_height = 0;
-        return false;
-    }
 
     m_width  = w;
     m_height = h;
@@ -135,9 +136,11 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
         // Keep the original allocSize so the budget stays accurate.
         m_allocSize = oldAllocSize;
     } else {
-        // Need a bigger block — free the old one first.
+        // Need a bigger block — release the old MemBlock BEFORE allocating
+        // the new one so we don't transiently hold both in process memory.
         if (m_mem && oldAllocSize > 0)
             gpu.freeImageMemory(oldAllocSize);
+        m_mem = nullptr;
 
         m_mem = gpu.allocImageMemory(needed);
         if (!m_mem) {
@@ -147,12 +150,12 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
             // Two things had to be put right here, and both of them showed up
             // as a crash rather than as a missing texture.
             //
-            // The old block is gone: it was destroyed by the assignment above,
-            // and freeImageMemory already gave its bytes back. m_image still
-            // described it, and m_valid still said true from the load that
-            // succeeded before, so the next frame drew a texture whose memory
-            // no longer existed -- deko3d answers that with svcBreak, which is
-            // the User Break in the crash reports.
+            // The old block is gone: it was destroyed above, and freeImageMemory
+            // already gave its bytes back. m_image still described it, and
+            // m_valid still said true from the load that succeeded before, so
+            // the next frame drew a texture whose memory no longer existed --
+            // deko3d answers that with svcBreak, which is the User Break in the
+            // crash reports.
             //
             // m_allocSize still held the old size too, so the next attempt
             // would hand those same bytes back a second time. The budget walks
@@ -161,6 +164,7 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
             m_valid = false;
             m_slot = -1;
             m_allocSize = 0;
+            m_width = m_height = 0;
             return false;
         }
         m_allocSize = needed;
@@ -168,11 +172,15 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
 
     m_image.initialize(layout, m_mem, 0);
 
-    if (!gpu.uploadTexture(m_image, rgba, w * h * 4, w, h)) {
+    const uint64_t byteSize64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (byteSize64 > UINT32_MAX ||
+        !gpu.uploadTexture(m_image, rgba, static_cast<uint32_t>(byteSize64), w, h)) {
         m_slot = oldSlot;
         std::printf("[Texture] uploadTexture FAILED (%dx%d)\n", w, h);
-        // Half a texture is worse than none: it can still be bound and drawn.
-        m_valid = false;
+        // Half a texture is worse than none: retire both memory and slot cleanly.
+        retireGpuResources();
+        m_mem = nullptr;
+        m_width = m_height = 0;
         return false;
     }
 
@@ -185,8 +193,10 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
         m_slot = ren.registerTexture(view);
         if (m_slot < 0) {
             std::printf("[Texture] registerTexture FAILED (%dx%d) — descriptor pool full\n", w, h);
-            // Half a texture is worse than none: it can still be bound and drawn.
-            m_valid = false;
+            // Half a texture is worse than none: retire newly allocated memory cleanly.
+            retireGpuResources();
+            m_mem = nullptr;
+            m_width = m_height = 0;
             return false;
         }
     }
@@ -197,6 +207,19 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
 bool Texture::loadFromPixelsPooled(GpuDevice& gpu, Renderer& ren,
                                     const uint8_t* rgba, int w, int h)
 {
+    constexpr int kMaxSide = 16384;
+    if (!rgba || w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide) {
+        std::printf("[Texture] refusing pooled %dx%d image (rgba=%p)\n",
+                    w, h, static_cast<const void*>(rgba));
+        retireGpuResources();
+        m_mem = nullptr;
+        m_width = m_height = 0;
+        return false;
+    }
+
+    retireGpuResources();
+    m_mem = nullptr;
+
     m_gpu = &gpu;
     m_renderer = &ren;
     m_valid = false;
@@ -216,15 +239,19 @@ bool Texture::loadFromPixelsPooled(GpuDevice& gpu, Renderer& ren,
         std::printf("[Texture] pool alloc FAILED (%dx%d) — budget exhausted\n", w, h);
         // Half a texture is worse than none: it can still be bound and drawn.
         m_valid = false;
+        m_width = m_height = 0;
         return false;
     }
     // m_mem stays empty — pool owns the memory.
     m_image.initialize(layout, alloc.block, alloc.offset);
 
-    if (!gpu.uploadTexture(m_image, rgba, w * h * 4, w, h)) {
+    const uint64_t byteSize64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (byteSize64 > UINT32_MAX ||
+        !gpu.uploadTexture(m_image, rgba, static_cast<uint32_t>(byteSize64), w, h)) {
         std::printf("[Texture] uploadTexture FAILED (%dx%d)\n", w, h);
         // Half a texture is worse than none: it can still be bound and drawn.
         m_valid = false;
+        m_width = m_height = 0;
         return false;
     }
 
@@ -234,6 +261,7 @@ bool Texture::loadFromPixelsPooled(GpuDevice& gpu, Renderer& ren,
         std::printf("[Texture] registerTexture FAILED (%dx%d) — descriptor pool full\n", w, h);
         // Half a texture is worse than none: it can still be bound and drawn.
         m_valid = false;
+        m_width = m_height = 0;
         return false;
     }
     m_valid = true;
@@ -270,13 +298,25 @@ bool Texture::loadFromMemory(GpuDevice& gpu, Renderer& ren,
 bool Texture::loadFromSurface(GpuDevice& gpu, Renderer& ren,
                               const uint8_t* data, int w, int h, int pitch)
 {
+    constexpr int kMaxSide = 16384;
+    if (!data || w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide || pitch < w * 4) {
+        std::printf("[Texture] refusing surface %dx%d pitch=%d data=%p\n",
+                    w, h, pitch, static_cast<const void*>(data));
+        retireGpuResources();
+        m_mem = nullptr;
+        m_width = m_height = 0;
+        return false;
+    }
     // Convert to tightly packed RGBA if pitch != w*4
     if (pitch == w * 4) {
         return loadFromPixels(gpu, ren, data, w, h);
     }
-    std::vector<uint8_t> tight(w * h * 4);
+    const std::size_t rowBytes = static_cast<std::size_t>(w) * 4u;
+    std::vector<uint8_t> tight(rowBytes * static_cast<std::size_t>(h));
     for (int y = 0; y < h; ++y)
-        std::memcpy(tight.data() + y * w * 4, data + y * pitch, w * 4);
+        std::memcpy(tight.data() + static_cast<std::size_t>(y) * rowBytes,
+                    data + static_cast<std::size_t>(y) * static_cast<std::size_t>(pitch),
+                    rowBytes);
     return loadFromPixels(gpu, ren, tight.data(), w, h);
 }
 

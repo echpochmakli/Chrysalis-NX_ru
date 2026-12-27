@@ -45,6 +45,7 @@ public:
 
     // Indices into the global shot list belonging ONLY to titleId (sorted newest-first)
     std::vector<int> shotIndicesForTitle(uint64_t titleId) const;
+    int shotCountForTitle(uint64_t titleId) const;
 
     // Request/get texture for global shot index (returns preview fallback while fullRes decodes)
     const nxui::Texture* getTexture(int index, bool fullRes = false);

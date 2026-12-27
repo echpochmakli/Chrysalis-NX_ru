@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cocoon {
@@ -31,6 +32,11 @@ struct ArtTarget {
     std::string title;
     std::string customHeroPath;
     std::string customLogoPath;
+    std::string englishTitle;
+    std::string platform;      // "Switch", "Homebrew", "Nintendo DS", etc.
+    std::string ticoSystem;    // Lowercase slug e.g. "ps2", "psp", "3ds", "nds", "gba", "gc", "wii", "n64", "snes", "psx"
+    bool isHomebrew = false;
+    std::string customCoverPath;
 };
 
 struct LibraryEntry {
@@ -38,6 +44,7 @@ struct LibraryEntry {
 
     std::string key;           // Unique key (hex TID, nro:path, tico:sys:stem, or fld:id)
     std::string title;
+    std::string englishTitle;  // Canonical US/UK English NACP title (for SGDB/Steam lookup on non-English locales)
     std::string publisher;
     std::string version;
     std::string platform;      // "Switch", "Nintendo DS", "Nintendo 3DS", "Homebrew", etc.
@@ -47,10 +54,11 @@ struct LibraryEntry {
     std::string ticoSystem;    // Lowercase slug e.g. "nds", "3ds", "gba", "psp"
     bool hasForwarder = false; // True when a .nro is already represented by a Switch forwarder
 
-    // Pre-existing local artwork paths (SwitchU steamgriddb cache / Tico assets)
+    // Pre-existing local artwork paths (SwitchU steamgriddb cache / Tico assets / custom art)
     std::string customIconPath;
     std::string customHeroPath;
     std::string customLogoPath;
+    std::string customCoverPath;
 
     // Folder visual properties
     std::string folderId;      // "fav", "switch", "retro", "hb", or "tico:<sys>"
@@ -70,6 +78,7 @@ struct LibraryEntry {
     // Raw icon bytes (moved into IconJob on first request; freed after decode)
     std::vector<uint8_t> rawIcon;
     std::unique_ptr<nxui::Texture> iconTex;
+    uint64_t iconLastUsed = 0;
     bool iconRequested = false;
     bool iconFailed = false;
 };
@@ -111,12 +120,19 @@ public:
                                          const std::unordered_map<uint64_t, uint64_t>* playSecByTid = nullptr);
     std::string folderTitleForId(const std::string& folderId, const Config* cfg = nullptr) const;
     static std::string displayTitle(const LibraryEntry& e, const Config& cfg);
+    static const std::string& lookupTitle(const LibraryEntry& e) {
+        return !e.englishTitle.empty() ? e.englishTitle : e.title;
+    }
 
     // Update GameCard / install view flags in real time (from Daemon AppViewFlagsUpdate)
     void updateViewFlags(uint64_t titleId, uint32_t flags);
     // Lazily populate publisher & display_version from control_cache when opening Details
     void enrichEntryMetadata(const std::string& key);
 
+    const LibraryEntry* findByKey(const std::string& key) const {
+        auto it = m_byKey.find(key);
+        return (it != m_byKey.end()) ? it->second : nullptr;
+    }
     const LibraryEntry* findByTitleId(uint64_t tid) const;
     const std::vector<std::unique_ptr<LibraryEntry>>& allItems() const { return m_items; }
     std::vector<ArtTarget> allArtTargets() const;
@@ -131,6 +147,9 @@ public:
 
     // Switch-style software management (Game Info / Data Management)
     static SoftwareStorageInfo querySoftwareInfo(const LibraryEntry& entry);
+    void requestSoftwareInfoAsync(const LibraryEntry& entry);
+    bool pollSoftwareInfo(const std::string& key, SoftwareStorageInfo& out) const;
+    void invalidateSoftwareInfo(const std::string& key);
     std::string deleteSoftware(const LibraryEntry& entry);
     static std::string deleteSaveData(uint64_t titleId, const AccountUid* specificUid = nullptr);
     void startMoveSoftware(uint64_t titleId, bool toSdCard);
@@ -150,9 +169,18 @@ private:
         std::string key;
         img::DecodedImage img;
     };
+    struct SoftInfoJob {
+        std::string key;
+        EntryKind kind = EntryKind::SwitchTitle;
+        uint64_t titleId = 0;
+        std::string nroPath;
+        std::string romPath;
+        bool isGameCard = false;
+    };
 
     void scanWorker(bool includeHomebrew);
     void iconWorkerLoop();
+    void softInfoWorkerLoop();
     void rebuildFolders();
     void rebuildCustomFolders(const Config& cfg);
     void rebuildIndices();
@@ -185,12 +213,19 @@ private:
     std::thread m_scanThread;
     std::thread m_iconThread;
     std::thread m_moveThread;
+    std::thread m_softInfoThread;
     mutable std::mutex m_moveMutex;
     SoftwareMoveStatus m_moveStatus;
+    mutable std::mutex m_softInfoMutex;
+    std::condition_variable m_softInfoCv;
+    std::deque<SoftInfoJob> m_softInfoJobs;
+    std::unordered_map<std::string, SoftwareStorageInfo> m_softInfoCache;
+    std::unordered_set<std::string> m_softInfoInFlight;
     std::mutex m_mutex;
     std::condition_variable m_iconCv;
     std::deque<IconJob> m_iconJobs;
     std::deque<IconReady> m_iconReady;
+    uint64_t m_iconLruCounter = 0;
 };
 
 } // namespace cocoon

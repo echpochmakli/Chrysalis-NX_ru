@@ -158,7 +158,7 @@ target_include_directories(ytmusic_stack PUBLIC
 target_compile_options(ytmusic_stack PRIVATE -O2 -ffast-math -ffunction-sections -fdata-sections -frtti -fexceptions -Wno-unused-parameter -Wno-missing-field-initializers -Wno-sign-compare -Wno-deprecated-declarations)
 
 # ── ChrysalisNX executable ───────────────────────────────────────────────────
-file(GLOB_RECURSE CHRYSALIS_SOURCES
+file(GLOB_RECURSE CHRYSALIS_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/source/main.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/source/core/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/source/services/*.cpp"
@@ -169,7 +169,7 @@ add_executable(ChrysalisNX ${CHRYSALIS_SOURCES})
 
 target_compile_definitions(ChrysalisNX PRIVATE
     __SWITCH__
-    COCOON_VERSION="1.2.3"
+    COCOON_VERSION="2.0.0"
     $<$<BOOL:${COCOON_QLAUNCH}>:COCOON_QLAUNCH=1>
 )
 
@@ -267,7 +267,7 @@ else()
 
     add_custom_command(
         OUTPUT ${NACP_FILE}
-        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "1.2.3" ${NACP_FILE}
+        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "2.0.0" ${NACP_FILE}
         COMMENT "Generating ChrysalisNX.nacp"
     )
 

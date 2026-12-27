@@ -200,13 +200,16 @@ bool isAllowedInstallPath(const std::string& p, bool qlaunchActive) {
         if (rel.empty()) return false;
         // Strictly preserve all user configs, credentials, themes, music, custom SFX, cache & backup!
         if (rel == "config.json" || rel == "config.override.json" ||
+            rel == "sgdb_overrides.json" || rel == "sgdb_neg.json" ||
             rel == "yt_auth.json" || rel == "yt_playlists.json" || rel == "yt_recent.json" ||
             rel == "discord.json" || rel == "discord_accounts.json" || rel == "discord_hosts.txt" ||
             rel == "backups/prev_qlaunch_exefs.nsp") {
             return false;
         }
         if (startsWith(rel, "music/") || startsWith(rel, "themes/") ||
-            startsWith(rel, "sounds/") || startsWith(rel, "cache/")) {
+            startsWith(rel, "sounds/") || startsWith(rel, "cache/") ||
+            startsWith(rel, "wallpapers/") || startsWith(rel, "custom_art/") ||
+            startsWith(rel, "backups/")) {
             return false;
         }
         return true;
@@ -571,10 +574,22 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
         m_snap.revision = m_revision.fetch_add(1) + 1;
     }
 
-    // Pass 2: Atomic per-file extraction (.upd.tmp -> verify CRC32 -> rename)
+    // Pass 2: Stage ALL files to .upd.tmp and verify EVERY CRC32 BEFORE touching any live file!
+    struct StagedFile {
+        std::string rel;
+        std::string tmpPath;
+        std::string dstPath;
+        std::string bakPath;
+        bool hadOriginal = false;
+        bool backedUp = false;
+        bool promoted = false;
+    };
+    std::vector<StagedFile> staged;
+    staged.reserve(static_cast<size_t>(totalToExtract));
+
     std::vector<uint8_t> buf(64 * 1024);
     int doneCount = 0;
-    bool allOk = true;
+    bool stageOk = true;
 
     if (unzGoToFirstFile(uf) != UNZ_OK) {
         unzClose(uf);
@@ -583,10 +598,15 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
     }
 
     do {
+        if (m_stop.load() || m_cancel.load()) {
+            stageOk = false;
+            outErr = "Update cancelled";
+            break;
+        }
         unz_file_info64 fi{};
         char nameBuf[512]{};
         if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
-            allOk = false;
+            stageOk = false;
             outErr = "ZIP entry read error";
             break;
         }
@@ -594,13 +614,20 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
         if (rel.empty() || rel.back() == '/') continue;
         if (!isAllowedInstallPath(rel, qlaunchActive)) continue;
 
-        const std::string dstPath = "sdmc:/" + rel;
+        // P1 FIX: In standalone NRO mode, always stage the running NRO to ChrysalisNX.nro.new
+        // so romfs stays valid while running and main.cpp atomically promotes it after romfsExit()!
+        std::string dstPath = "sdmc:/" + rel;
+        if (!DaemonBridge::isQLaunchBuild() && rel == "switch/ChrysalisNX/ChrysalisNX.nro") {
+            dstPath = kStagedNroPath;
+        }
         const std::string tmpPath = dstPath + ".upd.tmp";
+        const std::string bakPath = dstPath + ".upd.bak";
         std::error_code ec;
         fs::create_directories(fs::path(dstPath).parent_path(), ec);
+        fs::remove(tmpPath, ec);
 
         if (unzOpenCurrentFile(uf) != UNZ_OK) {
-            allOk = false;
+            stageOk = false;
             outErr = "Failed to open ZIP entry";
             break;
         }
@@ -608,13 +635,18 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
         FILE* out = std::fopen(tmpPath.c_str(), "wb");
         if (!out) {
             unzCloseCurrentFile(uf);
-            allOk = false;
+            stageOk = false;
             outErr = "Failed to create temp file on SD";
             break;
         }
 
         bool fileOk = true;
         while (true) {
+            if (m_stop.load() || m_cancel.load()) {
+                fileOk = false;
+                outErr = "Update cancelled";
+                break;
+            }
             const int n = unzReadCurrentFile(uf, buf.data(), static_cast<unsigned>(buf.size()));
             if (n < 0) {
                 fileOk = false;
@@ -634,30 +666,12 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
 
         if (!fileOk || !flushOk || !closeOk || crcRes != UNZ_OK) {
             fs::remove(tmpPath, ec);
-            allOk = false;
+            stageOk = false;
             if (outErr.empty()) outErr = (crcRes != UNZ_OK) ? "ZIP CRC32 mismatch" : "SD write failed";
             break;
         }
 
-        fs::remove(dstPath, ec);
-        ec.clear();
-        fs::rename(tmpPath, dstPath, ec);
-        if (ec) {
-            // Standalone NRO may hold its own romfs handle open; keep .new fallback instead of aborting QLaunch install
-            if (!DaemonBridge::isQLaunchBuild() && rel == "switch/ChrysalisNX/ChrysalisNX.nro") {
-                const std::string altPath = dstPath + ".new";
-                ec.clear();
-                fs::remove(altPath, ec);
-                ec.clear();
-                fs::rename(tmpPath, altPath, ec);
-            } else {
-                fs::remove(tmpPath, ec);
-                allOk = false;
-                outErr = "Failed to replace " + fs::path(dstPath).filename().string();
-                break;
-            }
-        }
-
+        staged.push_back(StagedFile{rel, tmpPath, dstPath, bakPath, false, false, false});
         ++doneCount;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
@@ -667,10 +681,75 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
     } while (unzGoToNextFile(uf) == UNZ_OK);
 
     unzClose(uf);
-    if (allOk) {
-        switchu::commitSdCard("chrysalis_ota_update");
+
+    // If any file failed staging or CRC32, clean up ALL temp files; ZERO live files were modified!
+    if (!stageOk || static_cast<int>(staged.size()) != totalToExtract) {
+        std::error_code ec;
+        for (const auto& sf : staged) {
+            fs::remove(sf.tmpPath, ec);
+            ec.clear();
+        }
+        if (outErr.empty()) outErr = "Incomplete update extraction";
+        return false;
     }
-    return allOk;
+
+    // Pass 3: Atomic .upd.bak backup + promote with FULL automatic rollback on any failure!
+    bool allPromoted = true;
+    for (auto& sf : staged) {
+        std::error_code ec;
+        sf.hadOriginal = fs::is_regular_file(sf.dstPath, ec) && !ec;
+        ec.clear();
+        if (sf.hadOriginal) {
+            fs::remove(sf.bakPath, ec);
+            ec.clear();
+            fs::rename(sf.dstPath, sf.bakPath, ec);
+            if (ec) {
+                allPromoted = false;
+                outErr = "Failed to back up " + fs::path(sf.dstPath).filename().string();
+                break;
+            }
+            sf.backedUp = true;
+        }
+
+        fs::rename(sf.tmpPath, sf.dstPath, ec);
+        if (ec) {
+            allPromoted = false;
+            outErr = "Failed to install " + fs::path(sf.dstPath).filename().string();
+            break;
+        }
+        sf.promoted = true;
+    }
+
+    if (!allPromoted) {
+        // Automatic rollback: restore every backed-up file and clean up partial staging!
+        for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
+            std::error_code ec;
+            fs::remove(it->tmpPath, ec);
+            ec.clear();
+            if (it->promoted) {
+                fs::remove(it->dstPath, ec);
+                ec.clear();
+            }
+            if (it->backedUp) {
+                fs::rename(it->bakPath, it->dstPath, ec);
+                ec.clear();
+            }
+        }
+        switchu::commitSdCard("chrysalis_ota_rollback");
+        outErr += " (rolled back safely)";
+        return false;
+    }
+
+    // Commit live promoted files FIRST while .upd.bak backups still exist, then remove backups
+    switchu::commitSdCard("chrysalis_ota_update");
+    for (const auto& sf : staged) {
+        if (sf.backedUp) {
+            std::error_code ec;
+            fs::remove(sf.bakPath, ec);
+        }
+    }
+    switchu::commitSdCard("chrysalis_ota_cleanup");
+    return true;
 }
 
 void UpdaterService::runCheck(bool manual) {

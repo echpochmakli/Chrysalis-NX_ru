@@ -8,18 +8,29 @@
 #include <switchu/sd_commit.hpp>
 #include <sys/statvfs.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <unordered_set>
 #include <vector>
 
 namespace cocoon {
 
 namespace {
-constexpr float kScreenW = 1280.f;
-constexpr float kScreenH = 720.f;
+namespace fs = std::filesystem;
+
+constexpr float kScreenW  = 1280.f;
+constexpr float kScreenH  = 720.f;
 constexpr int   kTabCount = 7;
+
+// Cached non-blocking storage scan & lock-wallpaper list (zero 60 FPS disk I/O!)
+std::atomic<uint64_t>    s_pendingGamesBytes{0};
+std::vector<std::string> s_lockWallCandidates;
+std::vector<nxui::Rect>  s_sliderTrackRects;
+nxui::Rect               s_searchClearRect{};
 
 struct TabMeta {
     const char* name;
@@ -28,50 +39,70 @@ struct TabMeta {
 };
 
 constexpr TabMeta kTabs[kTabCount] = {
-    {"Chrysalis & Home",   "Launcher, Updates, Themes, MTP, SteamGridDB & Keys",  draw::icon::kSparkle},
-    {"Controllers",        "Grip/Order, Remapping, Find Controllers & Tester",    draw::icon::kGamepad},
-    {"Internet & BT",      "Wi-Fi Setup, Bluetooth Audio, IP & Ping Check",       draw::icon::kWifi},
-    {"Display & Audio",    "Brightness, TV Size, System Theme, Audio & BGM",      draw::icon::kTv},
-    {"Sleep Mode",         "Auto-Sleep Timers, Wake Lock Screen & AC Options",    draw::icon::kBedtime},
-    {"Data & Storage",     "microSD & NAND Space, Speed Test & Art Cache",        draw::icon::kStorage},
-    {"System & Power",     "Updates, Horizon OS, Atmosphère, Clock & Power",      draw::icon::kPower},
+    {"Chrysalis & Home",   "Theme, Accent, Home Layout, Polish, Artwork & Keys",     draw::icon::kSparkle},
+    {"Controllers",        "Tester, HD Rumble Haptics, Grip/Order & Hardware",       draw::icon::kGamepad},
+    {"Internet & BT",      "Wi-Fi Setup, Bluetooth Audio, IP & Ping Check",          draw::icon::kWifi},
+    {"Display & Audio",    "Brightness, OLED, TV Size, SFX Packs, Ambient & Volume", draw::icon::kTv},
+    {"Sleep Mode",         "Auto-Sleep Timers, Wake Lock Screen & AC Options",       draw::icon::kBedtime},
+    {"Data & Storage",     "Segmented microSD & NAND Space, Speed Test & Art Cache", draw::icon::kStorage},
+    {"System & Power",     "Power-User Tools, USB 3.0, Updates, Clock & Power",      draw::icon::kPower},
+};
+
+enum class ControlKind : uint8_t {
+    Action = 0,
+    Toggle,
+    Slider,
+    Cycle,
+    ReadOnly,
 };
 
 enum class SetId : int {
     // Tab 0: Chrysalis & Home
-    MtpToggle = 100,
-    CheckUpdate,
-    AutoCheckUpdates,
-    FetchAllSgdb,
-    VisualMode,
+    VisualMode = 100,
+    AccentPreset,
+    AdaptiveAccentGlow,
     AutoDayNight,
     ThemePack,
+    CustomLockWallpaper,
     HomeLayout,
+    GridColumns,
     ShelfRows,
     SortMode,
-    ResetCustomOrder,
-    WebBrowserApp,
+    CategoryPills,
+    FolderPeekIcons,
+    PlatformBadges,
+    GreetingBanner,
+    ZlZrPageSkip,
+    NowPlayingPill,
+    ReturnAnimStyle,
     PortsRetroHome,
     HomebrewFolder,
-    ViewHidden,
-    HeroQuality,
     GiftWrap,
-    LockScreen,
-    SocTempPill,
-    DiscordRpc,
-    DefaultUser,
+    ViewHidden,
+    ResetCustomOrder,
+    WebBrowserApp,
+    ZeroKeyArt,
+    HeroQuality,
+    FetchAllSgdb,
     AutoFetchSgdb,
+    AutoImportSgdbKey,
     SetSgdbKey,
     SetRaUser,
     SetRaKey,
     SyncRa,
+    DiscordRpc,
+    DefaultUser,
     RescanAll,
+    MtpToggle,
+    CheckUpdate,
+    AutoCheckUpdates,
 
     // Tab 1: Controllers
     CtrlTester = 200,
     FindControllers,
     GripOrder,
     KeyRemap,
+    TactileHaptics,
     Vibration,
     ProWired,
     NfcToggle,
@@ -90,16 +121,23 @@ enum class SetId : int {
     // Tab 3: Display & Audio
     Brightness = 400,
     AutoBright,
+    OledIdleDim,
     BurnIn,
     SystemTheme,
     TvRes,
     TvUnderscan,
     RgbRange,
     TvPower,
+    SfxPack,
+    AmbientBgmMode,
+    UiSfxToggle,
+    UiSfxVol,
+    HomeBgmToggle,
+    HomeBgmVol,
+    MediaVol,
+    FftVisualizer,
     AudioOut,
     HeadphoneMute,
-    UiSfx,
-    HomeBgm,
 
     // Tab 4: Sleep Mode
     HandheldSleep = 500,
@@ -107,6 +145,7 @@ enum class SetId : int {
     MediaSleep,
     WakeAc,
     SleepLockToggle,
+    SleepLockWall,
     SleepNow,
 
     // Tab 5: Data & Storage
@@ -117,7 +156,14 @@ enum class SetId : int {
     RescanStorage,
 
     // Tab 6: System & Power
-    SysCheckUpdate = 700,
+    ToolCompanion = 700,
+    ToolSysmodules,
+    ToolHbUpdater,
+    ToolBackups,
+    ToolPlaytimeChart,
+    Usb30Force,
+    SocTempPill,
+    SysCheckUpdate,
     ClockFormat,
     SyncClockHttps,
     SetManualClock,
@@ -133,14 +179,58 @@ enum class SetId : int {
 
 struct SettingRow {
     SetId id;
+    const char* section = "";
     std::string label;
     std::string value;
+    const char* description = "";
     uint32_t glyph = draw::icon::kSettings;
+    ControlKind kind = ControlKind::Action;
+    bool boolState = false;
+    float sliderVal = 0.f;
     bool highlight = false;
     bool destructive = false;
-    bool adjustable = false;
-    bool readOnly = false;
+    int tabIndex = 0;
 };
+
+std::string toLowerAsciiSet(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool containsCaseInsensitive(const std::string& haystack, const std::string& needleLower) {
+    if (needleLower.empty()) return true;
+    return toLowerAsciiSet(haystack).find(needleLower) != std::string::npos;
+}
+
+bool isWallpaperImage(const std::string& p) {
+    std::string ext = toLowerAsciiSet(fs::path(p).extension().string());
+    return (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp");
+}
+
+void refreshLockWallpaperCandidates() {
+    s_lockWallCandidates.clear();
+    std::unordered_set<std::string> seen;
+    auto scan = [&](const char* dir) {
+        std::error_code ec;
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+        for (const auto& ent : fs::recursive_directory_iterator(
+                 dir, fs::directory_options::skip_permission_denied, ec)) {
+            if (ec || s_lockWallCandidates.size() >= 64) break;
+            if (!ent.is_regular_file(ec)) continue;
+            std::string p = ent.path().string();
+            if (!isWallpaperImage(p)) continue;
+            if (seen.insert(p).second) s_lockWallCandidates.push_back(std::move(p));
+        }
+    };
+    scan(Config::kWallpapersDir);
+    scan(Config::kCustomArtDir);
+    std::sort(s_lockWallCandidates.begin(), s_lockWallCandidates.end());
+}
+
+std::string lockWallpaperDisplayName(const std::string& path) {
+    if (path.empty()) return "None (Blurred Hero)";
+    return fs::path(path).filename().string();
+}
 
 const char* handheldSleepLabel(int plan) {
     switch (plan) {
@@ -195,7 +285,7 @@ const char* audioOutLabel(int m) {
 const char* sortModeLabel(SortMode m) {
     switch (m) {
         case SortMode::LastPlayed:     return "Last Played";
-        case SortMode::Alphabetical:   return "A – Z";
+        case SortMode::Alphabetical:   return "A - Z";
         case SortMode::MostPlayed:     return "Most Played";
         case SortMode::FavoritesFirst: return "Favorites First";
         case SortMode::Custom:         return "Custom Order";
@@ -215,6 +305,32 @@ const char* browserChoiceLabel(BrowserChoice b) {
     }
 }
 
+const char* ambientBgmLabel(int mode) {
+    switch (mode) {
+        case 0: return "Off";
+        case 2: return "Always Cozy";
+        default: return "Auto Fallback";
+    }
+}
+
+const char* returnAnimLabel(int style) {
+    switch (style) {
+        case 1: return "Crossfade";
+        case 2: return "Off";
+        default: return "Smooth Shrink";
+    }
+}
+
+const char* layoutShortLabel(HomeLayoutMode m) {
+    switch (m) {
+        case HomeLayoutMode::HeroShelf:    return "Hero + Shelf";
+        case HomeLayoutMode::FullGrid:     return "Full Grid";
+        case HomeLayoutMode::CinemaCovers: return "Cinema Covers";
+        case HomeLayoutMode::DeckStage:    return "Deck Stage";
+        default:                           return "Hero + Shelf";
+    }
+}
+
 const char* modelLabel(SetSysProductModel m) {
     switch (m) {
         case SetSysProductModel_Nx:     return "Nintendo Switch (Erista)";
@@ -228,12 +344,30 @@ const char* modelLabel(SetSysProductModel m) {
 uint64_t directorySizeBytes(const std::string& path, const std::atomic<bool>& stop) {
     uint64_t total = 0;
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) return 0;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(
-             path, std::filesystem::directory_options::skip_permission_denied, ec)) {
+    if (!fs::exists(path, ec)) return 0;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             path, fs::directory_options::skip_permission_denied, ec)) {
         if (stop.load() || ec) break;
         if (entry.is_regular_file(ec)) {
             total += static_cast<uint64_t>(entry.file_size(ec));
+        }
+    }
+    return total;
+}
+
+uint64_t scanMultiRootBytes(const char* directDir, const char* emuSubpath, const std::atomic<bool>& stop) {
+    uint64_t total = directorySizeBytes(directDir, stop);
+    if (stop.load()) return total;
+    std::error_code ec;
+    const char* emuRoot = "sdmc:/emuMMC";
+    if (fs::exists(emuRoot, ec) && fs::is_directory(emuRoot, ec)) {
+        for (const auto& sub : fs::directory_iterator(emuRoot, ec)) {
+            if (stop.load() || ec) break;
+            if (!sub.is_directory(ec)) continue;
+            fs::path cand = sub.path() / emuSubpath;
+            if (fs::exists(cand, ec)) {
+                total += directorySizeBytes(cand.string(), stop);
+            }
         }
     }
     return total;
@@ -277,7 +411,7 @@ void sendVibPulse(int side, float amp) {
 
 bool hasInstalledExefsNsp() {
     std::error_code ec;
-    return std::filesystem::exists("sdmc:/atmosphere/contents/0100000000001000/exefs.nsp", ec);
+    return fs::exists("sdmc:/atmosphere/contents/0100000000001000/exefs.nsp", ec);
 }
 
 std::string formatUpdaterValue(const UpdateSnapshot& up) {
@@ -329,13 +463,17 @@ uint32_t updaterIcon(const UpdateSnapshot& up) {
 } // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════
-// ASYNC SYSTEM UTILITIES & SAFE POWER SHUTDOWN (FIXES M5 + TIER A/B)
+// ASYNC SYSTEM UTILITIES & SAFE POWER SHUTDOWN (SPLIT m_cacheScanBusy + SLEEP FIX)
 // ═════════════════════════════════════════════════════════════════════════════
 
 bool CocoonApp::syncExternalConfigAfterMtp(bool restartServices) {
     if (!m_cfg.reloadIfChangedOnDisk()) return false;
     if (restartServices) {
         m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
+        m_sgdb.setHighQuality(m_cfg.heroHighQuality);
+        m_sgdb.setZeroKeyFallback(m_cfg.zeroKeyArtFallback);
+        applyAudioSettings();
+        loadLockWallpaper();
         m_ra.shutdown();
         m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
         m_social.updateConfig(m_cfg);
@@ -352,8 +490,12 @@ void CocoonApp::prepareForSleep() {
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
     closePicnicVideo();
+    // #234 P2 Fix: enterSleepState() already persists m_cfg.save() — never double-save on sleep!
+    const bool alreadySleeping = m_sleeping;
     enterSleepState();
-    m_cfg.save();
+    if (alreadySleeping) {
+        m_cfg.save();
+    }
     switchu::commitSdCard("chrysalis-sleep");
 }
 
@@ -361,16 +503,14 @@ void CocoonApp::rebootToHekateStandalone() {
     SetSysProductModel model = SetSysProductModel_Invalid;
     setsysGetProductModel(&model);
     if (model != SetSysProductModel_Nx) {
-        // Mariko / OLED / Lite modchip: Max77620 RTC flag + reboot
         switchu::hekate_rtc::requestMenuOnNextBoot();
         spsmShutdown(true);
         return;
     }
-    // Erista: load bootloader/update.bin (or reboot_payload.bin) into Atmosphère bpc:ams
     const char* payloadPath = nullptr;
     std::error_code ec;
     for (const char* cand : {"sdmc:/bootloader/update.bin", "sdmc:/atmosphere/reboot_payload.bin"}) {
-        if (std::filesystem::is_regular_file(cand, ec) && std::filesystem::file_size(cand, ec) <= 0x24000) {
+        if (fs::is_regular_file(cand, ec) && fs::file_size(cand, ec) <= 0x24000) {
             payloadPath = cand;
             break;
         }
@@ -408,12 +548,14 @@ void CocoonApp::rebootToHekateStandalone() {
 }
 
 void CocoonApp::prepareSafePowerAction() {
+    m_companion.stop();
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
     m_updater.cancelDownload();
     m_sgdb.cancelFetchAll();
     m_utilStop.store(true);
     if (m_utilThread.joinable()) m_utilThread.join();
+    if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
     m_utilStop.store(false);
     m_ytMusic.stop();
     closePicnicVideo();
@@ -426,17 +568,22 @@ void CocoonApp::prepareSafePowerAction() {
 }
 
 void CocoonApp::startAsyncCacheSizeScan() {
-    if (m_utilBusy.exchange(true)) return;
-    if (m_utilThread.joinable()) m_utilThread.join();
+    // #234 P1 Fix: Dedicated m_cacheScanBusy/m_cacheScanThread — NEVER collides with Ping/SD Bench/Clock Sync!
+    if (m_cacheScanBusy.exchange(true)) return;
+    if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
     m_sysSet.sgdbCacheScanning = true;
-    m_utilThread = std::thread([this]() {
-        uint64_t bytes = directorySizeBytes(Config::kSgdbCacheDir, m_utilStop);
+    m_cacheScanThread = std::thread([this]() {
+        const uint64_t sgdbBytes  = directorySizeBytes(Config::kSgdbCacheDir, m_utilStop);
+        const uint64_t albumBytes = scanMultiRootBytes("sdmc:/Nintendo/Album", "Nintendo/Album", m_utilStop);
+        const uint64_t gamesBytes = scanMultiRootBytes("sdmc:/Nintendo/Contents", "Nintendo/Contents", m_utilStop);
+        s_pendingGamesBytes.store(gamesBytes, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingCacheBytes = bytes;
+            m_pendingCacheBytes = sgdbBytes;
+            m_pendingAlbumBytes = albumBytes;
             m_pendingCacheReady = true;
         }
-        m_utilBusy.store(false);
+        m_cacheScanBusy.store(false);
     });
 }
 
@@ -504,6 +651,8 @@ void CocoonApp::openSettings(int tab) {
     m_settingsCursor = 0;
     m_settingsScroll = 0;
     m_settingsFocusContent = true;
+    m_settingsSearchQuery.clear();
+    refreshLockWallpaperCandidates();
     refreshSystemSettingsCache();
     m_audio.play(SoundId::OpenModal);
 }
@@ -624,7 +773,7 @@ void CocoonApp::refreshSystemSettingsCache() {
         s.wakeOnAcChange    = (sl.flags & 2u) != 0;
     }
 
-    // 6. Data & Storage (async SGDB directory scan — fixes M5 main-thread hitch!)
+    // 6. Data, Storage & Atmosphère USB 3.0 Status
     struct statvfs st{};
     if (statvfs("sdmc:/", &st) == 0) {
         s.sdTotalBytes = static_cast<uint64_t>(st.f_blocks) * static_cast<uint64_t>(st.f_frsize);
@@ -639,11 +788,13 @@ void CocoonApp::refreshSystemSettingsCache() {
     if (R_SUCCEEDED(setsysGetPrimaryAlbumStorage(&pas))) {
         s.primaryAlbumStorage = static_cast<int>(pas);
     }
-    s.hasExefsNsp = hasInstalledExefsNsp();
+    s.hasExefsNsp    = hasInstalledExefsNsp();
+    s.usb30Enabled   = m_backup.isUsb30Enabled();
+    s.usb30ActiveHos = m_backup.isUsb30ActiveInHos();
     startAsyncCacheSizeScan();
 }
 
-static std::vector<SettingRow> buildSettingsRows(
+static std::vector<SettingRow> buildTabSettingsRows(
     int tab,
     const Config& cfg,
     const CocoonTheme& theme,
@@ -652,7 +803,8 @@ static std::vector<SettingRow> buildSettingsRows(
     const SteamGridDbClient& sgdb,
     const LibraryManager& lib,
     const SystemSettingsCache& ss,
-    const UpdaterService& updater)
+    const UpdaterService& updater,
+    const BackupService& backup)
 {
     std::vector<SettingRow> rows;
     const auto upSnap = updater.snapshot();
@@ -660,8 +812,177 @@ static std::vector<SettingRow> buildSettingsRows(
                               upSnap.state == UpdateState::Downloading ||
                               upSnap.state == UpdateState::Installing ||
                               upSnap.state == UpdateState::ReadyToReboot);
+
+    auto addToggle = [&](SetId id, const char* sec, std::string lbl, bool state,
+                         const char* desc, uint32_t glyph) {
+        rows.push_back({id, sec, std::move(lbl), state ? "On" : "Off", desc, glyph,
+                        ControlKind::Toggle, state, 0.f, false, false, tab});
+    };
+    auto addSlider = [&](SetId id, const char* sec, std::string lbl, float val01, std::string valTxt,
+                         const char* desc, uint32_t glyph) {
+        rows.push_back({id, sec, std::move(lbl), std::move(valTxt), desc, glyph,
+                        ControlKind::Slider, false, std::clamp(val01, 0.f, 1.f), false, false, tab});
+    };
+    auto addCycle = [&](SetId id, const char* sec, std::string lbl, std::string val,
+                        const char* desc, uint32_t glyph, bool hi = false) {
+        rows.push_back({id, sec, std::move(lbl), std::move(val), desc, glyph,
+                        ControlKind::Cycle, false, 0.f, hi, false, tab});
+    };
+    auto addAction = [&](SetId id, const char* sec, std::string lbl, std::string val,
+                         const char* desc, uint32_t glyph, bool hi = false, bool danger = false) {
+        rows.push_back({id, sec, std::move(lbl), std::move(val), desc, glyph,
+                        ControlKind::Action, false, 0.f, hi, danger, tab});
+    };
+    auto addReadOnly = [&](SetId id, const char* sec, std::string lbl, std::string val,
+                           const char* desc, uint32_t glyph, bool hi = false) {
+        rows.push_back({id, sec, std::move(lbl), std::move(val), desc, glyph,
+                        ControlKind::ReadOnly, false, 0.f, hi, false, tab});
+    };
+
     if (tab == 0) {
-        // ── Tab 0: Cocoon & Home ─────────────────────────────────────────────
+        // ── Tab 0: Chrysalis & Home ──────────────────────────────────────────
+        const char* modeName = (cfg.visualMode == VisualMode::Light) ? "Light Porcelain"
+                             : (cfg.visualMode == VisualMode::Dark)  ? "Dark Slate" : "Frosted Glass";
+        const std::string packName = theme.activePack() ? theme.activePack()->name : "Built-in Default";
+
+        addCycle(SetId::VisualMode, "Appearance & Theme", "Visual Mode", modeName,
+                 "Switch between warm Wii U Light Porcelain, Dark Slate, and real-time deko3d Frosted Glass.",
+                 draw::icon::kPalette);
+        addCycle(SetId::AccentPreset, "Appearance & Theme", "Accent Color Preset",
+                 Config::accentPresetName(cfg.accentPreset),
+                 "Pick a signature highlight tint (Cocoon Mint, Wii U Sky, iiSU Violet, Famicom Coral, Sakura Peach, or Adaptive Game Art).",
+                 draw::icon::kSparkle);
+        addToggle(SetId::AdaptiveAccentGlow, "Appearance & Theme", "Adaptive Accent Glow", cfg.adaptiveAccentGlow,
+                  "Dynamically tint focus halos, badges & accents from the currently focused game's Hero artwork.",
+                  draw::icon::kBlur);
+        addToggle(SetId::AutoDayNight, "Appearance & Theme", "Auto Day / Night Theme", cfg.autoDayNightTheme,
+                  "Automatically uses Light mode from 07:00-19:00 and Dark mode from 19:00-07:00.",
+                  draw::icon::kSun);
+        addCycle(SetId::ThemePack, "Appearance & Theme", "SD Theme Pack", packName,
+                 "Load custom wallpapers, BGM, SFX & palette overrides from sdmc:/switch/ChrysalisNX/themes/.",
+                 draw::icon::kSparkle);
+        addCycle(SetId::CustomLockWallpaper, "Appearance & Theme", "Custom Lock Screen Wallpaper",
+                 lockWallpaperDisplayName(cfg.customLockWallpaper),
+                 "Pick a custom PNG/JPG from wallpapers/ or custom_art/ (X clears back to blurred Hero; upload from phone via QR Companion).",
+                 draw::icon::kLock);
+
+        // Home & Navigation
+        addCycle(SetId::HomeLayout, "Home & Navigation", "Home Layout Mode", layoutShortLabel(cfg.layoutMode),
+                 "Switch between Hero + Glass Shelf, Full Squircle Grid, Cinema Cover Flow (600x900), and Deck Stage.",
+                 draw::icon::kGridView);
+        addCycle(SetId::GridColumns, "Home & Navigation", "Full Grid Columns",
+                 std::to_string(std::clamp(cfg.gridColumns, 4, 7)) + " Columns",
+                 "3DS-style live tile density in Full Grid layout (4 chunky tiles up to 7 compact columns).",
+                 draw::icon::kApps);
+        addCycle(SetId::ShelfRows, "Home & Navigation", "Hero Shelf Rows",
+                 cfg.shelfRows == 1 ? "1 Row" : "2 Rows",
+                 "Display 1 spacious row or 2 stacked rows of tiles beneath the Hero showcase.",
+                 draw::icon::kApps);
+        addCycle(SetId::SortMode, "Home & Navigation", "Sort Library", sortModeLabel(cfg.sortMode),
+                 "Order games by Last Played, A-Z Alphabetical (with A-Z edge scrubber), Most Played, Favorites, or Custom Order.",
+                 draw::icon::kSort);
+        addToggle(SetId::CategoryPills, "Home & Navigation", "Category Filter Pills", cfg.showCategoryPills,
+                  "Show the iiSU quick-filter pill bar (All / Switch / Retro / Homebrew / Favorites / Playing / Backlog) on HOME.",
+                  draw::icon::kFilter);
+        addToggle(SetId::FolderPeekIcons, "Home & Navigation", "2x2 Folder Peek Icons", cfg.folderPeekIcons,
+                  "Preview up to 4 contained game icons inside a frosted Wii U / 3DS pocket on folder tiles.",
+                  draw::icon::kFolder);
+        addToggle(SetId::PlatformBadges, "Home & Navigation", "Platform Micro-Badges", cfg.showPlatformBadges,
+                  "Show crisp iiSU-style top-left system badges (Switch, GBA, DS, 3DS, GC, SNES, HB) on game tiles.",
+                  draw::icon::kGamepad);
+        addToggle(SetId::GreetingBanner, "Home & Navigation", "Boot & Wake Greeting Pill", cfg.showGreetingBanner,
+                  "Show a brief time-of-day welcome pill with battery & title count on boot and wake from sleep.",
+                  draw::icon::kSun);
+        addToggle(SetId::ZlZrPageSkip, "Home & Navigation", "ZL / ZR Fast Page-Skip", cfg.zlZrPageSkip,
+                  "Jump 5 tiles or a full grid page with ZL / ZR on HOME (turn Off for legacy ZL=Theme / ZR=Picnic).",
+                  draw::icon::kChevron);
+        addToggle(SetId::NowPlayingPill, "Home & Navigation", "HOME Now Playing Pill", cfg.showNowPlayingPill,
+                  "Display an animated Now Playing pill with live mini-FFT bars on HOME while music is active.",
+                  draw::icon::kMusic);
+        addCycle(SetId::ReturnAnimStyle, "Home & Navigation", "Return-from-Game Transition",
+                 returnAnimLabel(cfg.returnAnimStyle),
+                 "Visual animation when returning from a suspended game to HOME (zero persistent VRAM after 320ms).",
+                 draw::icon::kFullscreen);
+        addToggle(SetId::PortsRetroHome, "Home & Navigation", "Ports & Retro on HOME", cfg.showPortsRetroOnHome,
+                  "Include Tico ROMs and retro emulators directly on the main HOME shelf instead of Folders only.",
+                  draw::icon::kRetro);
+        addToggle(SetId::HomebrewFolder, "Home & Navigation", "Homebrew Folder", cfg.showHomebrewFolder,
+                  "Show the Homebrew .nro folder on HOME so apps in sdmc:/switch/ are one click away.",
+                  draw::icon::kCode);
+        addToggle(SetId::GiftWrap, "Home & Navigation", "3DS Gift Wrap New Installs", cfg.giftWrapNewInstalls,
+                  "Wrap newly installed Switch games in a 3DS-style gift box that unwraps with a chime on first focus.",
+                  draw::icon::kGift);
+        addAction(SetId::ViewHidden, "Home & Navigation", "Hidden Titles",
+                  cfg.hiddenKeys.empty() ? "None" : (std::to_string(cfg.hiddenKeys.size()) + " Hidden (Open)"),
+                  "Browse hidden titles to launch or restore them back to HOME.",
+                  draw::icon::kHide, !cfg.hiddenKeys.empty());
+        if (!cfg.customOrder.empty() || !cfg.customFolderOrders.empty()) {
+            addAction(SetId::ResetCustomOrder, "Home & Navigation", "Reset Custom Icon Order",
+                      "Restore Default Order",
+                      "Clear saved manual icon positions on HOME and inside folders.",
+                      draw::icon::kMove);
+        }
+        addCycle(SetId::WebBrowserApp, "Home & Navigation", "Web Browser Button",
+                 browserChoiceLabel(cfg.preferredBrowser),
+                 "Choose which homebrew browser or Horizon Web Applet launches from Quick Drawer / Dock.",
+                 draw::icon::kBrowser);
+
+        // Artwork & Services
+        const auto bulk = sgdb.bulkStatus();
+        std::string bulkVal = bulk.active
+            ? (std::to_string(bulk.done) + "/" + std::to_string(bulk.total) + " (Cancel)")
+            : "Download Missing";
+        std::string defUserLabel = "Ask on Launch";
+        if (!cfg.defaultUserUidHex.empty()) {
+            defUserLabel = "Locked Profile";
+            for (const auto& u : sys.accounts()) {
+                if (u.uidHex == cfg.defaultUserUidHex) { defUserLabel = u.nickname; break; }
+            }
+        }
+        addToggle(SetId::ZeroKeyArt, "Artwork & Services", "Zero-Key Instant Art", cfg.zeroKeyArtFallback,
+                  "Automatically fetch Heroes, Logos & Covers from Steam Store, nlib.cc, tinfoil.media & Libretro even with no SGDB key.",
+                  draw::icon::kSparkle);
+        addToggle(SetId::HeroQuality, "Artwork & Services", "High-Quality 720p Heroes", cfg.heroHighQuality,
+                  "Decode Heroes at crisp 1280x720 (On) vs lightweight 640x360 fast cache (Off).",
+                  draw::icon::kHeroView);
+        addAction(SetId::FetchAllSgdb, "Artwork & Services", "Fetch All Missing Artwork", bulkVal,
+                  "Download missing Heroes, Logos & Portrait Covers in background using 2 worker threads.",
+                  draw::icon::kDownload, bulk.active);
+        addToggle(SetId::AutoFetchSgdb, "Artwork & Services", "Auto-Fetch on Browse", cfg.autoFetchSgdb,
+                  "Automatically fetch missing online artwork as you scroll through games on HOME.",
+                  draw::icon::kRefresh);
+        addAction(SetId::AutoImportSgdbKey, "Artwork & Services", "Auto-Import SGDB Key",
+                  "Scan SwitchU / CardsNX / Helium",
+                  "Read-only scan of existing SwitchU, CardsNX, HeliumNX & Cocoon configs to import your SteamGridDB key in 1 tap.",
+                  draw::icon::kKey);
+        addAction(SetId::SetSgdbKey, "Artwork & Services", "SteamGridDB API Key",
+                  cfg.sgdbApiKey.empty() ? "Not Set (Tap to Enter)" : "Configured ••••••",
+                  "Enter your free SteamGridDB API key manually (or paste effortlessly from your phone with QR Companion!).",
+                  draw::icon::kKey);
+        addAction(SetId::SetRaUser, "Artwork & Services", "RetroAchievements User",
+                  cfg.raUsername.empty() ? "Not Set (Tap to Enter)" : cfg.raUsername,
+                  "Your RetroAchievements.org username for tracking retro game trophies.",
+                  draw::icon::kTrophy);
+        addAction(SetId::SetRaKey, "Artwork & Services", "RetroAchievements API Key",
+                  cfg.raApiKey.empty() ? "Not Set (Tap to Enter)" : "Configured ••••••",
+                  "Your RetroAchievements Web API key (paste quickly via QR Phone Companion).",
+                  draw::icon::kKey);
+        addAction(SetId::SyncRa, "Artwork & Services", "Sync RetroAchievements",
+                  cfg.raUsername.empty() ? "Configure Above" : "Refresh Now",
+                  "Refresh your RetroAchievements profile summary and console-scoped progress.",
+                  draw::icon::kRefresh);
+        addToggle(SetId::DiscordRpc, "Artwork & Services", "Discord Rich Presence", cfg.discordRpcEnabled,
+                  "Display your active Switch game on Discord (off by default; zero background pm IPC when disabled).",
+                  draw::icon::kCast);
+        addCycle(SetId::DefaultUser, "Artwork & Services", "Default Launch Profile", defUserLabel,
+                 "Lock game launches to one Switch user profile or ask every time when multiple users exist.",
+                 draw::icon::kPerson);
+        addAction(SetId::RescanAll, "Artwork & Services", "Rescan Libraries",
+                  "Switch / Tico / Themes / Album",
+                  "Rescan installed games, Tico ROMs, SD theme packs, and Picnic Album captures.",
+                  draw::icon::kFolder);
+
+        // Updates & Transfer
         const auto mtpSnap = mtp.snapshot();
         std::string mtpVal = "Off";
         if (mtpSnap.active) {
@@ -677,66 +998,50 @@ static std::vector<SettingRow> buildSettingsRows(
                 mtpVal = "Waiting USB";
             }
         }
-        const auto bulk = sgdb.bulkStatus();
-        std::string bulkVal = bulk.active
-            ? (std::to_string(bulk.done) + "/" + std::to_string(bulk.total) + " (Cancel)")
-            : "Download Missing";
-        const char* modeName = (cfg.visualMode == VisualMode::Light) ? "Light"
-                             : (cfg.visualMode == VisualMode::Dark)  ? "Dark" : "Frosted Glass";
-        const std::string packName = theme.activePack() ? theme.activePack()->name : "Default";
+        addAction(SetId::MtpToggle, "Updates & Transfer", "USB MTP (SD Card)", mtpVal,
+                  "Mount your microSD card over USB-C to transfer files directly from PC without rebooting.",
+                  draw::icon::kUsb, mtpSnap.active);
+        addAction(SetId::CheckUpdate, "Updates & Transfer", "Chrysalis Update", formatUpdaterValue(upSnap),
+                  "Check GitHub Releases for new Chrysalis versions (X force-reinstalls latest release).",
+                  updaterIcon(upSnap), upHighlight);
+        addToggle(SetId::AutoCheckUpdates, "Updates & Transfer", "Auto-Check Updates on Boot", cfg.autoCheckUpdates,
+                  "Quietly check GitHub Releases in the background when Chrysalis starts.",
+                  draw::icon::kRefresh);
 
-        std::string defUserLabel = "Ask on Launch";
-        if (!cfg.defaultUserUidHex.empty()) {
-            defUserLabel = "Locked Profile";
-            for (const auto& u : sys.accounts()) {
-                if (u.uidHex == cfg.defaultUserUidHex) {
-                    defUserLabel = u.nickname;
-                    break;
-                }
-            }
-        }
-
-        rows.push_back({SetId::MtpToggle,        "USB MTP (SD Card)",           mtpVal,                                              draw::icon::kUsb,      mtpSnap.active, false, false, false});
-        rows.push_back({SetId::CheckUpdate,      "Chrysalis Update",            formatUpdaterValue(upSnap),                          updaterIcon(upSnap),   upHighlight,    false, false, false});
-        rows.push_back({SetId::AutoCheckUpdates, "Auto-Check Updates on Boot",  cfg.autoCheckUpdates ? "On (GitHub)" : "Off",        draw::icon::kRefresh,  cfg.autoCheckUpdates, false, true, false});
-        rows.push_back({SetId::FetchAllSgdb,     "Fetch All SGDB Art",          bulkVal,                                             draw::icon::kHeroView, bulk.active,    false, false, false});
-        rows.push_back({SetId::VisualMode,     "Visual Mode",                 modeName,                                            draw::icon::kPalette,  false,          false, true,  false});
-        rows.push_back({SetId::AutoDayNight,   "Auto Day / Night Theme",      cfg.autoDayNightTheme ? "On (7am–7pm)" : "Off",      draw::icon::kSun,      cfg.autoDayNightTheme, false, true, false});
-        rows.push_back({SetId::ThemePack,      "SD Theme Pack",               packName,                                            draw::icon::kSparkle,  false,          false, true,  false});
-        rows.push_back({SetId::HomeLayout,     "Home Layout",                 cfg.layoutMode == HomeLayoutMode::HeroShelf ? "Hero + Shelf" : "Full Grid", draw::icon::kGridView, false, false, true, false});
-        rows.push_back({SetId::ShelfRows,      "Shelf Rows",                  cfg.shelfRows == 1 ? "1 Row" : "2 Rows",             draw::icon::kApps,     false,          false, true,  false});
-        rows.push_back({SetId::SortMode,       "Sort Library",                sortModeLabel(cfg.sortMode),                         draw::icon::kSort,     false,          false, true,  false});
-        if (!cfg.customOrder.empty() || !cfg.customFolderOrders.empty()) {
-            rows.push_back({SetId::ResetCustomOrder, "Reset Custom Icon Order", "Restore default tile arrangement", draw::icon::kMove, false, false, false, false});
-        }
-        rows.push_back({SetId::WebBrowserApp,  "Web Browser Button",          browserChoiceLabel(cfg.preferredBrowser),            draw::icon::kBrowser,  false,          false, true,  false});
-        rows.push_back({SetId::PortsRetroHome, "Ports & Retro on Home",       cfg.showPortsRetroOnHome ? "Shown in Hero/Home" : "Folders Only", draw::icon::kRetro, cfg.showPortsRetroOnHome, false, true, false});
-        rows.push_back({SetId::HomebrewFolder, "Homebrew Folder",             cfg.showHomebrewFolder ? "Shown" : "Hidden",         draw::icon::kCode,     false,          false, true,  false});
-        rows.push_back({SetId::ViewHidden,     "Hidden Titles",               cfg.hiddenKeys.empty() ? "None" : (std::to_string(cfg.hiddenKeys.size()) + " Hidden (Open)"), draw::icon::kHide, !cfg.hiddenKeys.empty(), false, false, false});
-        rows.push_back({SetId::HeroQuality,    "Hero Decode Quality",         cfg.heroHighQuality ? "High (1280px)" : "Fast (640px)", draw::icon::kHeroView, false,       false, true,  false});
-        rows.push_back({SetId::GiftWrap,       "3DS Gift Wrap New Installs",  cfg.giftWrapNewInstalls ? "On" : "Off",              draw::icon::kGift,     cfg.giftWrapNewInstalls, false, true, false});
-        rows.push_back({SetId::LockScreen,     "Chrysalis Wake Lock Screen",  cfg.lockScreenEnabled ? "On" : "Off",                draw::icon::kLock,     cfg.lockScreenEnabled,   false, true, false});
-        rows.push_back({SetId::SocTempPill,    "SoC Temp & GPU MHz Pill",     cfg.showSocTempPill ? "Shown in Top Bar" : "Off",    draw::icon::kSpeed,    cfg.showSocTempPill,     false, true, false});
-        rows.push_back({SetId::DiscordRpc,     "Discord Rich Presence",       cfg.discordRpcEnabled ? "On (In-Game)" : "Off",      draw::icon::kCast,     cfg.discordRpcEnabled,   false, true, false});
-        rows.push_back({SetId::DefaultUser,    "Default Launch Profile",      defUserLabel,                                        draw::icon::kPerson,   false,          false, true,  false});
-        rows.push_back({SetId::AutoFetchSgdb,  "SGDB Auto-Browse",            cfg.autoFetchSgdb ? "On" : "Off (Cache Only)",       draw::icon::kRefresh,  false,          false, true,  false});
-        rows.push_back({SetId::SetSgdbKey,     "SteamGridDB API Key",         cfg.sgdbApiKey.empty() ? "Not Set (Tap to Enter)" : "Configured ••••••", draw::icon::kKey, false, false, false, false});
-        rows.push_back({SetId::SetRaUser,      "RetroAchievements User",      cfg.raUsername.empty() ? "Not Set (Tap to Enter)" : cfg.raUsername, draw::icon::kTrophy, false, false, false, false});
-        rows.push_back({SetId::SetRaKey,       "RetroAchievements API Key",   cfg.raApiKey.empty() ? "Not Set (Tap to Enter)" : "Configured ••••••", draw::icon::kKey, false, false, false, false});
-        rows.push_back({SetId::SyncRa,         "Sync RetroAchievements",      cfg.raUsername.empty() ? "Configure Above" : "Refresh Now", draw::icon::kRefresh, false, false, false, false});
-        rows.push_back({SetId::RescanAll,      "Rescan Libraries",            "Switch / Tico / Themes / Album",                    draw::icon::kFolder,   false,          false, false, false});
     } else if (tab == 1) {
-        // ── Tab 1: Controllers & Sensors ─────────────────────────────────────
+        // ── Tab 1: Controllers & Haptics ─────────────────────────────────────
         std::string vibStr = (ss.vibMasterVol < 0.05f) ? "Off"
                            : (ss.vibMasterVol < 0.75f) ? "Medium (50%)" : "Full (100%)";
-        rows.push_back({SetId::CtrlTester,      "Test Input, Sticks & Rumble", "Open Live Tester",                               draw::icon::kGamepad,   true,  false, false, false});
-        rows.push_back({SetId::FindControllers, "Find Controllers",            "Pulse Rumble 3× on All Pads",                    draw::icon::kVibration, false, false, false, false});
-        rows.push_back({SetId::GripOrder,       "Change Grip / Order",         "Horizon Controller Applet",                      draw::icon::kGroup,     false, false, false, false});
-        rows.push_back({SetId::KeyRemap,        "Change Button Mapping",       "Horizon Key Remapping",                          draw::icon::kTune,      false, false, false, false});
-        rows.push_back({SetId::Vibration,       "Controller Vibration",        vibStr,                                           draw::icon::kVibration, ss.vibMasterVol > 0.05f, false, true, false});
-        rows.push_back({SetId::ProWired,        "Pro Controller Wired Comm.",  ss.usbFullKey ? "On" : "Off",                     draw::icon::kUsb,       ss.usbFullKey, false, true, false});
-        rows.push_back({SetId::NfcToggle,       "NFC (amiibo)",                ss.nfcEnabled ? "On" : "Off",                     draw::icon::kNfc,       ss.nfcEnabled, false, true, false});
-        rows.push_back({SetId::TouchMode,       "Touch-Screen Sensitivity",    ss.touchScreenMode == 0 ? "Stylus" : "Standard",  draw::icon::kTouchApp,  false, false, true, false});
+        addAction(SetId::CtrlTester, "Testing & Pairing", "Test Input, Sticks & Rumble", "Open Live Tester",
+                  "Verify every button, check analog sticks for drift, and test Left/Right HD Rumble motors.",
+                  draw::icon::kGamepad, true);
+        addAction(SetId::FindControllers, "Testing & Pairing", "Find Controllers", "Pulse Rumble 3x",
+                  "Send 3 HD Rumble locator pulses to all currently paired wireless controllers.",
+                  draw::icon::kVibration);
+        addAction(SetId::GripOrder, "Testing & Pairing", "Change Grip / Order", "Controller Applet",
+                  "Launch Horizon OS Controller Support to pair or reorder Joy-Con and Pro Controllers.",
+                  draw::icon::kGroup);
+        addAction(SetId::KeyRemap, "Testing & Pairing", "Change Button Mapping", "Key Remapping",
+                  "Open Horizon OS system button remapping presets.",
+                  draw::icon::kTune);
+
+        addToggle(SetId::TactileHaptics, "Haptics & Hardware", "Tactile HD Rumble Haptics", cfg.tactileHaptics,
+                  "Feather-light 14ms Joy-Con HD Rumble micro-ticks on UI clicks, toggles, roulette ticks & icon drops.",
+                  draw::icon::kVibration);
+        addCycle(SetId::Vibration, "Haptics & Hardware", "System Controller Vibration", vibStr,
+                 "Master Horizon OS HD Rumble intensity across games and HOME.",
+                 draw::icon::kVibration);
+        addToggle(SetId::ProWired, "Haptics & Hardware", "Pro Controller Wired Comm.", ss.usbFullKey,
+                  "Allow Nintendo Switch Pro Controller communication directly over USB cable.",
+                  draw::icon::kUsb);
+        addToggle(SetId::NfcToggle, "Haptics & Hardware", "NFC (amiibo)", ss.nfcEnabled,
+                  "Enable or disable the NFC reader in the right Joy-Con / Pro Controller.",
+                  draw::icon::kNfc);
+        addCycle(SetId::TouchMode, "Haptics & Hardware", "Touch-Screen Sensitivity",
+                 ss.touchScreenMode == 0 ? "Stylus" : "Standard",
+                 "Switch capacitive touchscreen sensitivity between finger (Standard) and capacitive Stylus mode.",
+                 draw::icon::kTouchApp);
+
     } else if (tab == 2) {
         // ── Tab 2: Internet & Bluetooth ──────────────────────────────────────
         const auto& st = sys.status();
@@ -744,44 +1049,136 @@ static std::vector<SettingRow> buildSettingsRows(
             ? ("Connected  •  " + ss.ipAddress)
             : (ss.wifiEnabled ? "Scanning / Not Connected" : "Wireless Disabled");
         const bool airplane = (!ss.wifiEnabled && !ss.btEnabled);
-        rows.push_back({SetId::NetStatus,      "Network Status",          netStat,                          st.wifiConnected ? draw::icon::kWifi : draw::icon::kWifiOff, st.wifiConnected, false, false, true});
-        rows.push_back({SetId::NetConnect,     "Wi-Fi Network Setup",     "Open Horizon NetConnect",        draw::icon::kWifi,      false,          false, false, false});
-        rows.push_back({SetId::WifiToggle,     "Wi-Fi (Wireless LAN)",    ss.wifiEnabled ? "On" : "Off",    draw::icon::kWifi,      ss.wifiEnabled, false, true,  false});
-        rows.push_back({SetId::BtToggle,       "Bluetooth",               ss.btEnabled ? "On" : "Off",      draw::icon::kBluetooth, ss.btEnabled,   false, true,  false});
-        rows.push_back({SetId::BtAudioScan,    "Bluetooth Audio Pairing", ss.btAudioDiscovering ? "Scanning (Tap to Stop)" : "Start Pairing Scan", draw::icon::kHeadset, ss.btAudioDiscovering, false, false, false});
-        rows.push_back({SetId::AirplaneToggle, "Airplane Mode",           airplane ? "On" : "Off",          draw::icon::kAirplane,  airplane,       false, true,  false});
-        rows.push_back({SetId::PingTest,       "Internet Ping Check",     ss.pingTestResult.empty() ? "Run Check" : ss.pingTestResult, draw::icon::kSpeed, false, false, false, false});
-        rows.push_back({SetId::RefreshNet,     "Refresh Network Info",    "Re-poll IP & Signal",            draw::icon::kRefresh,   false,          false, false, false});
+
+        addReadOnly(SetId::NetStatus, "Wireless & Connectivity", "Network Status", netStat,
+                    "Current Switch LAN IP address and Wi-Fi connection status.",
+                    st.wifiConnected ? draw::icon::kWifi : draw::icon::kWifiOff, st.wifiConnected);
+        addAction(SetId::NetConnect, "Wireless & Connectivity", "Wi-Fi Network Setup", "Open NetConnect",
+                  "Launch Horizon OS NetConnect applet to join or configure Wi-Fi networks.",
+                  draw::icon::kWifi);
+        addToggle(SetId::WifiToggle, "Wireless & Connectivity", "Wi-Fi (Wireless LAN)", ss.wifiEnabled,
+                  "Enable or disable the Nintendo Switch Wireless LAN radio.",
+                  draw::icon::kWifi);
+        addToggle(SetId::BtToggle, "Wireless & Connectivity", "Bluetooth", ss.btEnabled,
+                  "Enable or disable the Bluetooth radio for controllers and headphones.",
+                  draw::icon::kBluetooth);
+        addAction(SetId::BtAudioScan, "Wireless & Connectivity", "Bluetooth Audio Pairing",
+                  ss.btAudioDiscovering ? "Scanning (Tap to Stop)" : "Start Pairing Scan",
+                  "Scan for Bluetooth headphones & speakers in pairing mode (QLaunch mode).",
+                  draw::icon::kHeadset, ss.btAudioDiscovering);
+        addToggle(SetId::AirplaneToggle, "Wireless & Connectivity", "Airplane Mode", airplane,
+                  "Quickly disable both Wi-Fi and Bluetooth radios to save battery.",
+                  draw::icon::kAirplane);
+
+        addAction(SetId::PingTest, "Diagnostics", "Internet Ping Check",
+                  ss.pingTestResult.empty() ? "Run Check" : ss.pingTestResult,
+                  "Measure live HTTPS latency to verify internet connectivity.",
+                  draw::icon::kSpeed);
+        addAction(SetId::RefreshNet, "Diagnostics", "Refresh Network Info", "Re-poll IP & Signal",
+                  "Force an immediate poll of IP address, Wi-Fi strength, and radio toggles.",
+                  draw::icon::kRefresh);
+
     } else if (tab == 3) {
         // ── Tab 3: Display & Audio ───────────────────────────────────────────
-        char brBuf[16], sfxBuf[24], bgmBuf[24], usBuf[24];
-        std::snprintf(brBuf, sizeof(brBuf), "%d%%", static_cast<int>(sys.status().brightness * 100.f + 0.5f));
-        std::snprintf(sfxBuf, sizeof(sfxBuf), "%s %d%%", cfg.enableSfx ? "On" : "Off",
-                      static_cast<int>(cfg.sfxVolume * 100.f + 0.5f));
-        std::snprintf(bgmBuf, sizeof(bgmBuf), "%s %d%%", cfg.enableBgm ? "On" : "Off",
-                      static_cast<int>(cfg.bgmVolume * 100.f + 0.5f));
-        std::snprintf(usBuf, sizeof(usBuf), "%d%%", std::clamp(100 - ss.tvUnderscan, 80, 100));
+        char brBuf[16], sfxBuf[16], bgmBuf[16], medBuf[16], usBuf[16];
+        const float br = std::clamp(sys.status().brightness, 0.f, 1.f);
+        const float usFrac = std::clamp(static_cast<float>(20 - ss.tvUnderscan) / 20.f, 0.f, 1.f);
+        std::snprintf(brBuf,  sizeof(brBuf),  "%d%%", static_cast<int>(std::round(br * 100.f)));
+        std::snprintf(usBuf,  sizeof(usBuf),  "%d%%", std::clamp(100 - ss.tvUnderscan, 80, 100));
+        std::snprintf(sfxBuf, sizeof(sfxBuf), "%d%%", static_cast<int>(std::round(cfg.sfxVolume * 100.f)));
+        std::snprintf(bgmBuf, sizeof(bgmBuf), "%d%%", static_cast<int>(std::round(cfg.bgmVolume * 100.f)));
+        std::snprintf(medBuf, sizeof(medBuf), "%d%%", static_cast<int>(std::round(cfg.mediaVolume * 100.f)));
 
-        rows.push_back({SetId::Brightness,    "Screen Brightness",           brBuf,                                      draw::icon::kBrightness, false, false, true, false});
-        rows.push_back({SetId::AutoBright,    "Auto-Brightness",             ss.autoBrightness ? "On" : "Off",           draw::icon::kSun,        ss.autoBrightness, false, true, false});
-        rows.push_back({SetId::BurnIn,        "Screen Burn-In Reduction",    ss.burnInReduction ? "On" : "Off",          draw::icon::kBlur,       ss.burnInReduction, false, true, false});
-        rows.push_back({SetId::SystemTheme,   "Horizon OS System Theme",     ss.systemDarkTheme ? "Basic Black" : "Basic White", draw::icon::kPalette, false, false, true, false});
-        rows.push_back({SetId::TvRes,         "TV Resolution",               tvResLabel(ss.tvResolution),                draw::icon::kTv,         false, false, true, false});
-        rows.push_back({SetId::TvUnderscan,   "Adjust TV Screen Size",       usBuf,                                      draw::icon::kFullscreen, false, false, true, false});
-        rows.push_back({SetId::RgbRange,      "HDMI RGB Range",              rgbRangeLabel(ss.rgbRange),                 draw::icon::kPalette,    false, false, true, false});
-        rows.push_back({SetId::TvPower,       "Match TV Power State",        ss.tvMatchPower ? "On" : "Off",             draw::icon::kPower,      ss.tvMatchPower, false, true, false});
-        rows.push_back({SetId::AudioOut,      "TV Sound Output",             audioOutLabel(ss.audioOutputMode),          draw::icon::kVolume,     false, false, true, false});
-        rows.push_back({SetId::HeadphoneMute, "Mute When Headphones Unplug", ss.speakerAutoMute ? "On" : "Off",          draw::icon::kHeadset,    ss.speakerAutoMute, false, true, false});
-        rows.push_back({SetId::UiSfx,         "Chrysalis UI Sound Effects",  sfxBuf,                                     draw::icon::kVolume,     cfg.enableSfx, false, true, false});
-        rows.push_back({SetId::HomeBgm,       "Chrysalis Home BGM (X: Skip)", bgmBuf,                                    draw::icon::kMusic,      cfg.enableBgm, false, true, false});
+        addSlider(SetId::Brightness, "Display & TV", "Screen Brightness", br, brBuf,
+                  "Adjust handheld display backlight brightness (Left/Right or tap/drag the slider bar).",
+                  draw::icon::kBrightness);
+        addToggle(SetId::AutoBright, "Display & TV", "Auto-Brightness", ss.autoBrightness,
+                  "Use the ambient light sensor to adapt screen brightness automatically.",
+                  draw::icon::kSun);
+        addToggle(SetId::OledIdleDim, "Display & TV", "OLED Idle Dimming (90s)", cfg.oledIdleDim,
+                  "Gently dims HOME after 90 seconds of inactivity to protect Switch OLED screens (never during video).",
+                  draw::icon::kMoon);
+        addToggle(SetId::BurnIn, "Display & TV", "Screen Burn-In Reduction", ss.burnInReduction,
+                  "Enable Horizon OS built-in backlight idle burn-in reduction.",
+                  draw::icon::kBlur);
+        addCycle(SetId::SystemTheme, "Display & TV", "Horizon OS System Theme",
+                 ss.systemDarkTheme ? "Basic Black" : "Basic White",
+                 "Controls the underlying Horizon OS applet theme (eShop, Album, Keyboard, Mii Maker).",
+                 draw::icon::kPalette);
+        addCycle(SetId::TvRes, "Display & TV", "TV Resolution", tvResLabel(ss.tvResolution),
+                 "Output HDMI resolution when docked to a TV or monitor.",
+                 draw::icon::kTv);
+        addSlider(SetId::TvUnderscan, "Display & TV", "Adjust TV Screen Size", usFrac, usBuf,
+                  "Compensate for TV overscan from 80% to 100% live via Horizon display fit.",
+                  draw::icon::kFullscreen);
+        addCycle(SetId::RgbRange, "Display & TV", "HDMI RGB Range", rgbRangeLabel(ss.rgbRange),
+                 "Full Range (0-255) for PC monitors or Limited Range (16-235) for TVs.",
+                 draw::icon::kPalette);
+        addToggle(SetId::TvPower, "Display & TV", "Match TV Power State", ss.tvMatchPower,
+                  "Wake or sleep your TV automatically over HDMI-CEC when docking or sleeping Switch.",
+                  draw::icon::kPower);
+
+        // Audio & Sound Packs
+        addCycle(SetId::SfxPack, "Audio & Sound Packs", "SFX Sound Pack (Audition)",
+                 Config::sfxPackName(cfg.sfxPack),
+                 "Switch procedural Nintendo-inspired UI sound packs (plays an instant preview chime!).",
+                 draw::icon::kSparkle);
+        addCycle(SetId::AmbientBgmMode, "Audio & Sound Packs", "Cozy Ambient BGM",
+                 ambientBgmLabel(cfg.ambientBgmMode),
+                 "Built-in day/night procedural Rhodes & chime ambient loop (Auto plays when music/ folder is empty; audout-only).",
+                 draw::icon::kMusic);
+        addToggle(SetId::UiSfxToggle, "Audio & Sound Packs", "UI Sound Effects", cfg.enableSfx,
+                  "Enable or mute Chrysalis menu navigation & button sound effects.",
+                  draw::icon::kVolume);
+        addSlider(SetId::UiSfxVol, "Audio & Sound Packs", "SFX Volume", cfg.sfxVolume, sfxBuf,
+                  "Adjust menu SFX loudness independently of BGM and YouTube Music.",
+                  draw::icon::kVolume);
+        addToggle(SetId::HomeBgmToggle, "Audio & Sound Packs", "HOME Background Music", cfg.enableBgm,
+                  "Play custom tracks from sdmc:/switch/ChrysalisNX/music/ or Cozy Ambient BGM (X skips track).",
+                  draw::icon::kMusic);
+        addSlider(SetId::HomeBgmVol, "Audio & Sound Packs", "HOME BGM Volume (X: Skip)", cfg.bgmVolume, bgmBuf,
+                  "Adjust HOME menu background music volume without affecting YouTube Music or video clips.",
+                  draw::icon::kMusic);
+        addSlider(SetId::MediaVol, "Audio & Sound Packs", "Media & YouTube Music Volume", cfg.mediaVolume, medBuf,
+                  "Dedicated loudness control for YouTube Music streaming and Picnic MP4 video playback.",
+                  draw::icon::kHeadset);
+        addToggle(SetId::FftVisualizer, "Audio & Sound Packs", "Live FFT Audio Visualizer", cfg.showFftVisualizer,
+                  "Render real-time 32-band logarithmic spectrum bars in YouTube Music, Quick Drawer & HOME pill.",
+                  draw::icon::kBarChart);
+        addCycle(SetId::AudioOut, "Audio & Sound Packs", "TV Sound Output", audioOutLabel(ss.audioOutputMode),
+                 "Configure docked HDMI audio channel output (Mono, Stereo, or Surround).",
+                 draw::icon::kVolume);
+        addToggle(SetId::HeadphoneMute, "Audio & Sound Packs", "Mute When Headphones Unplug", ss.speakerAutoMute,
+                  "Automatically mute speakers when 3.5mm headphones are unplugged.",
+                  draw::icon::kHeadset);
+
     } else if (tab == 4) {
         // ── Tab 4: Sleep Mode ────────────────────────────────────────────────
-        rows.push_back({SetId::HandheldSleep,   "Auto-Sleep (Playing on Console)", handheldSleepLabel(ss.handheldSleepPlan), draw::icon::kBedtime,     false, false, true, false});
-        rows.push_back({SetId::ConsoleSleep,    "Auto-Sleep (Connected to TV)",    consoleSleepLabel(ss.consoleSleepPlan),   draw::icon::kTv,          false, false, true, false});
-        rows.push_back({SetId::MediaSleep,      "Suspend Auto-Sleep for Media",    ss.preventMediaSleep ? "On" : "Off",      draw::icon::kMusic,       ss.preventMediaSleep, false, true, false});
-        rows.push_back({SetId::WakeAc,          "Wake When AC Adapter Unplugged",  ss.wakeOnAcChange ? "On" : "Off",         draw::icon::kBatteryChg,  ss.wakeOnAcChange, false, true, false});
-        rows.push_back({SetId::SleepLockToggle, "Show Lock Screen on Wake",        cfg.lockScreenEnabled ? "On" : "Off",     draw::icon::kLock,        cfg.lockScreenEnabled, false, true, false});
-        rows.push_back({SetId::SleepNow,        "Enter Sleep Mode Now",            "Put Console to Sleep",                   draw::icon::kMoon,        true,  false, false, false});
+        addCycle(SetId::HandheldSleep, "Auto-Sleep & Wake", "Auto-Sleep (Playing on Console)",
+                 handheldSleepLabel(ss.handheldSleepPlan),
+                 "Time before the Switch automatically sleeps while undocked in handheld/tabletop mode.",
+                 draw::icon::kBedtime);
+        addCycle(SetId::ConsoleSleep, "Auto-Sleep & Wake", "Auto-Sleep (Connected to TV)",
+                 consoleSleepLabel(ss.consoleSleepPlan),
+                 "Time before the Switch automatically sleeps while docked to a TV.",
+                 draw::icon::kTv);
+        addToggle(SetId::MediaSleep, "Auto-Sleep & Wake", "Suspend Auto-Sleep for Media", ss.preventMediaSleep,
+                  "Prevent automatic sleep while playing videos or media content.",
+                  draw::icon::kMusic);
+        addToggle(SetId::WakeAc, "Auto-Sleep & Wake", "Wake When AC Adapter Unplugged", ss.wakeOnAcChange,
+                  "Wake the screen briefly when unplugging the USB-C charger.",
+                  draw::icon::kBatteryChg);
+        addToggle(SetId::SleepLockToggle, "Auto-Sleep & Wake", "Show Lock Screen on Wake", cfg.lockScreenEnabled,
+                  "Require 3 taps of the same button when waking from sleep (supports [X] quick-resume & custom wallpaper).",
+                  draw::icon::kLock);
+        addCycle(SetId::SleepLockWall, "Auto-Sleep & Wake", "Lock Screen Wallpaper",
+                 lockWallpaperDisplayName(cfg.customLockWallpaper),
+                 "Cycle custom Lock Screen images from wallpapers/ or custom_art/ (X resets to blurred Hero).",
+                 draw::icon::kHeroView);
+        addAction(SetId::SleepNow, "Auto-Sleep & Wake", "Enter Sleep Mode Now", "Put Console to Sleep",
+                  "Safely commit microSD writes and put your Nintendo Switch into standby.",
+                  draw::icon::kMoon, true);
+
     } else if (tab == 5) {
         // ── Tab 5: Data & Storage ────────────────────────────────────────────
         std::string libSummary = std::to_string(lib.totalSwitchCount()) + " Switch  •  " +
@@ -790,33 +1187,136 @@ static std::vector<SettingRow> buildSettingsRows(
         std::string cacheSzStr = ss.sgdbCacheScanning
             ? "Scanning..."
             : LibraryManager::formatBytes(ss.sgdbCacheBytes);
-        rows.push_back({SetId::AlbumStorage,  "Primary Album Save Location", ss.primaryAlbumStorage == 1 ? "microSD Card" : "System Memory", draw::icon::kPicnic, false, false, true, false});
-        rows.push_back({SetId::LibSummary,    "Installed Library Summary",   libSummary,                                  draw::icon::kApps,     false, false, false, true});
-        rows.push_back({SetId::SdBench,       "microSD Speed Benchmark",     ss.sdBenchResult.empty() ? "Run 8 MiB Test" : ss.sdBenchResult, draw::icon::kSpeed, false, false, false, false});
-        rows.push_back({SetId::ClearArt,      "Clear Chrysalis SGDB Art Cache", cacheSzStr,                              draw::icon::kDelete,   false, true,  false, false});
-        rows.push_back({SetId::RescanStorage, "Rescan Storage & Libraries",  "Refresh Free Space & Games",                draw::icon::kRefresh,  false, false, false, false});
+
+        addCycle(SetId::AlbumStorage, "Storage & Cache", "Primary Album Save Location",
+                 ss.primaryAlbumStorage == 1 ? "microSD Card" : "System Memory",
+                 "Choose whether screenshots and 30-second video clips save to microSD or internal NAND.",
+                 draw::icon::kPicnic);
+        addReadOnly(SetId::LibSummary, "Storage & Cache", "Installed Library Summary", libSummary,
+                    "Total discovered Switch titles, Tico retro ROMs, and Homebrew .nro apps.",
+                    draw::icon::kApps);
+        addAction(SetId::SdBench, "Storage & Cache", "microSD Speed Benchmark",
+                  ss.sdBenchResult.empty() ? "Run 8 MiB Test" : ss.sdBenchResult,
+                  "Run a safe non-blocking 8 MiB read/write throughput test on your microSD card.",
+                  draw::icon::kSpeed);
+        addAction(SetId::ClearArt, "Storage & Cache", "Clear Chrysalis SGDB Art Cache", cacheSzStr,
+                  "Safely clear generated art cache files (preserves custom_art/, kept/ & manual game overrides).",
+                  draw::icon::kDelete, false, true);
+        addAction(SetId::RescanStorage, "Storage & Cache", "Rescan Storage & Libraries",
+                  "Refresh Space, Games & Album",
+                  "Recalculate microSD / NAND breakdown and rescan installed titles and Album captures.",
+                  draw::icon::kRefresh);
+
     } else if (tab == 6) {
         // ── Tab 6: System & Power ────────────────────────────────────────────
-        rows.push_back({SetId::SysCheckUpdate,  "Chrysalis Update (GitHub)",     formatUpdaterValue(upSnap),                updaterIcon(upSnap), upHighlight, false, false, false});
-        rows.push_back({SetId::ClockFormat,     "Clock Format",                  cfg.use24HourClock ? "24-Hour" : "12-Hour", draw::icon::kClock,    false, false, true,  false});
-        rows.push_back({SetId::SyncClockHttps,  "Sync Clock via Internet",       "Public HTTPS Time Sync",                   draw::icon::kRefresh,  false, false, false, false});
-        rows.push_back({SetId::SetManualClock,  "Set Date & Time Manually",      "YYYY-MM-DD HH:MM",                         draw::icon::kEdit,     false, false, false, false});
+        std::string usbVal = ss.usb30Enabled
+            ? (ss.usb30ActiveHos ? "Enabled (Active in HOS)" : "Enabled (Reboot to Apply)")
+            : (backup.usb30RebootNeeded() ? "Off (Reboot to Apply)" : "Off");
+
+        addAction(SetId::ToolCompanion, "Power-User Tools", "QR Phone-to-Switch Companion", "Scan QR on Phone",
+                  "Start temporary LAN companion to paste API keys, upload Wallpapers/Heroes & download Picnic captures.",
+                  draw::icon::kCast, true);
+        addAction(SetId::ToolSysmodules, "Power-User Tools", "Atmosphère Sysmodules Manager", "Manage boot2.flag",
+                  "Inspect live running sysmodules and safely toggle boot flags (critical system IDs protected).",
+                  draw::icon::kTune);
+        addAction(SetId::ToolHbUpdater, "Power-User Tools", "HB App Store .nro Updater", "Check Homebrew Updates",
+                  "Scan /switch/**/*.nro against HB App Store and update apps atomically with CRC & NRO0 verification.",
+                  draw::icon::kDownload);
+        addAction(SetId::ToolBackups, "Power-User Tools", "Config Backup & Restore", "Snapshots & Recovery",
+                  "Create timestamped snapshots of config.json & SGDB overrides, or restore anytime with auto pre_restore safety.",
+                  draw::icon::kSave);
+        addAction(SetId::ToolPlaytimeChart, "Power-User Tools", "Playtime Insights & Bar Chart", "Top 20 Most Played",
+                  "Explore visual playtime bar rankings (All-Time & Last 7 Days) and jump directly to any game.",
+                  draw::icon::kBarChart);
+        addToggle(SetId::Usb30Force, "Power-User Tools", "Force USB 3.0 (Atmosphère)", ss.usb30Enabled,
+                  "Safely edits [usb] usb30_force_enabled in system_settings.ini (preserves comments & backs up original; reboot to apply).",
+                  draw::icon::kUsb);
+        rows.back().value = usbVal;
+        addToggle(SetId::SocTempPill, "Power-User Tools", "SoC Temp & GPU MHz Pill", cfg.showSocTempPill,
+                  "Show live SoC temperature and GPU frequency in the top-right status pill on HOME.",
+                  draw::icon::kSpeed);
+
+        addAction(SetId::SysCheckUpdate, "Updates & Clock", "Chrysalis Update (GitHub)", formatUpdaterValue(upSnap),
+                  "Check GitHub Releases for Chrysalis updates (X force-reinstalls latest version).",
+                  updaterIcon(upSnap), upHighlight);
+        addCycle(SetId::ClockFormat, "Updates & Clock", "Clock Format",
+                 cfg.use24HourClock ? "24-Hour" : "12-Hour",
+                 "Choose 12-hour AM/PM or 24-hour clock format on HOME and Lock Screen.",
+                 draw::icon::kClock);
+        addAction(SetId::SyncClockHttps, "Updates & Clock", "Sync Clock via Internet", "Public HTTPS Time Sync",
+                  "Sync console clock cleanly via HTTPS Date header without Nintendo servers.",
+                  draw::icon::kRefresh);
+        addAction(SetId::SetManualClock, "Updates & Clock", "Set Date & Time Manually", "YYYY-MM-DD HH:MM",
+                  "Enter an exact system date and time using Chrysalis's native keyboard.",
+                  draw::icon::kEdit);
+
         if (DaemonBridge::isQLaunchBuild()) {
-            rows.push_back({SetId::NativeAlbum, "Horizon Native Album",          "Open System Album Applet",                 draw::icon::kPicnic,   false, false, false, false});
-            rows.push_back({SetId::MiiEditor,   "Mii Editor",                    "Open System Mii Maker",                    draw::icon::kPerson,   false, false, false, false});
+            addAction(SetId::NativeAlbum, "System Applets & Power", "Horizon Native Album", "System Album Applet",
+                      "Open Nintendo Switch's built-in Album applet.",
+                      draw::icon::kPicnic);
+            addAction(SetId::MiiEditor, "System Applets & Power", "Mii Editor", "System Mii Maker",
+                      "Open Nintendo Switch's built-in Mii Maker applet.",
+                      draw::icon::kPerson);
         }
-        rows.push_back({SetId::SysSleepNow,     "Sleep Mode",                    "Put Switch to Sleep",                      draw::icon::kBedtime,  false, false, false, false});
-        rows.push_back({SetId::RebootHekate,    "Reboot to Hekate",              "Erista Payload / Mariko RTC Menu",         draw::icon::kRestart,  true,  false, false, false});
-        rows.push_back({SetId::RestartConsole,  "Restart Console",               "Reboot Horizon OS (AutoRCM-safe)",         draw::icon::kRefresh,  false, true,  false, false});
-        rows.push_back({SetId::PowerOffConsole, "Power Off Console",             "Full Shutdown",                            draw::icon::kPower,    false, true,  false, false});
+        addAction(SetId::SysSleepNow, "System Applets & Power", "Sleep Mode", "Put Switch to Sleep",
+                  "Commit SD writes and put your console into sleep standby.",
+                  draw::icon::kBedtime);
+        addAction(SetId::RebootHekate, "System Applets & Power", "Reboot to Hekate", "Payload / Mariko RTC",
+                  "Safely flush microSD writes and boot straight into Hekate's menu.",
+                  draw::icon::kRestart, true);
+        addAction(SetId::RestartConsole, "System Applets & Power", "Restart Console", "Reboot Horizon OS",
+                  "Safely commit SD writes and perform an AutoRCM-safe restart.",
+                  draw::icon::kRefresh, false, true);
+        addAction(SetId::PowerOffConsole, "System Applets & Power", "Power Off Console", "Full Shutdown",
+                  "Safely commit SD writes and power off your Switch completely.",
+                  draw::icon::kPower, false, true);
         if (DaemonBridge::isQLaunchBuild() || ss.hasExefsNsp) {
-            rows.push_back({SetId::DisableCocoon, "Disable Custom HOME (Stock)", "Revert 0100000000001000 & Reboot",         draw::icon::kWarning,  false, true,  false, false});
+            addAction(SetId::DisableCocoon, "System Applets & Power", "Disable Custom HOME (Stock)",
+                      "Revert 0100000000001000",
+                      "Rename Chrysalis's exefs.nsp to .disabled and reboot into stock Horizon HOME.",
+                      draw::icon::kWarning, false, true);
         }
         if (!DaemonBridge::isQLaunchBuild()) {
-            rows.push_back({SetId::ExitToHbMenu, "Exit Chrysalis",               "Return to Homebrew Menu",                  draw::icon::kBack,     false, false, false, false});
+            addAction(SetId::ExitToHbMenu, "System Applets & Power", "Exit Chrysalis", "Return to Homebrew Menu",
+                      "Close Chrysalis cleanly and return to hbmenu.",
+                      draw::icon::kBack);
         }
     }
     return rows;
+}
+
+static std::vector<SettingRow> buildActiveSettingsRows(
+    int activeTab,
+    const std::string& searchQuery,
+    const Config& cfg,
+    const CocoonTheme& theme,
+    const SystemInfo& sys,
+    const MtpService& mtp,
+    const SteamGridDbClient& sgdb,
+    const LibraryManager& lib,
+    const SystemSettingsCache& ss,
+    const UpdaterService& updater,
+    const BackupService& backup)
+{
+    if (searchQuery.empty()) {
+        return buildTabSettingsRows(activeTab, cfg, theme, sys, mtp, sgdb, lib, ss, updater, backup);
+    }
+    const std::string qLower = toLowerAsciiSet(searchQuery);
+    std::vector<SettingRow> matched;
+    for (int t = 0; t < kTabCount; ++t) {
+        auto tabRows = buildTabSettingsRows(t, cfg, theme, sys, mtp, sgdb, lib, ss, updater, backup);
+        for (auto& r : tabRows) {
+            if (containsCaseInsensitive(r.label, qLower) ||
+                containsCaseInsensitive(r.value, qLower) ||
+                containsCaseInsensitive(r.section, qLower) ||
+                containsCaseInsensitive(r.description, qLower) ||
+                containsCaseInsensitive(kTabs[t].name, qLower)) {
+                r.section = kTabs[t].name;
+                matched.push_back(std::move(r));
+            }
+        }
+    }
+    return matched;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -907,7 +1407,25 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         }
     }
 
-    if (in.isDown(nxui::Button::B) || in.isDown(nxui::Button::Plus)) {
+    // Backspace / Close: if a search filter is active, B clears search first; second B closes Settings!
+    if (in.isDown(nxui::Button::B)) {
+        if (!m_settingsSearchQuery.empty()) {
+            m_settingsSearchQuery.clear();
+            m_settingsCursor = 0;
+            m_settingsScroll = 0;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (m_ctrlRumbleTimer > 0.f) {
+            m_ctrlRumbleTimer = 0.f;
+            sendVibPulse(0, 0.f);
+        }
+        m_settingsOpen = false;
+        m_cfg.save();
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    if (in.isDown(nxui::Button::Plus)) {
         if (m_ctrlRumbleTimer > 0.f) {
             m_ctrlRumbleTimer = 0.f;
             sendVibPulse(0, 0.f);
@@ -918,8 +1436,25 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         return;
     }
 
+    auto openSettingsSearch = [&]() {
+        openKeyboard("Search Settings (empty to clear)", [this](const std::string& q) {
+            m_settingsSearchQuery = q;
+            m_settingsCursor = 0;
+            m_settingsScroll = 0;
+            m_audio.play(SoundId::Select);
+        }, true);
+        m_kbdText = m_settingsSearchQuery;
+    };
+
+    // [Y] opens live cross-tab Settings Search!
+    if (in.isDown(nxui::Button::Y)) {
+        openSettingsSearch();
+        return;
+    }
+
     // L / R (and ZL / ZR) switch between the 7 System Settings tabs smoothly
     if (in.isDown(nxui::Button::L) || in.isDown(nxui::Button::ZL)) {
+        m_settingsSearchQuery.clear();
         m_settingsTab = (m_settingsTab + kTabCount - 1) % kTabCount;
         m_settingsCursor = 0;
         m_settingsScroll = 0;
@@ -927,6 +1462,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         return;
     }
     if (in.isDown(nxui::Button::R) || in.isDown(nxui::Button::ZR)) {
+        m_settingsSearchQuery.clear();
         m_settingsTab = (m_settingsTab + 1) % kTabCount;
         m_settingsCursor = 0;
         m_settingsScroll = 0;
@@ -934,16 +1470,30 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         return;
     }
 
-    auto rows = buildSettingsRows(m_settingsTab, m_cfg, m_theme, m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater);
+    auto rows = buildActiveSettingsRows(m_settingsTab, m_settingsSearchQuery, m_cfg, m_theme,
+                                        m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater, m_backup);
     const int n = static_cast<int>(rows.size());
     if (n > 0) m_settingsCursor = std::clamp(m_settingsCursor, 0, n - 1);
 
-    // Touch handling (tabs on left + rows on right)
+    // Touch handling (tabs, search pill, clear chip, slider direct scrub, & rows)
     bool touchActivate = false;
+    float touchSliderFrac = -1.f;
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
+        if (!m_settingsSearchQuery.empty() && s_searchClearRect.width > 0.f && s_searchClearRect.contains(tx, ty)) {
+            m_settingsSearchQuery.clear();
+            m_settingsCursor = 0;
+            m_settingsScroll = 0;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (m_settingsSearchRect.width > 0.f && m_settingsSearchRect.contains(tx, ty)) {
+            openSettingsSearch();
+            return;
+        }
         for (int t = 0; t < kTabCount; ++t) {
             if (m_settingsTabRects[t].contains(tx, ty)) {
+                m_settingsSearchQuery.clear();
                 m_settingsTab = t;
                 m_settingsCursor = 0;
                 m_settingsScroll = 0;
@@ -955,6 +1505,11 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (m_settingsRowRects[i].width > 0.f && m_settingsRowRects[i].contains(tx, ty)) {
                 m_settingsCursor = static_cast<int>(i);
                 touchActivate = true;
+                if (i < s_sliderTrackRects.size() && s_sliderTrackRects[i].width > 12.f &&
+                    s_sliderTrackRects[i].expanded(6.f).contains(tx, ty)) {
+                    const float trackW = std::max(24.f, s_sliderTrackRects[i].width - 68.f);
+                    touchSliderFrac = std::clamp((tx - (s_sliderTrackRects[i].x + 9.f)) / trackW, 0.f, 1.f);
+                }
                 break;
             }
         }
@@ -972,19 +1527,47 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         }
     }
-    if (n == 0) return;
+    if (n == 0) {
+        if (in.isDown(nxui::Button::X) && !m_settingsSearchQuery.empty()) {
+            m_settingsSearchQuery.clear();
+            m_settingsCursor = 0;
+            m_settingsScroll = 0;
+            m_audio.play(SoundId::Back);
+        }
+        return;
+    }
 
     const SetId act = rows[m_settingsCursor].id;
 
-    // [X] on Home BGM row skips BGM track; [X] on Update row force-reinstalls latest GitHub release
-    if (in.isDown(nxui::Button::X) && act == SetId::HomeBgm) {
-        std::string track = m_audio.nextTrack();
-        if (!track.empty()) showToast("Now Playing: " + track, 2.0f);
-        return;
-    }
-    if (in.isDown(nxui::Button::X) && (act == SetId::CheckUpdate || act == SetId::SysCheckUpdate)) {
-        triggerChrysalisUpdateAction(true);
-        return;
+    // Contextual [X] shortcuts
+    if (in.isDown(nxui::Button::X)) {
+        if (act == SetId::HomeBgmToggle || act == SetId::HomeBgmVol) {
+            std::string track = m_audio.nextTrack();
+            if (!track.empty()) showToast("Now Playing: " + track, 2.0f);
+            return;
+        }
+        if (act == SetId::CheckUpdate || act == SetId::SysCheckUpdate) {
+            triggerChrysalisUpdateAction(true);
+            return;
+        }
+        if (act == SetId::CustomLockWallpaper || act == SetId::SleepLockWall) {
+            if (!m_cfg.customLockWallpaper.empty()) {
+                m_cfg.customLockWallpaper.clear();
+                clearLockWallpaper();
+                m_cfg.save();
+                m_audio.play(SoundId::ToggleOff);
+                triggerHapticTick();
+                showToast("Lock Screen Wallpaper cleared", 2.0f);
+            }
+            return;
+        }
+        if (!m_settingsSearchQuery.empty()) {
+            m_settingsSearchQuery.clear();
+            m_settingsCursor = 0;
+            m_settingsScroll = 0;
+            m_audio.play(SoundId::Back);
+            return;
+        }
     }
 
     const int delta = nav.right ? 1 : (nav.left ? -1 : 0);
@@ -993,87 +1576,111 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
 
     const int step = delta != 0 ? delta : 1;
 
+    auto applyAccentLive = [&]() {
+        nxui::Color sgdbAcc = m_sgdb.focusedAccentColor();
+        bool hasSgdb = m_sgdb.hasFocusedAccentColor();
+        const bool allowAdaptive = hasSgdb && m_cfg.adaptiveAccentGlow;
+        const int effPreset = (m_cfg.accentPreset == 5 && !m_cfg.adaptiveAccentGlow) ? 0 : m_cfg.accentPreset;
+        m_theme.applyAccentColor(CocoonTheme::accentColorForPreset(effPreset, &sgdbAcc, allowAdaptive));
+    };
+
     switch (act) {
-        // ── Tab 0: Cocoon & Home ─────────────────────────────────────────────
-        case SetId::MtpToggle: {
-            if (!pressA) return;
-            if (m_updater.isInstalling()) {
-                showToast("Wait for Chrysalis update to finish installing!", 2.5f);
-                m_audio.play(SoundId::Back);
-                return;
-            }
-            bool on = m_mtp.toggle();
-            m_audio.play(on ? SoundId::ToggleOn : SoundId::ToggleOff);
-            if (on) showToast("USB MTP Active — plug Switch into PC!", 2.4f);
-            else {
-                const bool reloaded = syncExternalConfigAfterMtp(true);
-                auto snap = m_mtp.snapshot();
-                if (!snap.errorText.empty()) {
-                    showToast(snap.errorText, 2.2f);
-                } else if (reloaded) {
-                    showToast("USB MTP Stopped — Config reloaded from SD!", 2.4f);
-                } else {
-                    showToast("USB MTP Stopped", 2.2f);
-                }
-            }
-            return;
-        }
-        case SetId::CheckUpdate:
-        case SetId::SysCheckUpdate: {
-            if (!pressA) return;
-            triggerChrysalisUpdateAction(false);
-            return;
-        }
-        case SetId::AutoCheckUpdates: {
-            m_cfg.autoCheckUpdates = !m_cfg.autoCheckUpdates;
-            m_audio.play(m_cfg.autoCheckUpdates ? SoundId::ToggleOn : SoundId::ToggleOff);
-            m_cfg.save();
-            showToast(m_cfg.autoCheckUpdates ? "Auto-check updates on launch enabled" : "Auto-check updates disabled", 2.0f);
-            return;
-        }
-        case SetId::FetchAllSgdb: {
-            if (!pressA) return;
-            auto st = m_sgdb.bulkStatus();
-            if (st.active) {
-                m_sgdb.cancelFetchAll();
-                showToast("Cancelled SteamGridDB bulk download", 2.0f);
-            } else {
-                auto targets = m_lib.allArtTargets();
-                m_sgdb.startFetchAll(std::move(targets));
-                showToast("Downloading missing SteamGridDB Heroes & Logos...", 2.5f);
-            }
-            m_audio.play(SoundId::Select);
-            return;
-        }
+        // ── Tab 0: Appearance & Theme ────────────────────────────────────────
         case SetId::VisualMode: {
             int m = (static_cast<int>(m_cfg.visualMode) + step + 3) % 3;
             m_cfg.visualMode = static_cast<VisualMode>(m);
-            m_cfg.autoDayNightTheme = false; // Manual pick overrides auto schedule
+            m_cfg.autoDayNightTheme = false;
             m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
+            applyAccentLive();
             m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
             m_cfg.save();
             return;
         }
+        case SetId::AccentPreset: {
+            m_cfg.accentPreset = (m_cfg.accentPreset + step + 6) % 6;
+            applyAccentLive();
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            showToast(std::string("Accent: ") + Config::accentPresetName(m_cfg.accentPreset), 1.8f);
+            return;
+        }
+        case SetId::AdaptiveAccentGlow:
+            m_cfg.adaptiveAccentGlow = !m_cfg.adaptiveAccentGlow;
+            applyAccentLive();
+            m_audio.play(m_cfg.adaptiveAccentGlow ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
         case SetId::AutoDayNight:
             m_cfg.autoDayNightTheme = !m_cfg.autoDayNightTheme;
             m_lastAutoThemeHour = -1;
             if (m_cfg.autoDayNightTheme) updateAutoDayNightTheme();
             m_audio.play(m_cfg.autoDayNightTheme ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
             m_cfg.save();
             return;
         case SetId::ThemePack:
             cycleThemePack(step);
+            applyAccentLive();
             m_audio.play(SoundId::Select);
             return;
-        case SetId::HomeLayout:
-            m_cfg.layoutMode = (m_cfg.layoutMode == HomeLayoutMode::HeroShelf)
-                                   ? HomeLayoutMode::FullGrid : HomeLayoutMode::HeroShelf;
-            m_audio.play(SoundId::Select);
+        case SetId::CustomLockWallpaper:
+        case SetId::SleepLockWall: {
+            if (s_lockWallCandidates.empty()) refreshLockWallpaperCandidates();
+            const int total = static_cast<int>(s_lockWallCandidates.size()) + 1;
+            if (total <= 1) {
+                if (!m_cfg.customLockWallpaper.empty()) {
+                    m_cfg.customLockWallpaper.clear();
+                    clearLockWallpaper();
+                    m_cfg.save();
+                    showToast("Lock Screen Wallpaper cleared", 2.0f);
+                } else {
+                    showToast("No images in wallpapers/ — upload from phone via QR Companion!", 2.8f);
+                }
+                m_audio.play(SoundId::Back);
+                return;
+            }
+            int cur = 0;
+            for (size_t i = 0; i < s_lockWallCandidates.size(); ++i) {
+                if (s_lockWallCandidates[i] == m_cfg.customLockWallpaper) {
+                    cur = static_cast<int>(i) + 1;
+                    break;
+                }
+            }
+            const int next = (cur + step + total) % total;
+            if (next == 0) {
+                m_cfg.customLockWallpaper.clear();
+                clearLockWallpaper();
+                showToast("Lock Screen Wallpaper: Blurred Hero (Default)", 2.0f);
+            } else {
+                m_cfg.customLockWallpaper = s_lockWallCandidates[next - 1];
+                loadLockWallpaper();
+                showToast("Lock Screen Wallpaper: " + lockWallpaperDisplayName(m_cfg.customLockWallpaper), 2.2f);
+            }
             m_cfg.save();
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
             return;
+        }
+
+        // ── Tab 0: Home & Navigation ─────────────────────────────────────────
+        case SetId::HomeLayout:
+            cycleHomeLayout(step);
+            m_audio.play(SoundId::Select);
+            return;
+        case SetId::GridColumns: {
+            int nextCols = m_cfg.gridColumns + step;
+            if (nextCols > 7) nextCols = 4;
+            if (nextCols < 4) nextCols = 7;
+            applyGridColumns(nextCols);
+            return;
+        }
         case SetId::ShelfRows:
             m_cfg.shelfRows = (m_cfg.shelfRows == 1) ? 2 : 1;
             m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
             m_cfg.save();
             return;
         case SetId::SortMode: {
@@ -1081,9 +1688,94 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.sortMode = static_cast<SortMode>(sm);
             rebuildVisibleList(true);
             m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
             m_cfg.save();
             return;
         }
+        case SetId::CategoryPills:
+            m_cfg.showCategoryPills = !m_cfg.showCategoryPills;
+            if (!m_cfg.showCategoryPills && m_categoryFilter != CategoryFilter::All) {
+                setCategoryFilter(CategoryFilter::All, false);
+            }
+            m_audio.play(m_cfg.showCategoryPills ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::FolderPeekIcons:
+            m_cfg.folderPeekIcons = !m_cfg.folderPeekIcons;
+            m_audio.play(m_cfg.folderPeekIcons ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::PlatformBadges:
+            m_cfg.showPlatformBadges = !m_cfg.showPlatformBadges;
+            m_audio.play(m_cfg.showPlatformBadges ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::GreetingBanner:
+            m_cfg.showGreetingBanner = !m_cfg.showGreetingBanner;
+            m_audio.play(m_cfg.showGreetingBanner ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::ZlZrPageSkip:
+            m_cfg.zlZrPageSkip = !m_cfg.zlZrPageSkip;
+            m_audio.play(m_cfg.zlZrPageSkip ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::NowPlayingPill:
+            m_cfg.showNowPlayingPill = !m_cfg.showNowPlayingPill;
+            m_audio.play(m_cfg.showNowPlayingPill ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::ReturnAnimStyle:
+            m_cfg.returnAnimStyle = (m_cfg.returnAnimStyle + step + 3) % 3;
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::PortsRetroHome:
+            m_cfg.showPortsRetroOnHome = !m_cfg.showPortsRetroOnHome;
+            rebuildVisibleList(true);
+            showToast(m_cfg.showPortsRetroOnHome
+                          ? "Ports & Retro games now appear on HOME"
+                          : "Ports & Retro games kept inside Folders only", 2.2f);
+            m_audio.play(m_cfg.showPortsRetroOnHome ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::HomebrewFolder:
+            m_cfg.showHomebrewFolder = !m_cfg.showHomebrewFolder;
+            if (m_cfg.showHomebrewFolder) m_lib.startScan(m_cfg);
+            rebuildVisibleList(true);
+            m_audio.play(m_cfg.showHomebrewFolder ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::GiftWrap:
+            m_cfg.giftWrapNewInstalls = !m_cfg.giftWrapNewInstalls;
+            m_audio.play(m_cfg.giftWrapNewInstalls ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::ViewHidden:
+            if (!pressA) return;
+            if (m_cfg.hiddenKeys.empty()) {
+                showToast("No hidden titles", 1.8f);
+                m_audio.play(SoundId::Back);
+                return;
+            }
+            m_activeFolder = "hidden";
+            m_searchQuery.clear();
+            m_settingsOpen = false;
+            m_screen = ActiveScreen::Home;
+            m_dockFocused = false;
+            rebuildVisibleList(false);
+            m_audio.play(SoundId::Select);
+            return;
         case SetId::ResetCustomOrder:
             if (!pressA) return;
             openConfirmModal(
@@ -1110,60 +1802,111 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             return;
         }
-        case SetId::PortsRetroHome:
-            m_cfg.showPortsRetroOnHome = !m_cfg.showPortsRetroOnHome;
-            rebuildVisibleList(true);
-            showToast(m_cfg.showPortsRetroOnHome
-                          ? "Ports & Retro games now appear on Home / Hero View"
-                          : "Ports & Retro games kept inside Folders only", 2.2f);
-            m_audio.play(m_cfg.showPortsRetroOnHome ? SoundId::ToggleOn : SoundId::ToggleOff);
+
+        // ── Tab 0: Artwork & Services ────────────────────────────────────────
+        case SetId::ZeroKeyArt:
+            m_cfg.zeroKeyArtFallback = !m_cfg.zeroKeyArtFallback;
+            m_sgdb.setZeroKeyFallback(m_cfg.zeroKeyArtFallback);
+            m_lastArtKey.clear();
+            m_audio.play(m_cfg.zeroKeyArtFallback ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
             m_cfg.save();
-            return;
-        case SetId::HomebrewFolder:
-            m_cfg.showHomebrewFolder = !m_cfg.showHomebrewFolder;
-            if (m_cfg.showHomebrewFolder) m_lib.startScan(m_cfg);
-            rebuildVisibleList(true);
-            m_audio.play(m_cfg.showHomebrewFolder ? SoundId::ToggleOn : SoundId::ToggleOff);
-            m_cfg.save();
-            return;
-        case SetId::ViewHidden:
-            if (!pressA) return;
-            if (m_cfg.hiddenKeys.empty()) {
-                showToast("No hidden titles", 1.8f);
-                m_audio.play(SoundId::Back);
-                return;
-            }
-            m_activeFolder = "hidden";
-            m_searchQuery.clear();
-            m_settingsOpen = false;
-            m_screen = ActiveScreen::Home;
-            m_dockFocused = false;
-            rebuildVisibleList(false);
-            m_audio.play(SoundId::Select);
             return;
         case SetId::HeroQuality:
             m_cfg.heroHighQuality = !m_cfg.heroHighQuality;
             m_sgdb.setHighQuality(m_cfg.heroHighQuality);
             m_lastArtKey.clear();
+            m_audio.play(m_cfg.heroHighQuality ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            showToast(m_cfg.heroHighQuality ? "Hero Quality: High (1280x720)" : "Hero Quality: Fast (640x360)", 2.0f);
+            return;
+        case SetId::FetchAllSgdb: {
+            if (!pressA) return;
+            auto st = m_sgdb.bulkStatus();
+            if (st.active) {
+                m_sgdb.cancelFetchAll();
+                showToast("Cancelled artwork bulk download", 2.0f);
+            } else {
+                auto targets = m_lib.allArtTargets();
+                m_sgdb.startFetchAll(std::move(targets));
+                showToast("Downloading missing Heroes, Logos & Covers...", 2.5f);
+            }
             m_audio.play(SoundId::Select);
+            return;
+        }
+        case SetId::AutoFetchSgdb:
+            m_cfg.autoFetchSgdb = !m_cfg.autoFetchSgdb;
+            m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
+            m_audio.play(m_cfg.autoFetchSgdb ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
             m_cfg.save();
             return;
-        case SetId::GiftWrap:
-            m_cfg.giftWrapNewInstalls = !m_cfg.giftWrapNewInstalls;
-            m_audio.play(m_cfg.giftWrapNewInstalls ? SoundId::ToggleOn : SoundId::ToggleOff);
-            m_cfg.save();
+        case SetId::AutoImportSgdbKey: {
+            if (!pressA) return;
+            std::string foundKey = SteamGridDbClient::autoImportApiKey();
+            if (!foundKey.empty()) {
+                m_cfg.sgdbApiKey = foundKey;
+                m_cfg.save();
+                m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
+                m_lastArtKey.clear();
+                m_audio.play(SoundId::Select);
+                triggerHapticTick();
+                showToast("Auto-imported SteamGridDB API key!", 2.4f);
+            } else {
+                m_audio.play(SoundId::Back);
+                showToast("No SGDB key found in SwitchU / CardsNX / HeliumNX", 2.6f);
+            }
             return;
-        case SetId::LockScreen:
-        case SetId::SleepLockToggle:
-            m_cfg.lockScreenEnabled = !m_cfg.lockScreenEnabled;
-            m_daemon.setLockScreenConfig(m_cfg.lockScreenEnabled);
-            m_audio.play(m_cfg.lockScreenEnabled ? SoundId::ToggleOn : SoundId::ToggleOff);
-            m_cfg.save();
+        }
+        case SetId::SetSgdbKey:
+            if (pressA) {
+                openKeyboard("SteamGridDB API Key", [this](const std::string& v) {
+                    m_cfg.sgdbApiKey = v;
+                    m_cfg.save();
+                    m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
+                    m_lastArtKey.clear();
+                    showToast(v.empty() ? "SteamGridDB API key cleared" : "SteamGridDB API key saved!", 2.2f);
+                }, true);
+                m_kbdText = m_cfg.sgdbApiKey;
+            }
             return;
-        case SetId::SocTempPill:
-            m_cfg.showSocTempPill = !m_cfg.showSocTempPill;
-            m_audio.play(m_cfg.showSocTempPill ? SoundId::ToggleOn : SoundId::ToggleOff);
-            m_cfg.save();
+        case SetId::SetRaUser:
+            if (pressA) {
+                openKeyboard("RetroAchievements Username", [this](const std::string& v) {
+                    m_cfg.raUsername = v;
+                    m_cfg.save();
+                    m_ra.shutdown();
+                    m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
+                    m_social.updateConfig(m_cfg);
+                    m_cachedDetailsRaRev = ~0ULL;
+                    m_cachedGlobalRaRev = ~0ULL;
+                    showToast(v.empty() ? "RetroAchievements username cleared" : "RetroAchievements username updated", 2.0f);
+                }, true);
+                m_kbdText = m_cfg.raUsername;
+            }
+            return;
+        case SetId::SetRaKey:
+            if (pressA) {
+                openKeyboard("RetroAchievements Web API Key", [this](const std::string& v) {
+                    m_cfg.raApiKey = v;
+                    m_cfg.save();
+                    m_ra.shutdown();
+                    m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
+                    m_social.updateConfig(m_cfg);
+                    m_cachedDetailsRaRev = ~0ULL;
+                    m_cachedGlobalRaRev = ~0ULL;
+                    showToast(v.empty() ? "RA API key cleared" : "RetroAchievements API key saved!", 2.2f);
+                }, true);
+                m_kbdText = m_cfg.raApiKey;
+            }
+            return;
+        case SetId::SyncRa:
+            if (pressA) {
+                m_ra.refreshUserSummary();
+                showToast("Refreshing RetroAchievements...", 2.0f);
+                m_audio.play(SoundId::Select);
+            }
             return;
         case SetId::DiscordRpc:
             m_cfg.discordRpcEnabled = !m_cfg.discordRpcEnabled;
@@ -1173,18 +1916,15 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                           ? "Discord Rich Presence Enabled (shows Playing status in-game)"
                           : "Discord Rich Presence Disabled", 2.4f);
             m_audio.play(m_cfg.discordRpcEnabled ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
             return;
         case SetId::DefaultUser: {
             const auto& accs = m_sys.accounts();
             if (accs.empty()) return;
-            // Index 0 = Ask Every Time, 1..N = accounts[i-1]
             int cur = 0;
             if (!m_cfg.defaultUserUidHex.empty()) {
                 for (size_t i = 0; i < accs.size(); ++i) {
-                    if (accs[i].uidHex == m_cfg.defaultUserUidHex) {
-                        cur = static_cast<int>(i) + 1;
-                        break;
-                    }
+                    if (accs[i].uidHex == m_cfg.defaultUserUidHex) { cur = static_cast<int>(i) + 1; break; }
                 }
             }
             const int total = static_cast<int>(accs.size()) + 1;
@@ -1199,68 +1939,50 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             return;
         }
-        case SetId::AutoFetchSgdb:
-            m_cfg.autoFetchSgdb = !m_cfg.autoFetchSgdb;
-            m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
-            m_audio.play(m_cfg.autoFetchSgdb ? SoundId::ToggleOn : SoundId::ToggleOff);
-            m_cfg.save();
-            return;
-        case SetId::SetSgdbKey:
-            if (pressA) {
-                openKeyboard("SteamGridDB API Key", [this](const std::string& v) {
-                    m_cfg.sgdbApiKey = v;
-                    m_cfg.save();
-                    m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
-                    showToast(v.empty() ? "SteamGridDB API key cleared" : "SteamGridDB API key saved!", 2.2f);
-                }, true);
-                m_kbdText = m_cfg.sgdbApiKey;
-            }
-            return;
-        case SetId::SetRaUser:
-            if (pressA) {
-                openKeyboard("RetroAchievements Username", [this](const std::string& v) {
-                    m_cfg.raUsername = v;
-                    m_cfg.save();
-                    m_ra.shutdown();
-                    m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
-                    m_social.updateConfig(m_cfg);
-                    showToast(v.empty() ? "RetroAchievements username cleared" : "RetroAchievements username updated", 2.0f);
-                }, true);
-                m_kbdText = m_cfg.raUsername;
-            }
-            return;
-        case SetId::SetRaKey:
-            if (pressA) {
-                openKeyboard("RetroAchievements Web API Key", [this](const std::string& v) {
-                    m_cfg.raApiKey = v;
-                    m_cfg.save();
-                    m_ra.shutdown();
-                    m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
-                    m_social.updateConfig(m_cfg);
-                    showToast(v.empty() ? "RA API key cleared" : "RetroAchievements API key saved!", 2.2f);
-                }, true);
-                m_kbdText = m_cfg.raApiKey;
-            }
-            return;
-        case SetId::SyncRa:
-            if (pressA) {
-                m_ra.refreshUserSummary();
-                showToast("Refreshing RetroAchievements...", 2.0f);
-                m_audio.play(SoundId::Select);
-            }
-            return;
         case SetId::RescanAll:
             if (pressA) {
                 m_theme.scanPacks();
                 m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
+                applyAccentLive();
                 m_lib.startScan(m_cfg);
                 m_album.startScan();
+                refreshLockWallpaperCandidates();
                 showToast("Rescanning Switch, Tico, Themes & Album...", 2.2f);
                 m_audio.play(SoundId::Select);
             }
             return;
+        case SetId::MtpToggle: {
+            if (!pressA) return;
+            if (m_updater.isInstalling()) {
+                showToast("Wait for Chrysalis update to finish installing!", 2.5f);
+                m_audio.play(SoundId::Back);
+                return;
+            }
+            bool on = m_mtp.toggle();
+            m_audio.play(on ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick();
+            if (on) showToast("USB MTP Active — plug Switch into PC!", 2.4f);
+            else {
+                const bool reloaded = syncExternalConfigAfterMtp(true);
+                auto snap = m_mtp.snapshot();
+                if (!snap.errorText.empty()) showToast(snap.errorText, 2.2f);
+                else if (reloaded) showToast("USB MTP Stopped — Config reloaded from SD!", 2.4f);
+                else showToast("USB MTP Stopped", 2.2f);
+            }
+            return;
+        }
+        case SetId::CheckUpdate:
+        case SetId::SysCheckUpdate:
+            if (pressA) triggerChrysalisUpdateAction(false);
+            return;
+        case SetId::AutoCheckUpdates:
+            m_cfg.autoCheckUpdates = !m_cfg.autoCheckUpdates;
+            m_audio.play(m_cfg.autoCheckUpdates ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
 
-        // ── Tab 1: Controllers & Sensors ─────────────────────────────────────
+        // ── Tab 1: Controllers & Haptics ─────────────────────────────────────
         case SetId::CtrlTester:
             if (pressA) openControllerTester();
             return;
@@ -1274,6 +1996,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                         switchu::findControllers();
                         m_utilBusy.store(false);
                     });
+                } else {
+                    showToast("Another utility check is already running...", 1.8f);
                 }
             }
             return;
@@ -1281,11 +2005,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (!pressA) return;
             if (DaemonBridge::isQLaunchBuild()) {
                 m_audio.play(SoundId::Select);
-                if (m_daemon.launchControllers()) {
-                    app().requestExit();
-                } else {
-                    showToast("Failed to launch Controllers applet", 2.4f);
-                }
+                if (m_daemon.launchControllers()) app().requestExit();
+                else showToast("Failed to launch Controllers applet", 2.4f);
                 return;
             }
             AppletType at = appletGetAppletType();
@@ -1309,11 +2030,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (!pressA) return;
             if (DaemonBridge::isQLaunchBuild()) {
                 m_audio.play(SoundId::Select);
-                if (m_daemon.launchControllerRemapping()) {
-                    app().requestExit();
-                } else {
-                    showToast("Failed to launch Key Remapping applet", 2.4f);
-                }
+                if (m_daemon.launchControllerRemapping()) app().requestExit();
+                else showToast("Failed to launch Key Remapping applet", 2.4f);
                 return;
             }
             AppletType at = appletGetAppletType();
@@ -1329,6 +2047,15 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(SoundId::Select);
             return;
         }
+        case SetId::TactileHaptics:
+            m_cfg.tactileHaptics = !m_cfg.tactileHaptics;
+            m_cfg.save();
+            m_audio.play(m_cfg.tactileHaptics ? SoundId::ToggleOn : SoundId::ToggleOff);
+            if (m_cfg.tactileHaptics) {
+                triggerHapticTick(0.10f, 18);
+                showToast("Tactile HD Rumble Haptics Enabled", 1.8f);
+            }
+            return;
         case SetId::Vibration: {
             int lvl = (m_sysSet.vibMasterVol < 0.05f) ? 0 : (m_sysSet.vibMasterVol < 0.75f ? 1 : 2);
             lvl = (lvl + step + 3) % 3;
@@ -1356,6 +2083,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (R_SUCCEEDED(rc1) || R_SUCCEEDED(rc2)) {
                 m_sysSet.usbFullKey = nv;
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
             } else {
                 showToast("Failed to update Pro Controller Wired setting", 2.0f);
             }
@@ -1366,6 +2094,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (R_SUCCEEDED(setsysSetNfcEnableFlag(nv))) {
                 m_sysSet.nfcEnabled = nv;
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
             }
             return;
         }
@@ -1384,11 +2113,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (!pressA) return;
             if (DaemonBridge::isQLaunchBuild()) {
                 m_audio.play(SoundId::Select);
-                if (m_daemon.launchNetConnect()) {
-                    app().requestExit();
-                } else {
-                    showToast("Failed to launch NetConnect applet", 2.4f);
-                }
+                if (m_daemon.launchNetConnect()) app().requestExit();
+                else showToast("Failed to launch NetConnect applet", 2.4f);
             } else {
                 showToast("Wi-Fi NetConnect Applet opens automatically when running as QLaunch HOME", 2.8f);
                 m_audio.play(SoundId::Back);
@@ -1400,6 +2126,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_sysSet.wifiEnabled = nv;
                 showToast(nv ? "Wi-Fi Enabled" : "Wi-Fi Disabled", 1.8f);
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
             }
             return;
         }
@@ -1409,6 +2136,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_sysSet.btEnabled = nv;
                 showToast(nv ? "Bluetooth Enabled" : "Bluetooth Disabled", 1.8f);
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
             }
             return;
         }
@@ -1435,13 +2163,11 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_sysSet.btEnabled = enableRadios;
             showToast(enableRadios ? "Airplane Mode Off" : "Airplane Mode On", 1.8f);
             m_audio.play(enableRadios ? SoundId::ToggleOff : SoundId::ToggleOn);
+            triggerHapticTick(0.06f, 12);
             return;
         }
         case SetId::PingTest:
-            if (pressA) {
-                startAsyncPingTest();
-                m_audio.play(SoundId::Select);
-            }
+            if (pressA) { startAsyncPingTest(); m_audio.play(SoundId::Select); }
             return;
         case SetId::RefreshNet:
             if (pressA) {
@@ -1453,7 +2179,9 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
 
         // ── Tab 3: Display & Audio ───────────────────────────────────────────
         case SetId::Brightness: {
-            float nb = std::clamp(m_sys.status().brightness + step * 0.1f, 0.05f, 1.0f);
+            float nb = (touchSliderFrac >= 0.f)
+                ? std::clamp(touchSliderFrac, 0.05f, 1.0f)
+                : std::clamp(m_sys.status().brightness + step * 0.1f, 0.05f, 1.0f);
             if (DaemonBridge::isQLaunchBuild()) m_daemon.setBrightness(nb);
             m_sys.setBrightness(nb);
             m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
@@ -1469,9 +2197,18 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (R_SUCCEEDED(rc)) {
                 m_sysSet.autoBrightness = nv;
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
             }
             return;
         }
+        case SetId::OledIdleDim:
+            m_cfg.oledIdleDim = !m_cfg.oledIdleDim;
+            m_idleSeconds = 0.f;
+            m_oledDimAlpha = 0.f;
+            m_audio.play(m_cfg.oledIdleDim ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
         case SetId::BurnIn: {
             SetSysBacklightSettings bl{};
             if (R_SUCCEEDED(setsysGetBacklightSettings(&bl))) {
@@ -1479,6 +2216,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 if (R_SUCCEEDED(setsysSetBacklightSettings(&bl))) {
                     m_sysSet.burnInReduction = (bl.auto_brightness_flags & 1u) != 0;
                     m_audio.play(m_sysSet.burnInReduction ? SoundId::ToggleOn : SoundId::ToggleOff);
+                    triggerHapticTick(0.06f, 12);
                 }
             }
             return;
@@ -1505,8 +2243,9 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         }
         case SetId::TvUnderscan: {
-            // Left reduces size (increases underscan), Right increases size (decreases underscan)
-            int nu = std::clamp(m_sysSet.tvUnderscan - step, 0, 20);
+            int nu = (touchSliderFrac >= 0.f)
+                ? std::clamp(20 - static_cast<int>(std::round(touchSliderFrac * 20.f)), 0, 20)
+                : std::clamp(m_sysSet.tvUnderscan - step, 0, 20);
             if (cocoon::display::setTvUnderscanAndApply(static_cast<uint32_t>(nu))) {
                 m_sysSet.tvUnderscan = nu;
                 m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
@@ -1532,10 +2271,73 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 if (R_SUCCEEDED(setsysSetTvSettings(&tv))) {
                     m_sysSet.tvMatchPower = (tv.flags & 1u) != 0;
                     m_audio.play(m_sysSet.tvMatchPower ? SoundId::ToggleOn : SoundId::ToggleOff);
+                    triggerHapticTick(0.06f, 12);
                 }
             }
             return;
         }
+        case SetId::SfxPack: {
+            m_cfg.sfxPack = (m_cfg.sfxPack + step + 5) % 5;
+            m_cfg.save();
+            m_audio.previewSfxPack(m_cfg.sfxPack);
+            triggerHapticTick(0.06f, 12);
+            showToast(std::string("SFX Pack: ") + Config::sfxPackName(m_cfg.sfxPack), 1.8f);
+            return;
+        }
+        case SetId::AmbientBgmMode: {
+            m_cfg.ambientBgmMode = (m_cfg.ambientBgmMode + step + 3) % 3;
+            m_audio.setAmbientBgmMode(m_safeModeRecovery ? 0 : m_cfg.ambientBgmMode);
+            m_cfg.save();
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
+            showToast(std::string("Cozy Ambient BGM: ") + ambientBgmLabel(m_cfg.ambientBgmMode), 2.0f);
+            return;
+        }
+        case SetId::UiSfxToggle:
+            m_cfg.enableSfx = !m_cfg.enableSfx;
+            m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
+            m_audio.play(m_cfg.enableSfx ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::UiSfxVol:
+            m_cfg.sfxVolume = (touchSliderFrac >= 0.f)
+                ? std::clamp(touchSliderFrac, 0.f, 1.f)
+                : std::clamp(m_cfg.sfxVolume + step * 0.1f, 0.f, 1.f);
+            m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
+            m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
+            m_cfg.save();
+            return;
+        case SetId::HomeBgmToggle:
+            m_cfg.enableBgm = !m_cfg.enableBgm;
+            m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
+            m_audio.play(m_cfg.enableBgm ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::HomeBgmVol:
+            m_cfg.bgmVolume = (touchSliderFrac >= 0.f)
+                ? std::clamp(touchSliderFrac, 0.f, 1.f)
+                : std::clamp(m_cfg.bgmVolume + step * 0.1f, 0.f, 1.f);
+            m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
+            m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
+            m_cfg.save();
+            return;
+        case SetId::MediaVol:
+            m_cfg.mediaVolume = (touchSliderFrac >= 0.f)
+                ? std::clamp(touchSliderFrac, 0.f, 1.f)
+                : std::clamp(m_cfg.mediaVolume + step * 0.1f, 0.f, 1.f);
+            m_audio.setMediaVolume(m_cfg.mediaVolume);
+            m_videoPlayer.setVolume(m_cfg.mediaVolume);
+            m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
+            m_cfg.save();
+            return;
+        case SetId::FftVisualizer:
+            m_cfg.showFftVisualizer = !m_cfg.showFftVisualizer;
+            m_audio.play(m_cfg.showFftVisualizer ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
         case SetId::AudioOut: {
             int nm = (m_sysSet.audioOutputMode + step + 3) % 3;
             if (R_SUCCEEDED(setsysSetAudioOutputMode(
@@ -1550,33 +2352,10 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (R_SUCCEEDED(setsysSetSpeakerAutoMuteFlag(nv))) {
                 m_sysSet.speakerAutoMute = nv;
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
             }
             return;
         }
-        case SetId::UiSfx:
-            if (pressA && delta == 0) {
-                m_cfg.enableSfx = !m_cfg.enableSfx;
-                m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
-                m_audio.play(m_cfg.enableSfx ? SoundId::ToggleOn : SoundId::ToggleOff);
-            } else {
-                m_cfg.sfxVolume = std::clamp(m_cfg.sfxVolume + step * 0.1f, 0.f, 1.f);
-                m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
-                m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
-            }
-            m_cfg.save();
-            return;
-        case SetId::HomeBgm:
-            if (pressA && delta == 0) {
-                m_cfg.enableBgm = !m_cfg.enableBgm;
-                m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
-                m_audio.play(m_cfg.enableBgm ? SoundId::ToggleOn : SoundId::ToggleOff);
-            } else {
-                m_cfg.bgmVolume = std::clamp(m_cfg.bgmVolume + step * 0.1f, 0.f, 1.f);
-                m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
-                m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
-            }
-            m_cfg.save();
-            return;
 
         // ── Tab 4: Sleep Mode ────────────────────────────────────────────────
         case SetId::HandheldSleep: {
@@ -1608,6 +2387,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 if (R_SUCCEEDED(setsysSetSleepSettings(&sl))) {
                     m_sysSet.preventMediaSleep = (sl.flags & 1u) != 0;
                     m_audio.play(m_sysSet.preventMediaSleep ? SoundId::ToggleOn : SoundId::ToggleOff);
+                    triggerHapticTick(0.06f, 12);
                 }
             }
             return;
@@ -1619,10 +2399,18 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 if (R_SUCCEEDED(setsysSetSleepSettings(&sl))) {
                     m_sysSet.wakeOnAcChange = (sl.flags & 2u) != 0;
                     m_audio.play(m_sysSet.wakeOnAcChange ? SoundId::ToggleOn : SoundId::ToggleOff);
+                    triggerHapticTick(0.06f, 12);
                 }
             }
             return;
         }
+        case SetId::SleepLockToggle:
+            m_cfg.lockScreenEnabled = !m_cfg.lockScreenEnabled;
+            m_daemon.setLockScreenConfig(m_cfg.lockScreenEnabled);
+            m_audio.play(m_cfg.lockScreenEnabled ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
         case SetId::SleepNow:
         case SetId::SysSleepNow:
             if (pressA) {
@@ -1644,24 +2432,25 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         }
         case SetId::SdBench:
-            if (pressA) {
-                startAsyncSdBench();
-                m_audio.play(SoundId::Select);
-            }
+            if (pressA) { startAsyncSdBench(); m_audio.play(SoundId::Select); }
             return;
         case SetId::ClearArt:
             if (pressA) {
                 openConfirmModal(
                     "Clear Chrysalis Art Cache?",
-                    "This removes Chrysalis's cached Hero & Logo files (" +
+                    "This removes Chrysalis's cached Hero, Logo & Cover files (" +
                         LibraryManager::formatBytes(m_sysSet.sgdbCacheBytes) +
-                        ") from sdmc:/switch/ChrysalisNX/cache/sgdb.\n\nYour original SwitchU artwork folder will NOT be touched.",
+                        ") from sdmc:/switch/ChrysalisNX/cache/sgdb.\n\nYour custom_art/, kept/ backups & SGDB game overrides will NOT be touched.",
                     "Clear Cache", true,
                     [this]() {
                         m_sgdb.clearAllLocalCache();
                         m_lastArtKey.clear();
+                        m_sysSet.sgdbCacheBytes = 0;
+                        if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
+                            m_sgdb.setFocused(ArtRequest::fromEntry(*sel));
+                        }
                         refreshSystemSettingsCache();
-                        showToast("Chrysalis SGDB art cache cleared", 2.2f);
+                        showToast("Chrysalis art cache cleared & refreshed", 2.2f);
                     });
             }
             return;
@@ -1675,17 +2464,52 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             }
             return;
 
-        // ── Tab 6: System & Power ────────────────────────────────────────────
+        // ── Tab 6: System, Power-User Tools & Power ──────────────────────────
+        case SetId::ToolCompanion:
+            if (pressA) openCompanionModal();
+            return;
+        case SetId::ToolSysmodules:
+            if (pressA) openSysmodulesModal();
+            return;
+        case SetId::ToolHbUpdater:
+            if (pressA) openHbUpdaterModal();
+            return;
+        case SetId::ToolBackups:
+            if (pressA) openBackupsModal();
+            return;
+        case SetId::ToolPlaytimeChart:
+            if (pressA) openPlaytimeChartModal();
+            return;
+        case SetId::Usb30Force: {
+            const bool wantOn = !m_sysSet.usb30Enabled;
+            std::string err;
+            if (m_backup.setUsb30Enabled(wantOn, &err)) {
+                m_sysSet.usb30Enabled = m_backup.isUsb30Enabled();
+                m_sysSet.usb30ActiveHos = m_backup.isUsb30ActiveInHos();
+                m_audio.play(m_sysSet.usb30Enabled ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick();
+                showToast(m_sysSet.usb30Enabled
+                              ? "USB 3.0 Force Enabled in system_settings.ini — Reboot to apply!"
+                              : "USB 3.0 Force Disabled in system_settings.ini — Reboot to apply!", 3.0f);
+            } else {
+                m_audio.play(SoundId::Back);
+                showToast(err.empty() ? "Failed to update system_settings.ini" : err, 3.0f);
+            }
+            return;
+        }
+        case SetId::SocTempPill:
+            m_cfg.showSocTempPill = !m_cfg.showSocTempPill;
+            m_audio.play(m_cfg.showSocTempPill ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
         case SetId::ClockFormat:
             m_cfg.use24HourClock = !m_cfg.use24HourClock;
             m_cfg.save();
             m_audio.play(SoundId::Select);
             return;
         case SetId::SyncClockHttps:
-            if (pressA) {
-                startAsyncClockSync();
-                m_audio.play(SoundId::Select);
-            }
+            if (pressA) { startAsyncClockSync(); m_audio.play(SoundId::Select); }
             return;
         case SetId::SetManualClock:
             if (pressA) {
@@ -1717,11 +2541,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (pressA) {
                 if (DaemonBridge::isQLaunchBuild()) {
                     m_audio.play(SoundId::Select);
-                    if (m_daemon.launchNativeAlbum()) {
-                        app().requestExit();
-                    } else {
-                        showToast("Failed to launch Native Album", 2.4f);
-                    }
+                    if (m_daemon.launchNativeAlbum()) app().requestExit();
+                    else showToast("Failed to launch Native Album", 2.4f);
                 } else {
                     showToast("Native Album opens when running as QLaunch HOME", 2.6f);
                     m_audio.play(SoundId::Back);
@@ -1732,11 +2553,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (pressA) {
                 if (DaemonBridge::isQLaunchBuild()) {
                     m_audio.play(SoundId::Select);
-                    if (m_daemon.launchMiiEditor()) {
-                        app().requestExit();
-                    } else {
-                        showToast("Failed to launch Mii Editor", 2.4f);
-                    }
+                    if (m_daemon.launchMiiEditor()) app().requestExit();
+                    else showToast("Failed to launch Mii Editor", 2.4f);
                 } else {
                     showToast("Mii Editor opens when running as QLaunch HOME", 2.6f);
                     m_audio.play(SoundId::Back);
@@ -1756,11 +2574,8 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     "Reboot to Hekate", false,
                     [this]() {
                         prepareSafePowerAction();
-                        if (DaemonBridge::isQLaunchBuild()) {
-                            m_daemon.rebootToHekate();
-                        } else {
-                            rebootToHekateStandalone();
-                        }
+                        if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootToHekate();
+                        else rebootToHekateStandalone();
                     });
             }
             return;
@@ -1815,9 +2630,9 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                         std::error_code ec;
                         const std::string active = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp";
                         const std::string disabled = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp.disabled";
-                        std::filesystem::remove(disabled, ec);
+                        fs::remove(disabled, ec);
                         ec.clear();
-                        std::filesystem::rename(active, disabled, ec);
+                        fs::rename(active, disabled, ec);
                         if (ec) {
                             m_sysSet.hasExefsNsp = hasInstalledExefsNsp();
                             showToast("Failed to disable exefs.nsp: " + ec.message(), 3.2f);
@@ -1843,11 +2658,15 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// SYSTEM SETTINGS RENDERER (7-TAB FULL-SCREEN COCOON SYSTEM SETTINGS)
+// SYSTEM SETTINGS RENDERER (v2.0 MODERN CARD-GROUPED UX + SEARCH + TOGGLES)
 // ═════════════════════════════════════════════════════════════════════════════
 
 void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
+
+    if (!m_sysSet.sgdbCacheScanning) {
+        m_sysSet.gamesEstBytes = s_pendingGamesBytes.load(std::memory_order_relaxed);
+    }
 
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.54f * m_settingsSlide));
 
@@ -1858,14 +2677,12 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(frame, pal.surfacePillBorder, 28.f, 1.5f);
 
     // ── Left Sidebar Rail ────────────────────────────────────────────────────
-    const nxui::Rect rail{frame.x, frame.y, 294.f, frame.height};
-    ren.drawRoundedRect({rail.x, rail.y, rail.width, rail.height},
-                        pal.isDark ? nxui::Color(0x181B22FFu) : nxui::Color(0xF1F4F9FFu), 28.f);
-    ren.drawRect({rail.right() - 24.f, rail.y + 1.f, 24.f, rail.height - 2.f},
-                 pal.isDark ? nxui::Color(0x181B22FFu) : nxui::Color(0xF1F4F9FFu));
+    const nxui::Rect rail{frame.x, frame.y, 286.f, frame.height};
+    const nxui::Color railBg = pal.isDark ? nxui::Color(0x181B22FFu) : nxui::Color(0xF1F4F9FFu);
+    ren.drawRoundedRect(rail, railBg, 28.f);
+    ren.drawRect({rail.right() - 24.f, rail.y + 1.f, 24.f, rail.height - 2.f}, railBg);
     ren.drawRect({rail.right() - 1.f, rail.y + 12.f, 1.5f, rail.height - 24.f}, pal.cardDivider);
 
-    // Sidebar Header
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSettings,
                             {rail.x + 34.f, rail.y + 38.f}, pal.accentMint, 26.f);
     ren.drawText("System Settings", {rail.x + 56.f, rail.y + 24.f}, &m_fonts.heading, pal.textPrimary);
@@ -1874,13 +2691,13 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
                  {rail.x + 22.f, rail.y + 55.f}, &m_fonts.small, pal.textMuted);
     ren.drawRect({rail.x + 18.f, rail.y + 84.f, rail.width - 36.f, 1.f}, pal.cardDivider);
 
-    // 7 Tab Pills
     float ty = rail.y + 98.f;
     constexpr float tabH = 66.f;
+    const bool searching = !m_settingsSearchQuery.empty();
     for (int t = 0; t < kTabCount; ++t) {
         const nxui::Rect tr{rail.x + 14.f, ty, rail.width - 28.f, tabH - 8.f};
         m_settingsTabRects[t] = tr;
-        const bool active = (t == m_settingsTab);
+        const bool active = (!searching && t == m_settingsTab);
 
         if (active) {
             ren.drawRoundedRect(tr, pal.accentMint.withAlpha(0.20f), 16.f);
@@ -1888,33 +2705,63 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
             ren.drawRoundedRect({tr.x + 4.f, tr.y + 12.f, 5.f, tr.height - 24.f}, pal.accentMint, 2.5f);
         }
         draw::drawGlyphCentered(ren, m_fonts.icons, kTabs[t].glyph,
-                                {tr.x + 32.f, tr.center().y},
+                                {tr.x + 30.f, tr.center().y},
                                 active ? pal.accentMint : pal.textSecondary, 22.f);
-        ren.drawText(kTabs[t].name, {tr.x + 56.f, tr.center().y - 10.f},
+        ren.drawText(kTabs[t].name, {tr.x + 54.f, tr.center().y - 10.f},
                      &m_fonts.body, active ? pal.textPrimary : pal.textSecondary);
         ty += tabH;
     }
 
-    // Sidebar Footer Hint
-    ren.drawText("L / R : Switch Tab   •   B : Close",
-                 {rail.x + 24.f, rail.bottom() - 32.f}, &m_fonts.micro, pal.textMuted);
+    ren.drawText("L / R : Tabs   •   Y : Search   •   B : Close",
+                 {rail.x + 20.f, rail.bottom() - 30.f}, &m_fonts.micro, pal.textMuted);
 
     // ── Right Content Pane ───────────────────────────────────────────────────
-    const nxui::Rect pane{rail.right() + 18.f, frame.y + 18.f, frame.width - rail.width - 36.f, frame.height - 36.f};
+    const nxui::Rect pane{rail.right() + 18.f, frame.y + 16.f, frame.width - rail.width - 34.f, frame.height - 32.f};
 
-    ren.drawText(kTabs[m_settingsTab].name, {pane.x + 12.f, pane.y + 4.f}, &m_fonts.title, pal.accentMint);
-    ren.drawText(kTabs[m_settingsTab].subtitle, {pane.x + 12.f, pane.y + 42.f}, &m_fonts.small, pal.textSecondary);
-    ren.drawRect({pane.x + 8.f, pane.y + 68.f, pane.width - 16.f, 1.f}, pal.cardDivider);
+    if (searching) {
+        ren.drawText("Search Results", {pane.x + 10.f, pane.y + 4.f}, &m_fonts.title, pal.accentMint);
+        ren.drawText("Matching settings across all 7 categories",
+                     {pane.x + 10.f, pane.y + 40.f}, &m_fonts.small, pal.textSecondary);
+    } else {
+        ren.drawText(kTabs[m_settingsTab].name, {pane.x + 10.f, pane.y + 4.f}, &m_fonts.title, pal.accentMint);
+        ren.drawText(kTabs[m_settingsTab].subtitle, {pane.x + 10.f, pane.y + 40.f}, &m_fonts.small, pal.textSecondary);
+    }
 
-    float listTopY = pane.y + 80.f;
+    // Top-right Search Pill (Y / Tap) + Clear chip when active
+    s_searchClearRect = {};
+    const float srchW = searching ? 260.f : 238.f;
+    m_settingsSearchRect = {pane.right() - srchW - 8.f, pane.y + 10.f, srchW, 38.f};
+    ren.drawRoundedRect(m_settingsSearchRect,
+                        searching ? pal.accentMint.withAlpha(0.18f) : pal.cardSubtle, 19.f);
+    ren.drawRoundedRectOutline(m_settingsSearchRect,
+                               searching ? pal.accentMint : pal.cardDivider, 19.f, searching ? 1.5f : 1.0f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSearch,
+                            {m_settingsSearchRect.x + 20.f, m_settingsSearchRect.center().y},
+                            searching ? pal.accentMint : pal.textMuted, 18.f);
+    if (searching) {
+        ren.drawText(draw::ellipsize(m_settingsSearchQuery, m_fonts.small, m_settingsSearchRect.width - 78.f),
+                     {m_settingsSearchRect.x + 38.f, m_settingsSearchRect.center().y - 8.f},
+                     &m_fonts.small, pal.textPrimary);
+        s_searchClearRect = {m_settingsSearchRect.right() - 34.f, m_settingsSearchRect.y + 5.f, 28.f, 28.f};
+        ren.drawCircle(s_searchClearRect.center(), 11.f, pal.accentMint.withAlpha(0.24f));
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kClose, s_searchClearRect.center(), pal.accentMint, 14.f);
+    } else {
+        ren.drawText("Y  Search all settings...",
+                     {m_settingsSearchRect.x + 38.f, m_settingsSearchRect.center().y - 8.f},
+                     &m_fonts.small, pal.textMuted);
+    }
 
-    if (m_settingsTab == 1) {
-        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 74.f};
-        ren.drawRoundedRect(card, pal.cardSubtle, 18.f);
-        ren.drawRoundedRectOutline(card, pal.cardDivider, 18.f, 1.f);
+    ren.drawRect({pane.x + 8.f, pane.y + 64.f, pane.width - 16.f, 1.f}, pal.cardDivider);
+
+    float listTopY = pane.y + 74.f;
+
+    // Context Summary Header Cards on Tabs 1, 5 (Segmented Storage!), and 6 (when not searching)
+    if (!searching && m_settingsTab == 1) {
+        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 68.f};
+        draw::drawSectionCard(ren, m_fonts.micro, m_theme, card, nullptr);
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGamepad,
-                                {card.x + 34.f, card.center().y}, pal.accentMint, 28.f);
-        ren.drawText(m_sysSet.controllerSummary, {card.x + 62.f, card.y + 14.f}, &m_fonts.heading, pal.textPrimary);
+                                {card.x + 32.f, card.center().y}, pal.accentMint, 26.f);
+        ren.drawText(m_sysSet.controllerSummary, {card.x + 58.f, card.y + 12.f}, &m_fonts.heading, pal.textPrimary);
         std::string battLine;
         if (m_sysSet.joyLeftBatt >= 0 || m_sysSet.joyRightBatt >= 0) {
             battLine = "Joy-Con (L): " + battBarsText(m_sysSet.joyLeftBatt, m_sysSet.joyLeftChg) +
@@ -1925,123 +2772,290 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
             battLine = "Console Battery: " + std::to_string(m_sys.status().batteryPercent) + "%" +
                        (m_sys.status().charging ? " (Charging)" : "");
         }
-        ren.drawText(battLine, {card.x + 62.f, card.y + 44.f}, &m_fonts.small, pal.textSecondary);
-        listTopY += 86.f;
-    } else if (m_settingsTab == 5) {
-        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 134.f};
-        ren.drawRoundedRect(card, pal.cardSubtle, 18.f);
-        ren.drawRoundedRectOutline(card, pal.cardDivider, 18.f, 1.f);
+        ren.drawText(battLine, {card.x + 58.f, card.y + 40.f}, &m_fonts.small, pal.textSecondary);
+        listTopY += 78.f;
+    } else if (!searching && m_settingsTab == 5) {
+        // Upgraded Multi-Segment Wii U / Switch Storage Breakdown Card
+        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 152.f};
+        draw::drawSectionCard(ren, m_fonts.micro, m_theme, card, "Storage Breakdown");
 
-        auto drawStorageBar = [&](float y, const char* title, uint32_t glyph,
-                                  uint64_t total, uint64_t freeB, const nxui::Color& barCol) {
-            uint64_t used = (total > freeB) ? (total - freeB) : 0;
-            float frac = (total > 0) ? std::clamp(static_cast<float>(used) / static_cast<float>(total), 0.f, 1.f) : 0.f;
-            draw::drawGlyphCentered(ren, m_fonts.icons, glyph, {card.x + 28.f, y + 12.f}, barCol, 20.f);
-            ren.drawText(title, {card.x + 48.f, y + 2.f}, &m_fonts.body, pal.textPrimary);
-            std::string rightTxt = LibraryManager::formatBytes(freeB) + " free  /  " + LibraryManager::formatBytes(total);
-            nxui::Vec2 rsz = m_fonts.small.measure(rightTxt);
-            ren.drawText(rightTxt, {card.right() - rsz.x - 20.f, y + 4.f}, &m_fonts.small, pal.textSecondary);
+        // microSD segmented bar
+        const uint64_t sdTot = m_sysSet.sdTotalBytes;
+        const uint64_t sdFree = m_sysSet.sdFreeBytes;
+        const uint64_t sdUsed = (sdTot > sdFree) ? (sdTot - sdFree) : 0;
+        const uint64_t cacheB = std::min(sdUsed, m_sysSet.sgdbCacheBytes);
+        const uint64_t albumB = std::min(sdUsed - cacheB, m_sysSet.albumBytes);
+        const uint64_t gamesB = std::min(sdUsed - cacheB - albumB, m_sysSet.gamesEstBytes);
+        const uint64_t otherB = (sdUsed > cacheB + albumB + gamesB) ? (sdUsed - cacheB - albumB - gamesB) : 0;
+        const float invSd = (sdTot > 0) ? (1.f / static_cast<float>(sdTot)) : 0.f;
 
-            const nxui::Rect bg{card.x + 48.f, y + 28.f, card.width - 68.f, 12.f};
-            ren.drawRoundedRect(bg, pal.cardDivider, 6.f);
-            if (frac > 0.005f) {
-                ren.drawRoundedRect({bg.x, bg.y, std::max(12.f, bg.width * frac), bg.height}, barCol, 6.f);
-            }
-        };
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSdStorage,
+                                {card.x + 26.f, card.y + 52.f}, pal.accentMint, 19.f);
+        ren.drawText("microSD Card", {card.x + 44.f, card.y + 42.f}, &m_fonts.body, pal.textPrimary);
+        std::string sdRight = LibraryManager::formatBytes(sdFree) + " free / " + LibraryManager::formatBytes(sdTot);
+        nxui::Vec2 rsz = m_fonts.small.measure(sdRight);
+        ren.drawText(sdRight, {card.right() - rsz.x - 18.f, card.y + 44.f}, &m_fonts.small, pal.textSecondary);
 
-        drawStorageBar(card.y + 14.f, "microSD Card", draw::icon::kSdStorage,
-                       m_sysSet.sdTotalBytes, m_sysSet.sdFreeBytes, pal.accentMint);
-        drawStorageBar(card.y + 74.f, "System Memory (NAND)", draw::icon::kStorage,
-                       m_sysSet.nandTotalBytes, m_sysSet.nandFreeBytes, pal.badgeTime);
-        listTopY += 146.f;
-    } else if (m_settingsTab == 6) {
-        // Console Identity, Atmosphère, EmuNAND & Live Thermal Card
+        draw::drawSegmentedStorageBar(ren, m_fonts.micro, m_theme,
+                                      {card.x + 18.f, card.y + 66.f, card.width - 36.f, 40.f},
+                                      static_cast<float>(gamesB) * invSd,
+                                      static_cast<float>(albumB) * invSd,
+                                      static_cast<float>(cacheB) * invSd,
+                                      static_cast<float>(otherB) * invSd);
+
+        // Compact NAND bar below
+        const uint64_t nTot = m_sysSet.nandTotalBytes;
+        const uint64_t nFree = m_sysSet.nandFreeBytes;
+        const uint64_t nUsed = (nTot > nFree) ? (nTot - nFree) : 0;
+        const float nFrac = (nTot > 0) ? std::clamp(static_cast<float>(nUsed) / static_cast<float>(nTot), 0.f, 1.f) : 0.f;
+
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kStorage,
+                                {card.x + 26.f, card.y + 124.f}, pal.badgeTime, 18.f);
+        ren.drawText("System NAND", {card.x + 44.f, card.y + 114.f}, &m_fonts.small, pal.textPrimary);
+        const nxui::Rect nBg{card.x + 158.f, card.y + 119.f, card.width - 356.f, 10.f};
+        ren.drawRoundedRect(nBg, pal.cardDivider, 5.f);
+        if (nFrac > 0.005f) {
+            ren.drawRoundedRect({nBg.x, nBg.y, std::max(10.f, nBg.width * nFrac), nBg.height}, pal.badgeTime, 5.f);
+        }
+        std::string nRight = LibraryManager::formatBytes(nFree) + " free / " + LibraryManager::formatBytes(nTot);
+        nxui::Vec2 nsz = m_fonts.micro.measure(nRight);
+        ren.drawText(nRight, {card.right() - nsz.x - 18.f, card.y + 117.f}, &m_fonts.micro, pal.textSecondary);
+        listTopY += 162.f;
+    } else if (!searching && m_settingsTab == 6) {
         const auto& st = m_sys.status();
-        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 94.f};
-        ren.drawRoundedRect(card, pal.cardSubtle, 18.f);
-        ren.drawRoundedRectOutline(card, pal.cardDivider, 18.f, 1.f);
+        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 88.f};
+        draw::drawSectionCard(ren, m_fonts.micro, m_theme, card, nullptr);
         ren.drawText(m_sysSet.nickname + "   •   " + m_sysSet.modelName,
-                     {card.x + 22.f, card.y + 12.f}, &m_fonts.heading, pal.textPrimary);
+                     {card.x + 20.f, card.y + 10.f}, &m_fonts.heading, pal.textPrimary);
 
         std::string info2 = m_sysSet.firmware;
         if (!st.atmosphereVersion.empty()) {
             info2 += "   •   " + st.atmosphereVersion + (st.isEmuNand ? " (EmuMMC)" : " (SysMMC)");
         }
         info2 += DaemonBridge::isQLaunchBuild() ? "   •   QLaunch HOME" : "   •   NRO Mode";
-        ren.drawText(draw::ellipsize(info2, m_fonts.body, card.width - 44.f),
-                     {card.x + 22.f, card.y + 42.f}, &m_fonts.body, pal.textSecondary);
+        ren.drawText(draw::ellipsize(info2, m_fonts.small, card.width - 40.f),
+                     {card.x + 20.f, card.y + 38.f}, &m_fonts.small, pal.textSecondary);
 
         std::string info3 = std::string(m_sysSet.docked ? "TV / Docked" : "Handheld") +
                             "   •   Battery: " + std::to_string(st.batteryPercent) + "%";
-        if (st.socTempC > 0) info3 += "   •   SoC: " + std::to_string(st.socTempC) + "°C";
+        const float liveSoc = m_sys.socTempC();
+        if (liveSoc > 0.f) {
+            char tb[32]{};
+            std::snprintf(tb, sizeof(tb), "   •   SoC: %.1f°C", liveSoc);
+            info3 += tb;
+        } else if (st.socTempC > 0) {
+            info3 += "   •   SoC: " + std::to_string(st.socTempC) + "°C";
+        }
         if (st.gpuMhz > 0) info3 += "   •   GPU: " + std::to_string(st.gpuMhz) + " MHz";
         if (!m_sysSet.serialPrefix.empty()) info3 += "   •   SN: " + m_sysSet.serialPrefix;
-        ren.drawText(draw::ellipsize(info3, m_fonts.small, card.width - 44.f),
-                     {card.x + 22.f, card.y + 68.f}, &m_fonts.small, pal.textMuted);
-        listTopY += 106.f;
+        ren.drawText(draw::ellipsize(info3, m_fonts.micro, card.width - 40.f),
+                     {card.x + 20.f, card.y + 62.f}, &m_fonts.micro, pal.textMuted);
+        listTopY += 98.f;
     }
 
-    auto rows = buildSettingsRows(m_settingsTab, m_cfg, m_theme, m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater);
+    auto rows = buildActiveSettingsRows(m_settingsTab, m_settingsSearchQuery, m_cfg, m_theme,
+                                        m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater, m_backup);
     const int n = static_cast<int>(rows.size());
     m_settingsRowRects.assign(rows.size(), nxui::Rect{});
+    s_sliderTrackRects.assign(rows.size(), nxui::Rect{});
 
-    const float listBotY = pane.bottom() - 34.f;
-    const float availH = std::max(60.f, listBotY - listTopY);
-    constexpr float rowH = 52.f;
-    const int maxVis = std::max(1, static_cast<int>(availH / rowH));
+    // Reserve Bottom Live Context Description Strip + compact footer hint
+    constexpr float kDescH = 54.f;
+    constexpr float kFootH = 22.f;
+    const float descY = pane.bottom() - kFootH - kDescH - 6.f;
+    const float listBotY = descY - 8.f;
+    const float availH = std::max(80.f, listBotY - listTopY);
 
-    if (m_settingsCursor < m_settingsScroll) m_settingsScroll = m_settingsCursor;
-    if (m_settingsCursor >= m_settingsScroll + maxVis) m_settingsScroll = m_settingsCursor - maxVis + 1;
-    m_settingsScroll = std::clamp(m_settingsScroll, 0, std::max(0, n - maxVis));
+    if (n == 0) {
+        draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
+                                 {pane.x + 70.f, listTopY + 40.f, pane.width - 140.f, 260.f},
+                                 "No Matching Settings",
+                                 "Try a different keyword or press X to clear the search filter.",
+                                 "X  Clear Search");
+    } else {
+        m_settingsCursor = std::clamp(m_settingsCursor, 0, n - 1);
 
-    for (int vis = 0; vis < maxVis; ++vis) {
-        int i = m_settingsScroll + vis;
-        if (i >= n) break;
-        const auto& r = rows[i];
-        const nxui::Rect rr{pane.x + 8.f, listTopY + vis * rowH, pane.width - 16.f, rowH - 6.f};
-        m_settingsRowRects[i] = rr;
+        // Group consecutive rows into visual Section Cards & compute virtual Y positions
+        struct SectionSpan {
+            const char* title;
+            int firstRow;
+            int count;
+            float y;
+            float height;
+        };
+        std::vector<SectionSpan> sections;
+        std::vector<float> rowVirtY(n, 0.f);
+        constexpr float kSecHdrH  = 38.f;
+        constexpr float kRowH     = 48.f;
+        constexpr float kCardPadB = 8.f;
+        constexpr float kSecGap   = 12.f;
 
-        const bool sel = (i == m_settingsCursor);
-        const nxui::Color dangerCol(0xF25C68FFu);
-        if (sel) {
-            const nxui::Color hi = r.destructive ? dangerCol : pal.accentMint;
-            ren.drawRoundedRect(rr, hi.withAlpha(0.18f), 14.f);
-            ren.drawRoundedRectOutline(rr, hi, 14.f, 2.0f);
-        } else if (r.highlight) {
-            ren.drawRoundedRect(rr, pal.accentMint.withAlpha(0.09f), 14.f);
-            ren.drawRoundedRectOutline(rr, pal.accentMint.withAlpha(0.35f), 14.f, 1.0f);
-        } else {
-            ren.drawRoundedRect(rr, pal.isDark ? nxui::Color(0x222630AAu) : nxui::Color(0xF7F9FCFFu), 14.f);
+        float cursorY = 0.f;
+        for (int i = 0; i < n; ) {
+            const char* secTitle = rows[i].section;
+            int j = i;
+            while (j < n && std::strcmp(rows[j].section, secTitle) == 0) ++j;
+            const int cnt = j - i;
+            SectionSpan sp{secTitle, i, cnt, cursorY, kSecHdrH + cnt * kRowH + kCardPadB};
+            for (int k = 0; k < cnt; ++k) {
+                rowVirtY[i + k] = cursorY + kSecHdrH + k * kRowH;
+            }
+            sections.push_back(sp);
+            cursorY += sp.height + kSecGap;
+            i = j;
         }
+        const float totalContentH = std::max(0.f, cursorY - kSecGap);
+        const float maxScrollPx = std::max(0.f, totalContentH - availH);
 
-        const nxui::Color icCol = r.destructive
-            ? dangerCol
-            : ((sel || r.highlight) ? pal.accentMint : pal.textSecondary);
-        draw::drawGlyphCentered(ren, m_fonts.icons, r.glyph, {rr.x + 26.f, rr.center().y}, icCol, 21.f);
-        ren.drawText(r.label, {rr.x + 52.f, rr.center().y - 9.5f}, &m_fonts.body,
-                     r.destructive ? dangerCol : pal.textPrimary);
+        // Keep selected row comfortably visible inside [listTopY, listBotY]
+        float scrollPx = std::clamp(static_cast<float>(m_settingsScroll), 0.f, maxScrollPx);
+        const float selTop = rowVirtY[m_settingsCursor];
+        const float selBot = selTop + kRowH;
+        if (selTop - 44.f < scrollPx) {
+            scrollPx = std::max(0.f, selTop - 44.f);
+        } else if (selBot + 16.f > scrollPx + availH) {
+            scrollPx = std::min(maxScrollPx, selBot + 16.f - availH);
+        }
+        m_settingsScroll = static_cast<int>(std::round(scrollPx));
 
-        std::string valStr = r.value;
-        if (sel && r.adjustable) valStr = "<  " + valStr + "  >";
-        valStr = draw::ellipsize(valStr, m_fonts.small, 310.f);
-        nxui::Vec2 vsz = m_fonts.small.measure(valStr);
-        const nxui::Color valCol = r.destructive
-            ? dangerCol
-            : ((sel || r.highlight) ? pal.accentMint : pal.textSecondary);
-        ren.drawText(valStr, {rr.right() - vsz.x - 18.f, rr.center().y - vsz.y * 0.5f - 1.f},
-                     &m_fonts.small, valCol);
+        const bool hasScroll = (totalContentH > availH + 2.f);
+        const float cardX = pane.x + 8.f;
+        const float cardW = pane.width - 16.f - (hasScroll ? 14.f : 0.f);
+
+        const nxui::Rect listClip{pane.x, listTopY, pane.width, availH};
+        ren.pushClipRect(listClip);
+
+        const nxui::Color dangerCol(0xF25C68FFu);
+        for (const auto& sec : sections) {
+            const float sy = listTopY + sec.y - scrollPx;
+            if (sy + sec.height < listTopY - 8.f || sy > listBotY + 8.f) continue;
+
+            draw::drawSectionCard(ren, m_fonts.micro, m_theme, {cardX, sy, cardW, sec.height}, sec.title);
+
+            for (int k = 0; k < sec.count; ++k) {
+                const int i = sec.firstRow + k;
+                const auto& r = rows[i];
+                const float ry = sy + kSecHdrH + k * kRowH;
+                if (ry + kRowH < listTopY - 4.f || ry > listBotY + 4.f) continue;
+
+                const nxui::Rect rr{cardX + 10.f, ry + 2.f, cardW - 20.f, kRowH - 4.f};
+                if (rr.bottom() > listTopY && rr.y < listBotY) {
+                    m_settingsRowRects[i] = rr;
+                }
+                const bool sel = (i == m_settingsCursor);
+
+                if (sel) {
+                    const nxui::Color hi = r.destructive ? dangerCol : pal.accentMint;
+                    ren.drawRoundedRect(rr, hi.withAlpha(0.18f), 13.f);
+                    ren.drawRoundedRectOutline(rr, hi, 13.f, 2.0f);
+                } else if (r.highlight) {
+                    ren.drawRoundedRect(rr, pal.accentMint.withAlpha(0.09f), 13.f);
+                    ren.drawRoundedRectOutline(rr, pal.accentMint.withAlpha(0.35f), 13.f, 1.0f);
+                } else if (k > 0) {
+                    ren.drawRect({rr.x + 40.f, ry, rr.width - 52.f, 1.f}, pal.cardDivider.withAlpha(0.55f));
+                }
+
+                const nxui::Color icCol = r.destructive
+                    ? dangerCol
+                    : ((sel || r.highlight) ? pal.accentMint : pal.textSecondary);
+                draw::drawGlyphCentered(ren, m_fonts.icons, r.glyph, {rr.x + 22.f, rr.center().y}, icCol, 20.f);
+                ren.drawText(draw::ellipsize(r.label, m_fonts.body, rr.width - 320.f),
+                             {rr.x + 46.f, rr.center().y - 9.5f}, &m_fonts.body,
+                             r.destructive ? dangerCol : pal.textPrimary);
+
+                // Control-Specific Right-Side Widget
+                if (r.kind == ControlKind::Toggle) {
+                    const int animKey = static_cast<int>(r.id);
+                    const float target = r.boolState ? 1.f : 0.f;
+                    auto it = m_settingsToggleAnim.find(animKey);
+                    float cur = (it != m_settingsToggleAnim.end()) ? it->second : target;
+                    if (std::abs(target - cur) > 0.004f) {
+                        cur += (target - cur) * std::min(1.f, std::max(0.001f, m_lastDt) * 18.f);
+                        app().requestRedraw();
+                    } else {
+                        cur = target;
+                    }
+                    m_settingsToggleAnim[animKey] = cur;
+
+                    const float togX = rr.right() - 60.f;
+                    const float togY = rr.center().y - 12.f;
+                    draw::drawPillToggle(ren, m_theme, togX, togY, r.boolState, cur, sel);
+                    if (r.id == SetId::Usb30Force && !r.value.empty()) {
+                        nxui::Vec2 vsz = m_fonts.micro.measure(r.value);
+                        ren.drawText(r.value, {togX - vsz.x - 12.f, rr.center().y - vsz.y * 0.5f},
+                                     &m_fonts.micro, r.boolState ? pal.accentMint : pal.textMuted);
+                    }
+                } else if (r.kind == ControlKind::Slider) {
+                    const nxui::Rect slRect{rr.right() - 252.f, rr.center().y - 13.f, 238.f, 26.f};
+                    s_sliderTrackRects[i] = slRect;
+                    draw::drawSliderBar(ren, m_fonts.small, m_theme, slRect, r.sliderVal, r.value.c_str(), sel);
+                } else {
+                    std::string valStr = r.value;
+                    if (sel && r.kind == ControlKind::Cycle) valStr = "<  " + valStr + "  >";
+                    valStr = draw::ellipsize(valStr, m_fonts.small, 270.f);
+                    nxui::Vec2 vsz = m_fonts.small.measure(valStr);
+                    const nxui::Color valCol = r.destructive
+                        ? dangerCol
+                        : ((sel || r.highlight) ? pal.accentMint : pal.textSecondary);
+                    const float vx = rr.right() - vsz.x - 16.f;
+                    if (r.id == SetId::AccentPreset) {
+                        ren.drawCircle({vx - 14.f, rr.center().y}, 6.5f, pal.accentMint);
+                        ren.drawRoundedRectOutline({vx - 20.5f, rr.center().y - 6.5f, 13.f, 13.f},
+                                                   nxui::Color::white().withAlpha(0.7f), 6.5f, 1.f);
+                    }
+                    ren.drawText(valStr, {vx, rr.center().y - vsz.y * 0.5f - 1.f}, &m_fonts.small, valCol);
+                }
+            }
+        }
+        ren.popClipRect();
+
+        if (hasScroll) {
+            const float scrollFrac = (maxScrollPx > 0.f) ? (scrollPx / maxScrollPx) : 0.f;
+            const float visFrac = std::clamp(availH / std::max(1.f, totalContentH), 0.08f, 1.f);
+            draw::drawScrollbar(ren, m_theme, {pane.right() - 10.f, listTopY + 2.f, 6.f, availH - 4.f},
+                                scrollFrac, visFrac);
+        }
     }
 
-    if (n > maxVis) {
+    // ── Bottom Live Context Description Strip ────────────────────────────────
+    const nxui::Rect descCard{pane.x + 8.f, descY, pane.width - 16.f, kDescH};
+    ren.drawRoundedRect(descCard, pal.cardSubtle, 14.f);
+    ren.drawRoundedRectOutline(descCard, pal.cardDivider, 14.f, 1.0f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kInfo,
+                            {descCard.x + 24.f, descCard.center().y}, pal.accentMint, 19.f);
+    if (n > 0 && m_settingsCursor >= 0 && m_settingsCursor < n) {
+        const auto& cur = rows[m_settingsCursor];
+        std::string descTxt = cur.description && cur.description[0]
+            ? std::string(cur.description)
+            : (cur.label + " (" + cur.value + ")");
+        if (searching) {
+            descTxt = std::string("[") + kTabs[cur.tabIndex].name + "]  " + descTxt;
+        }
+        auto lines = draw::wrapLines(descTxt, m_fonts.small, descCard.width - 62.f, 2);
+        float ly = (lines.size() <= 1) ? (descCard.center().y - 8.f) : (descCard.y + 9.f);
+        for (const auto& ln : lines) {
+            ren.drawText(ln, {descCard.x + 44.f, ly}, &m_fonts.small, pal.textSecondary);
+            ly += 19.f;
+        }
+    } else {
+        ren.drawText("Press Y to search any setting across all 7 categories.",
+                     {descCard.x + 44.f, descCard.center().y - 8.f}, &m_fonts.small, pal.textMuted);
+    }
+
+    // Bottom Footer Hint Strip
+    std::string hint = searching
+        ? "A / Left / Right / Tap: Adjust   •   X / B: Clear Search   •   Y: Edit Search"
+        : (m_settingsTab == 5
+            ? "Tip: Press Y on any game -> Manage tab to set Completion Status, open Artwork Studio, Move or Delete"
+            : "A / Left / Right / Tap: Adjust   •   Y: Search Settings   •   L / R: Switch Tab   •   B: Close");
+    ren.drawText(draw::ellipsize(hint, m_fonts.micro, pane.width - 96.f),
+                 {pane.x + 12.f, pane.bottom() - 18.f}, &m_fonts.micro, pal.textMuted);
+
+    if (n > 0) {
         std::string sc = std::to_string(m_settingsCursor + 1) + " / " + std::to_string(n);
         nxui::Vec2 scsz = m_fonts.micro.measure(sc);
-        ren.drawText(sc, {pane.right() - scsz.x - 12.f, pane.bottom() - 22.f}, &m_fonts.micro, pal.textMuted);
+        ren.drawText(sc, {pane.right() - scsz.x - 10.f, pane.bottom() - 18.f}, &m_fonts.micro, pal.textMuted);
     }
-
-    std::string hint = (m_settingsTab == 5)
-        ? "Tip: Press Y on any game -> Manage tab (L / R) to Move, Rename, Crop Art, or Delete"
-        : "A / Left / Right / Tap: Adjust   •   L / R: Switch Category   •   B: Close";
-    ren.drawText(hint, {pane.x + 12.f, pane.bottom() - 22.f}, &m_fonts.micro, pal.textMuted);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2242,7 +3256,8 @@ void CocoonApp::renderControllerTester(nxui::Renderer& ren) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// GAME DETAILS TAB 4: SWITCH-STYLE MANAGE SOFTWARE TAB (SCROLLABLE + TIER A/B)
+// GAME DETAILS TAB 4: SWITCH-STYLE MANAGE SOFTWARE TAB
+// (Non-blocking SoftwareStorageInfo + Status Cycler + Art Studio + Safe Delete)
 // ═════════════════════════════════════════════════════════════════════════════
 
 namespace {
@@ -2250,12 +3265,12 @@ enum class ManageAct {
     Launch,
     Resume,
     CloseApp,
-    MoveIcon,
-    Favorite,
-    MoveStorage,
-    PickHero,
-    PickLogo,
+    GameStatus,
+    ArtStudio,
     CropHero,
+    Favorite,
+    MoveIcon,
+    MoveStorage,
     RenameTitle,
     AssignFolder,
     ToggleHide,
@@ -2271,6 +3286,7 @@ struct ManageRow {
     std::string sub;
     uint32_t glyph;
     bool danger = false;
+    bool cyclable = false;
 };
 
 std::vector<ManageRow> buildManageRows(
@@ -2284,64 +3300,83 @@ std::vector<ManageRow> buildManageRows(
     const std::string dispTitle = LibraryManager::displayTitle(ent, cfg);
 
     if (isSuspended) {
-        opts.push_back({ManageAct::Resume,   "Resume Software", "Return immediately to " + dispTitle, draw::icon::kPlay, false});
-        opts.push_back({ManageAct::CloseApp, "Close Software",  "Terminate suspended session safely", draw::icon::kClose, true});
+        opts.push_back({ManageAct::Resume,   "Resume Software", "Return immediately to " + dispTitle, draw::icon::kPlay, false, false});
+        opts.push_back({ManageAct::CloseApp, "Close Software",  "Terminate suspended session safely", draw::icon::kClose, true, false});
     } else {
-        opts.push_back({ManageAct::Launch, "Launch Software", "Start " + dispTitle + " now", draw::icon::kGamepad, false});
+        opts.push_back({ManageAct::Launch, "Launch Software", "Start " + dispTitle + " now", draw::icon::kGamepad, false, false});
     }
 
-    opts.push_back({ManageAct::MoveIcon, "Move Icon Position",
-                    "Pick up and reposition this tile on Home (or hold A on any tile)",
-                    draw::icon::kMove, false});
+    const uint8_t st = cfg.getGameStatus(ent.key);
+    opts.push_back({ManageAct::GameStatus,
+                    "Completion Status Tag",
+                    std::string("Current: ") + Config::gameStatusLabel(st) + "   •   Left / Right / A to cycle",
+                    draw::icon::kBookmark, false, true});
+
+    opts.push_back({ManageAct::ArtStudio,
+                    "4-Part Artwork Studio",
+                    "Pick Hero, Logo, Portrait Cover, Local SD art or fix Wrong Game match",
+                    draw::icon::kPalette, false, false});
+
+    opts.push_back({ManageAct::CropHero, "Customize Hero Crop / Zoom / Dim",
+                    "Adjust Pan, Zoom & Background Dimness live",
+                    draw::icon::kCrop, false, false});
 
     if (ent.titleId != 0) {
         const bool fav = cfg.isFavorite(ent.titleId);
         opts.push_back({ManageAct::Favorite,
                         fav ? "Remove from Favorites" : "Add to Favorites",
-                        fav ? "Pinned in Favorites folder" : "Pin to Favorites folder",
-                        draw::icon::kFavorite, false});
+                        fav ? "Pinned in Favorites folder & filter" : "Pin to Favorites folder & filter",
+                        draw::icon::kFavorite, false, false});
     }
 
-    if (ent.kind == EntryKind::SwitchTitle && ent.titleId != 0 && !info.isGameCard) {
+    opts.push_back({ManageAct::MoveIcon, "Move Icon Position",
+                    "Pick up and reposition this tile on Home (or hold A on any tile)",
+                    draw::icon::kMove, false, false});
+
+    if (ent.kind == EntryKind::SwitchTitle && ent.titleId != 0 && info.valid && !info.isGameCard) {
         if (mv.active && mv.titleId == ent.titleId) {
-            opts.push_back({ManageAct::MoveStorage, "Moving Software...", mv.message, draw::icon::kStorage, false});
+            opts.push_back({ManageAct::MoveStorage, "Moving Software...", mv.message, draw::icon::kStorage, false, false});
         } else {
             const bool toSd = !info.isOnSd;
             opts.push_back({ManageAct::MoveStorage,
                             toSd ? "Move Data to microSD Card" : "Move Data to System Memory",
                             "Transfer game data between System NAND and microSD",
-                            draw::icon::kSdStorage, false});
+                            draw::icon::kSdStorage, false, false});
         }
     }
 
-    opts.push_back({ManageAct::PickHero, "Pick Alternate Hero (SGDB)", "Browse & apply custom Hero backdrops", draw::icon::kHeroView, false});
-    opts.push_back({ManageAct::PickLogo, "Pick Alternate Logo (SGDB)", "Browse & apply custom transparent Logos", draw::icon::kSparkle, false});
-    opts.push_back({ManageAct::CropHero, "Customize Hero Crop / Zoom / Dim", "Adjust Pan, Zoom & Background Dimness live", draw::icon::kCrop, false});
     opts.push_back({ManageAct::RenameTitle, "Rename Title",
                     cfg.customNames.count(ent.key) ? ("Custom: " + dispTitle) : "Set custom display title",
-                    draw::icon::kEdit, false});
-    opts.push_back({ManageAct::AssignFolder, "Assign to Custom Folder", "Organize into your custom Chrysalis folders", draw::icon::kMoveFolder, false});
+                    draw::icon::kEdit, false, false});
+    opts.push_back({ManageAct::AssignFolder, "Assign to Custom Folder",
+                    "Organize into your custom Chrysalis folders",
+                    draw::icon::kMoveFolder, false, false});
 
     const bool hidden = cfg.isHidden(ent.key);
     opts.push_back({ManageAct::ToggleHide,
                     hidden ? "Unhide Title" : "Hide Title from Home",
                     hidden ? "Restore back onto Home shelf" : "Hide from main shelf (still in Settings/Search)",
-                    draw::icon::kHide, false});
+                    draw::icon::kHide, false, false});
 
-    opts.push_back({ManageAct::RefreshArt, "Refresh SteamGridDB Artwork", "Re-download default Hero & Logo", draw::icon::kRefresh, false});
-    opts.push_back({ManageAct::ClearArt, "Clear Local Art Cache", "Remove cached Hero/Logo for this game", draw::icon::kSparkle, false});
+    opts.push_back({ManageAct::RefreshArt, "Refresh SteamGridDB Artwork",
+                    "Re-download Hero, Logo & Cover using canonical title",
+                    draw::icon::kRefresh, false, false});
+    opts.push_back({ManageAct::ClearArt, "Clear Local Art Cache",
+                    "Immediately remove cached Hero/Logo/Cover for this game",
+                    draw::icon::kSparkle, false, false});
 
     if (ent.kind == EntryKind::SwitchTitle && ent.titleId != 0) {
         opts.push_back({ManageAct::DeleteSave, "Delete Save Data",
                         "Erase active user's save data for this title (keeps game)",
-                        draw::icon::kSave, true});
+                        draw::icon::kSave, true, false});
     }
     if (!info.isGameCard) {
-        opts.push_back({ManageAct::DeleteSoft, "Delete Software",
-                        ent.kind == EntryKind::SwitchTitle
-                            ? ("Uninstall software from " + info.location + " (keeps save data)")
-                            : "Remove file from microSD card",
-                        draw::icon::kDelete, true});
+        std::string delSub = isSuspended
+            ? "Close this software before deleting it"
+            : (ent.kind == EntryKind::SwitchTitle
+                ? ("Uninstall software from " + info.location + " (keeps save data)")
+                : "Remove file from microSD card");
+        opts.push_back({ManageAct::DeleteSoft, "Delete Software", std::move(delSub), draw::icon::kDelete, true, false});
     }
     return opts;
 }
@@ -2351,9 +3386,19 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
     auto& in = app().input();
     if (!sel || sel->kind == EntryKind::Folder) return;
 
+    // #234 P1 Fix: Strictly non-blocking SoftwareStorageInfo polling (zero sync ns/fs IPC on UI thread!)
     if (m_cachedSoftInfoKey != sel->key) {
-        m_cachedSoftInfo = LibraryManager::querySoftwareInfo(*sel);
         m_cachedSoftInfoKey = sel->key;
+        if (!m_lib.pollSoftwareInfo(sel->key, m_cachedSoftInfo)) {
+            m_cachedSoftInfo = {};
+            m_cachedSoftInfo.location = "Checking...";
+            m_lib.requestSoftwareInfoAsync(*sel);
+        }
+    } else if (!m_cachedSoftInfo.valid) {
+        SoftwareStorageInfo ready{};
+        if (m_lib.pollSoftwareInfo(sel->key, ready)) {
+            m_cachedSoftInfo = std::move(ready);
+        }
     }
 
     auto rows = buildManageRows(*sel, m_cachedSoftInfo, m_lib.moveStatus(), m_cfg, isEntrySuspended(*sel));
@@ -2385,17 +3430,39 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
         return;
     }
 
+    const ManageAct chosen = rows[m_gameManageCursor].act;
+
+    // Inline Left / Right cycling for Completion Status Tag
+    if (chosen == ManageAct::GameStatus && (nav.left || nav.right)) {
+        const int dir = nav.right ? 1 : -1;
+        const uint8_t cur = m_cfg.getGameStatus(sel->key);
+        const uint8_t nxt = static_cast<uint8_t>((static_cast<int>(cur) + dir + 6) % 6);
+        m_cfg.setGameStatus(sel->key, nxt);
+        m_cfg.save();
+        triggerHapticTick(0.06f, 12);
+        m_audio.play(SoundId::Select);
+        showToast(std::string("Status: ") + Config::gameStatusLabel(nxt), 1.8f);
+        if (m_categoryFilter == CategoryFilter::Playing || m_categoryFilter == CategoryFilter::Backlog) {
+            rebuildVisibleList(true, sel->key);
+        }
+        return;
+    }
+
     if (!in.isDown(nxui::Button::A) && !touchActivate) return;
 
-    const ManageAct chosen = rows[m_gameManageCursor].act;
     auto snap = std::make_shared<LibraryEntry>();
-    snap->kind       = sel->kind;
-    snap->key        = sel->key;
-    snap->title      = sel->title;
-    snap->titleId    = sel->titleId;
-    snap->nroPath    = sel->nroPath;
-    snap->romPath    = sel->romPath;
-    snap->ticoSystem = sel->ticoSystem;
+    snap->kind            = sel->kind;
+    snap->key             = sel->key;
+    snap->title           = sel->title;
+    snap->englishTitle    = sel->englishTitle;
+    snap->platform        = sel->platform;
+    snap->titleId         = sel->titleId;
+    snap->nroPath         = sel->nroPath;
+    snap->romPath         = sel->romPath;
+    snap->ticoSystem      = sel->ticoSystem;
+    snap->customHeroPath  = sel->customHeroPath;
+    snap->customLogoPath  = sel->customLogoPath;
+    snap->customCoverPath = sel->customCoverPath;
     const std::string dispTitle = LibraryManager::displayTitle(*sel, m_cfg);
 
     switch (chosen) {
@@ -2404,11 +3471,8 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
             break;
         case ManageAct::Resume:
             m_audio.play(SoundId::Launch);
-            if (m_daemon.resumeApplication()) {
-                app().requestExit();
-            } else {
-                showToast("Failed to resume suspended software", 2.4f);
-            }
+            if (m_daemon.resumeApplication()) app().requestExit();
+            else showToast("Failed to resume suspended software", 2.4f);
             break;
         case ManageAct::CloseApp:
             openConfirmModal(
@@ -2424,6 +3488,25 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
                     }
                 });
             break;
+        case ManageAct::GameStatus: {
+            const uint8_t cur = m_cfg.getGameStatus(snap->key);
+            const uint8_t nxt = static_cast<uint8_t>((static_cast<int>(cur) + 1) % 6);
+            m_cfg.setGameStatus(snap->key, nxt);
+            m_cfg.save();
+            triggerHapticTick(0.06f, 12);
+            m_audio.play(SoundId::Select);
+            showToast(std::string("Status: ") + Config::gameStatusLabel(nxt), 1.8f);
+            if (m_categoryFilter == CategoryFilter::Playing || m_categoryFilter == CategoryFilter::Backlog) {
+                rebuildVisibleList(true, snap->key);
+            }
+            break;
+        }
+        case ManageAct::ArtStudio:
+            openArtStudioModal(*snap, 0);
+            break;
+        case ManageAct::CropHero:
+            openHeroCropEditor(snap->key, dispTitle);
+            break;
         case ManageAct::MoveIcon:
             m_screen = ActiveScreen::Home;
             m_dockFocused = false;
@@ -2437,6 +3520,7 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
         case ManageAct::Favorite:
             m_cfg.toggleFavorite(snap->titleId);
             showToast(m_cfg.isFavorite(snap->titleId) ? "Added to Favorites" : "Removed from Favorites", 1.8f);
+            triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
             break;
         case ManageAct::MoveStorage: {
@@ -2457,15 +3541,6 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
                 });
             break;
         }
-        case ManageAct::PickHero:
-            openArtPickerModal(snap->key, snap->titleId, snap->title, false);
-            break;
-        case ManageAct::PickLogo:
-            openArtPickerModal(snap->key, snap->titleId, snap->title, true);
-            break;
-        case ManageAct::CropHero:
-            openHeroCropEditor(snap->key, dispTitle);
-            break;
         case ManageAct::RenameTitle:
             openKeyboard("Rename Title (empty to reset)", [this, snap](const std::string& v) {
                 if (v.empty()) m_cfg.customNames.erase(snap->key);
@@ -2488,14 +3563,18 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
             m_audio.play(SoundId::Select);
             break;
         case ManageAct::RefreshArt:
-            m_sgdb.forceRefresh(snap->key, snap->titleId, snap->title);
-            showToast("Refreshing SteamGridDB Hero & Logo...", 2.2f);
+            m_sgdb.forceRefresh(ArtRequest::fromEntry(*snap));
+            showToast("Refreshing SteamGridDB Hero, Logo & Cover...", 2.2f);
+            triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
             break;
         case ManageAct::ClearArt:
+            // #234 P2 Fix: Immediately clear local cache AND re-focus current title so art refreshes right away!
             m_sgdb.clearLocalCacheForKey(snap->key);
             m_lastArtKey.clear();
-            showToast("Cleared local Chrysalis art cache for " + dispTitle, 2.0f);
+            m_sgdb.setFocused(ArtRequest::fromEntry(*snap));
+            showToast("Cleared local art cache for " + dispTitle, 2.0f);
+            triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
             break;
         case ManageAct::DeleteSave:
@@ -2509,7 +3588,11 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
                     std::string err = LibraryManager::deleteSaveData(
                         snap->titleId, accountUidIsValid(&uid) ? &uid : nullptr);
                     if (err.empty()) {
-                        m_cachedSoftInfo = LibraryManager::querySoftwareInfo(*snap);
+                        m_lib.invalidateSoftwareInfo(snap->key);
+                        m_cachedSoftInfo = {};
+                        m_cachedSoftInfo.location = "Checking...";
+                        m_cachedSoftInfoKey = snap->key;
+                        m_lib.requestSoftwareInfoAsync(*snap);
                         showToast("Save data deleted for " + snap->title, 2.5f);
                     } else {
                         showToast(err, 3.0f);
@@ -2517,6 +3600,12 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
                 });
             break;
         case ManageAct::DeleteSoft: {
+            // #234 P1 Fix: NEVER call nsDeleteApplicationCompletely while title is running/suspended!
+            if (isEntrySuspended(*snap)) {
+                m_audio.play(SoundId::Back);
+                showToast("Close this software before deleting it!", 3.0f);
+                break;
+            }
             std::string kindDesc = (snap->kind == EntryKind::SwitchTitle)
                 ? "Uninstall this Nintendo Switch title (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + ") from " + m_cachedSoftInfo.location + "? Save data will NOT be deleted."
                 : (snap->kind == EntryKind::TicoRom)
@@ -2527,8 +3616,13 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
                 dispTitle + "\n\n" + kindDesc,
                 "Delete Software", true,
                 [this, snap]() {
+                    if (isEntrySuspended(*snap)) {
+                        showToast("Close this software before deleting it!", 3.0f);
+                        return;
+                    }
                     std::string err = m_lib.deleteSoftware(*snap);
                     if (err.empty()) {
+                        m_lib.invalidateSoftwareInfo(snap->key);
                         m_cachedSoftInfoKey.clear();
                         m_screen = ActiveScreen::Home;
                         rebuildVisibleList(false);
@@ -2551,6 +3645,7 @@ void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& ar
 
     ren.drawText("Manage Software", {area.x + 28.f, area.y + 22.f}, &m_fonts.title, pal.accentMint);
 
+    // Top-right version/TID pill + optional live Completion Status badge
     {
         char tagBuf[64]{};
         if (ent.titleId != 0) {
@@ -2564,22 +3659,36 @@ void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& ar
         nxui::Rect tr{area.right() - tsz.x - 52.f, area.y + 25.f, tsz.x + 26.f, 32.f};
         ren.drawRoundedRect(tr, pal.cardSubtle, 16.f);
         ren.drawText(tagBuf, {tr.x + 13.f, tr.y + 7.f}, &m_fonts.small, pal.textSecondary);
+
+        const uint8_t gst = m_cfg.getGameStatus(ent.key);
+        if (gst > 0 && ent.kind != EntryKind::Folder) {
+            const float bw = m_fonts.micro.measure(Config::gameStatusLabel(gst)).x + 30.f;
+            draw::drawGameStatusBadge(ren, m_fonts.micro, tr.x - bw - 10.f, area.y + 30.f, gst, false);
+        }
     }
 
     if (ent.kind == EntryKind::Folder) {
         for (auto& r : m_gameManageRowRects) r = {};
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kFolder,
-                                {area.center().x, area.center().y - 36.f}, pal.textMuted, 50.f);
-        const std::string msg = "Open a game or app to view software options & data management";
-        nxui::Vec2 msz = m_fonts.body.measure(msg);
-        ren.drawText(msg, {area.center().x - msz.x * 0.5f, area.center().y + 18.f},
-                     &m_fonts.body, pal.textSecondary);
+        draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
+                                 {area.x + 60.f, area.y + 110.f, area.width - 120.f, 290.f},
+                                 "Folder Selected",
+                                 "Open a game or app to set completion status, customize artwork, move storage, or manage data.");
         return;
     }
 
+    // #234 P1 Fix: Non-blocking async poll (zero UI-thread freeze!)
     if (m_cachedSoftInfoKey != ent.key) {
-        m_cachedSoftInfo = LibraryManager::querySoftwareInfo(ent);
         m_cachedSoftInfoKey = ent.key;
+        if (!m_lib.pollSoftwareInfo(ent.key, m_cachedSoftInfo)) {
+            m_cachedSoftInfo = {};
+            m_cachedSoftInfo.location = "Checking...";
+            m_lib.requestSoftwareInfoAsync(ent);
+        }
+    } else if (!m_cachedSoftInfo.valid) {
+        SoftwareStorageInfo ready{};
+        if (m_lib.pollSoftwareInfo(ent.key, ready)) {
+            m_cachedSoftInfo = std::move(ready);
+        }
     }
 
     const nxui::Rect infoStrip{area.x + 26.f, area.y + 72.f, area.width - 52.f, 58.f};
@@ -2593,16 +3702,18 @@ void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& ar
                      {x, infoStrip.y + 28.f}, &m_fonts.body, col);
     };
     drawInfoCol(0, "SOFTWARE SIZE",
-                m_cachedSoftInfo.valid ? LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) : "Unknown",
+                m_cachedSoftInfo.valid ? LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) : "Checking...",
                 pal.textPrimary);
     drawInfoCol(1, "STORAGE LOCATION", m_cachedSoftInfo.location, pal.accentMint);
     drawInfoCol(2, "SAVE DATA",
                 ent.kind == EntryKind::SwitchTitle
-                    ? (m_cachedSoftInfo.hasSaveData ? "Present on Console" : "None")
+                    ? (!m_cachedSoftInfo.valid ? "Checking..."
+                                               : (m_cachedSoftInfo.hasSaveData ? "Present on Console" : "None"))
                     : "Managed by Core",
                 m_cachedSoftInfo.hasSaveData ? pal.badgeTime : pal.textSecondary);
 
-    auto opts = buildManageRows(ent, m_cachedSoftInfo, m_lib.moveStatus(), m_cfg, isEntrySuspended(ent));
+    const bool isSus = isEntrySuspended(ent);
+    auto opts = buildManageRows(ent, m_cachedSoftInfo, m_lib.moveStatus(), m_cfg, isSus);
     for (auto& r : m_gameManageRowRects) r = {};
 
     const int n = static_cast<int>(opts.size());
@@ -2612,16 +3723,20 @@ void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& ar
     if (m_gameManageCursor >= m_gameManageScroll + kMaxVis) m_gameManageScroll = m_gameManageCursor - kMaxVis + 1;
     m_gameManageScroll = std::clamp(m_gameManageScroll, 0, std::max(0, n - kMaxVis));
 
-    float y = infoStrip.bottom() + 14.f;
+    const float listTopY = infoStrip.bottom() + 14.f;
+    float y = listTopY;
     constexpr float rowH = 56.f;
     const nxui::Color dangerCol(0xF25C68FFu);
+    const float rowW = area.width - 52.f - (n > kMaxVis ? 14.f : 0.f);
+    const uint8_t curStatus = m_cfg.getGameStatus(ent.key);
 
     for (int vis = 0; vis < kMaxVis; ++vis) {
         int i = m_gameManageScroll + vis;
         if (i >= n) break;
-        const nxui::Rect rr{area.x + 26.f, y, area.width - 52.f, rowH - 6.f};
+        const nxui::Rect rr{area.x + 26.f, y, rowW, rowH - 6.f};
         m_gameManageRowRects[vis] = rr;
         const bool foc = (i == m_gameManageCursor);
+        const bool blockedDel = (opts[i].act == ManageAct::DeleteSoft && isSus);
         const nxui::Color hi = opts[i].danger ? dangerCol : pal.accentMint;
 
         if (foc) {
@@ -2632,21 +3747,42 @@ void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& ar
         }
 
         draw::drawGlyphCentered(ren, m_fonts.icons, opts[i].glyph, {rr.x + 26.f, rr.center().y},
-                                opts[i].danger ? dangerCol : (foc ? pal.accentMint : pal.textSecondary), 21.f);
+                                blockedDel ? pal.textMuted
+                                           : (opts[i].danger ? dangerCol : (foc ? pal.accentMint : pal.textSecondary)),
+                                21.f);
         ren.drawText(opts[i].lbl, {rr.x + 52.f, rr.y + 6.f}, &m_fonts.body,
-                     opts[i].danger ? dangerCol : pal.textPrimary);
-        ren.drawText(draw::ellipsize(opts[i].sub, m_fonts.micro, rr.width - 74.f),
+                     blockedDel ? pal.textMuted : (opts[i].danger ? dangerCol : pal.textPrimary));
+        ren.drawText(draw::ellipsize(opts[i].sub, m_fonts.micro, rr.width - 210.f),
                      {rr.x + 52.f, rr.y + 28.f}, &m_fonts.micro, pal.textMuted);
+
+        if (opts[i].act == ManageAct::GameStatus) {
+            if (curStatus > 0) {
+                const float bw = m_fonts.micro.measure(Config::gameStatusLabel(curStatus)).x + 30.f;
+                draw::drawGameStatusBadge(ren, m_fonts.micro, rr.right() - bw - 16.f, rr.center().y - 11.f, curStatus, false);
+            } else {
+                const std::string noneLbl = foc ? "<  None  >" : "None";
+                nxui::Vec2 nsz = m_fonts.small.measure(noneLbl);
+                ren.drawText(noneLbl, {rr.right() - nsz.x - 18.f, rr.center().y - nsz.y * 0.5f},
+                             &m_fonts.small, foc ? pal.accentMint : pal.textMuted);
+            }
+        }
         y += rowH;
     }
 
     if (n > kMaxVis) {
+        const float scrollFrac = static_cast<float>(m_gameManageScroll) /
+                                 static_cast<float>(std::max(1, n - kMaxVis));
+        const float visFrac = static_cast<float>(kMaxVis) / static_cast<float>(n);
+        draw::drawScrollbar(ren, m_theme,
+                            {area.right() - 28.f, listTopY, 6.f, kMaxVis * rowH - 6.f},
+                            scrollFrac, visFrac);
+
         std::string sc = std::to_string(m_gameManageCursor + 1) + " / " + std::to_string(n);
         nxui::Vec2 scsz = m_fonts.micro.measure(sc);
         ren.drawText(sc, {area.right() - scsz.x - 28.f, area.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
     }
 
-    ren.drawText("Up / Down: Scroll Options   •   A / Tap: Select   •   L / R: Switch Tab   •   B: Back",
+    ren.drawText("Up / Down: Scroll   •   Left / Right: Status   •   A / Tap: Select   •   L / R: Tab   •   B: Back",
                  {area.x + 28.f, area.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -2696,6 +3832,7 @@ void CocoonApp::handleConfirmInput(const NavDirs& nav, float dt) {
             auto fn = std::move(m_confirmAction);
             m_confirmOpen = false;
             m_confirmAction = nullptr;
+            triggerHapticTick();
             m_audio.play(SoundId::Select);
             if (fn) fn();
             return;
@@ -2707,6 +3844,7 @@ void CocoonApp::handleConfirmInput(const NavDirs& nav, float dt) {
             auto fn = std::move(m_confirmAction);
             m_confirmOpen = false;
             m_confirmAction = nullptr;
+            triggerHapticTick();
             m_audio.play(SoundId::Select);
             if (fn) fn();
         } else {

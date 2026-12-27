@@ -35,6 +35,8 @@ public:
     void togglePause() { m_paused.store(!m_paused.load()); }
     void setPaused(bool p) { m_paused.store(p); }
     void skip(float deltaSec);
+    void setVolume(float vol);
+    float volume() const { return m_volume.load(std::memory_order_relaxed); }
 
     // Swaps latest decoded RGBA frame into caller buffer without reallocating 3.5 MB/frame
     bool takeFrame(std::vector<uint8_t>& rgba, int& w, int& h);
@@ -48,11 +50,19 @@ private:
 #endif
     };
 
+    // Power-of-two fixed-capacity stereo S16 ring buffer (131,072 stereo frames = ~2.73s @ 48 kHz)
+    static constexpr uint32_t kAudioRingSamples = 1u << 18;
+    static constexpr uint32_t kAudioRingMask    = kAudioRingSamples - 1u;
+
     bool startSource(Source src);
+    void unhookAudioOnMainThread();
     static void mixHook(void* self, uint8_t* stream, int len);
     void run(Source src);
     void setError(const std::string& msg);
     double clockSec() const;
+    uint32_t queuedAudioFrames() const;
+    void pushAudioSamples(const int16_t* samples, uint32_t sampleCount);
+    void resetAudioRingSafe();
 
 #ifdef __SWITCH__
     Thread m_nxThread{};
@@ -69,6 +79,7 @@ private:
     std::atomic<float> m_dur{0.f};
     std::atomic<bool> m_seekWanted{false};
     std::atomic<float> m_seekBy{0.f};
+    std::atomic<float> m_volume{1.0f};
 
     mutable std::mutex m_errMu;
     std::string m_lastError;
@@ -79,11 +90,14 @@ private:
     int m_h = 0;
     bool m_fresh = false;
 
-    std::mutex m_soundMu;
-    std::vector<int16_t> m_sound;
-    size_t m_soundAt = 0;
-    int m_rate = 0;
-    bool m_hooked = false;
+    // Lock-free SPSC audio ring buffer (allocated before Mix_HookMusic, freed after unhooking)
+    std::vector<int16_t> m_ringBuf;
+    std::atomic<uint32_t> m_ringRead{0};
+    std::atomic<uint32_t> m_ringWrite{0};
+    std::atomic<int> m_rate{0};
+    std::atomic<bool> m_hooked{false};       // Touched ONLY via Mix_HookMusic on main/UI thread!
+    std::atomic<bool> m_audioReady{false};   // True while decoder allows mixHook to consume ring
+    std::atomic<bool> m_inMixHook{false};    // Dekker handshake for race-free seek flush
 
     std::atomic<double> m_base{0.0};
     std::atomic<uint64_t> m_heard{0};

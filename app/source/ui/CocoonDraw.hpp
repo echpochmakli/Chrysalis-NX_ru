@@ -188,17 +188,130 @@ float drawStatPill(nxui::Renderer& ren, float x, float y, float height,
 float drawButtonChip(nxui::Renderer& ren, float x, float centerY,
                      const std::string& label, const CocoonPalette& pal, CocoonFonts& fonts);
 
-// Cocoon layered tabbed folder tile
+// Cocoon layered tabbed folder tile (supports optional Wii U / 3DS-style 2x2 live peek icons!)
 void drawCocoonFolder(nxui::Renderer& ren, const nxui::Rect& r,
                       const LibraryEntry& entry, bool focused, float pulseTime,
-                      const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget = -1);
+                      const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget = -1,
+                      const std::vector<const nxui::Texture*>& peekIcons = {});
 
-// Cocoon squircle game tile
+// Cocoon squircle game tile (optional iiSU platform micro-badge & completion status badge)
 void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
                         const LibraryEntry& entry, bool focused, float pulseTime,
                         const CocoonPalette& pal, CocoonFonts& fonts,
                         bool isFavorite, int glassTarget = -1,
-                        bool isPlaying = false, bool showGiftWrap = false);
+                        bool isPlaying = false, bool showGiftWrap = false,
+                        bool showPlatformBadge = false, uint8_t gameStatus = 0);
+
+// ── v2.0 Tactile Retro-Modern Primitives & Reusable Widgets ──────────────────
+
+// iiSU corner platform micro-badge (crisp rounded colored pill/pip readable at 720p)
+void drawPlatformMicroBadge(nxui::Renderer& r, nxui::Font& font,
+                            float x, float y,
+                            const std::string& platformTag,
+                            bool isHomebrew, bool isRetro);
+
+// Completion status pill badge (1=Playing, 2=Backlog, 3=Beaten, 4=100%, 5=Dropped)
+void drawGameStatusBadge(nxui::Renderer& r, nxui::Font& font,
+                         float x, float y,
+                         uint8_t status, bool compact = false);
+
+// Rounded glass/porcelain settings section card with uppercase micro-header & specular rim
+void drawSectionCard(nxui::Renderer& r, nxui::Font& font,
+                     const CocoonTheme& t, const nxui::Rect& rect,
+                     const char* headerTitle);
+void drawSectionCard(nxui::Renderer& r, nxui::Font& font,
+                     const CocoonPalette& pal, const nxui::Rect& rect,
+                     const char* headerTitle);
+
+// 46x24px animated pill toggle switch with accent track & glowing sliding white circular thumb
+void drawPillToggle(nxui::Renderer& r, const CocoonTheme& t,
+                    float x, float y, bool on,
+                    float animT = -1.0f, bool focused = false);
+void drawPillToggle(nxui::Renderer& r, const CocoonPalette& pal,
+                    float x, float y, bool on,
+                    float animT = -1.0f, bool focused = false);
+
+// Rounded pill slider track + accent fill + circular knob + right % value badge
+void drawSliderBar(nxui::Renderer& r, nxui::Font& font,
+                   const CocoonTheme& t, const nxui::Rect& barRect,
+                   float value01, const char* labelRight = nullptr,
+                   bool focused = false);
+void drawSliderBar(nxui::Renderer& r, nxui::Font& font,
+                   const CocoonPalette& pal, const nxui::Rect& barRect,
+                   float value01, const char* labelRight = nullptr,
+                   bool focused = false);
+
+// Sleek vertical scrollbar track + thumb
+void drawScrollbar(nxui::Renderer& r, const CocoonTheme& t,
+                   const nxui::Rect& trackRect,
+                   float scrollFrac, float visibleFrac);
+void drawScrollbar(nxui::Renderer& r, const CocoonPalette& pal,
+                   const nxui::Rect& trackRect,
+                   float scrollFrac, float visibleFrac);
+
+// Multi-segment Wii U / Switch-style storage bar + compact color legend
+void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
+                             const CocoonTheme& t, const nxui::Rect& rect,
+                             float gamesFrac, float albumFrac,
+                             float cacheFrac, float otherFrac);
+void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
+                             const CocoonPalette& pal, const nxui::Rect& rect,
+                             float gamesFrac, float albumFrac,
+                             float cacheFrac, float otherFrac);
+
+// Live FFT spectrum equalizer bars (reusable in HOME pill, R Quick Drawer & YouTube Music)
+void drawFftVisualizer(nxui::Renderer& r, const CocoonTheme& t,
+                       const nxui::Rect& rect,
+                       const float* bands, int bandCount,
+                       float alpha = 1.0f, bool mirrored = false);
+void drawFftVisualizer(nxui::Renderer& r, const CocoonPalette& pal,
+                       const nxui::Rect& rect,
+                       const float* bands, int bandCount,
+                       float alpha = 1.0f, bool mirrored = false);
+
+// Charming empty state glass card with emblem, title, subtitle & optional action hint pill
+void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
+                        const CocoonTheme& t, const nxui::Rect& rect,
+                        const char* title, const char* subtitle,
+                        const char* actionHint = nullptr);
+void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
+                        const CocoonPalette& pal, const nxui::Rect& rect,
+                        const char* title, const char* subtitle,
+                        const char* actionHint = nullptr);
+
+// Frosted mini-pill button hint ([glyph] label); optionally outputs total rendered width
+void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
+                        const CocoonTheme& t, float x, float y,
+                        const char* glyph, const char* label,
+                        float* outWidth = nullptr);
+void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
+                        const CocoonPalette& pal, float x, float y,
+                        const char* glyph, const char* label,
+                        float* outWidth = nullptr);
+
+// Scannable QR code card with quiet zone & crisp integer-aligned dark modules
+void drawQrMatrix(nxui::Renderer& r, const nxui::Rect& rect,
+                  int qrSize, const std::vector<uint8_t>& modules);
+
+// Portrait 2:3 cover card renderer for Cinema Cover Flow layout
+void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
+                           const CocoonTheme& t, const nxui::Rect& rect,
+                           const nxui::Texture* coverTex,
+                           const nxui::Texture* fallbackIcon,
+                           const std::string& title,
+                           bool focused, float focusAnim,
+                           bool suspended, uint8_t gameStatus,
+                           const std::string& platformTag,
+                           bool showPlatformBadge);
+void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
+                           const CocoonPalette& pal, const nxui::Rect& rect,
+                           const nxui::Texture* coverTex,
+                           const nxui::Texture* fallbackIcon,
+                           const std::string& title,
+                           bool focused, float focusAnim,
+                           bool suspended, uint8_t gameStatus,
+                           const std::string& platformTag,
+                           bool showPlatformBadge);
 
 // Floating Top-Left [L] Profile + Live Discord Social Pill & Top-Right [R] Status Pill
 void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,

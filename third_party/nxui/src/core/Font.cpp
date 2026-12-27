@@ -322,8 +322,10 @@ void Font::trimCache(std::size_t maxEntries, std::size_t maxBytes) {
 }
 
 Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& text) {
+    const std::uint64_t curFrame = gpu.frameCount();
     auto it = m_lruMap.find(text);
     if (it != m_lruMap.end()) {
+        it->second->lastUsedFrame = curFrame;
         m_lruList.splice(m_lruList.begin(), m_lruList, it->second);
         return &it->second->tex;
     }
@@ -344,13 +346,53 @@ Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& tex
         (static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u +
          kTextureAllocationAlignment - 1u) &
         ~(kTextureAllocationAlignment - 1u);
-    if (m_lruList.size() >= kMaxCacheEntries ||
-        m_cacheBytes + estimatedBytes > kMaxCacheBytes ||
-        gpu.imageMemoryAvailable() < estimatedBytes + kGpuHeadroom) {
-        m_maintenanceRequested = true;
-        SDL_UnlockSurface(rgba);
-        SDL_FreeSurface(rgba);
-        return nullptr;
+
+    auto overBudget = [&]() {
+        return m_lruList.size() >= kMaxCacheEntries ||
+               m_cacheBytes + estimatedBytes > kMaxCacheBytes ||
+               gpu.imageMemoryAvailable() < estimatedBytes + kGpuHeadroom;
+    };
+
+    if (overBudget()) {
+        // Evict oldest stale LRU entries on-demand so continuous scrolling
+        // never hits kMaxCacheEntries and drops text. Never evict an entry
+        // already referenced by the current unsubmitted frame's command buffer.
+        constexpr std::size_t kEvictBatch = 16u;
+        const std::size_t cushionEntries =
+            kMaxCacheEntries > kEvictBatch ? (kMaxCacheEntries - kEvictBatch) : 0u;
+        std::size_t evicted = 0;
+        while (!m_lruList.empty()) {
+            const bool needMore = overBudget();
+            const bool batching = (evicted > 0 && evicted < kEvictBatch &&
+                                   m_lruList.size() > cushionEntries);
+            if (!needMore && !batching)
+                break;
+            auto victim = std::prev(m_lruList.end());
+            if (curFrame != 0 && victim->lastUsedFrame == curFrame)
+                break; // Still referenced by the in-progress frame's command buffer.
+            const std::size_t bytes = victim->tex.allocationSize();
+            m_lruMap.erase(victim->key);
+            m_lruList.erase(victim);
+            m_cacheBytes = bytes <= m_cacheBytes ? m_cacheBytes - bytes : 0;
+            ++evicted;
+        }
+
+        if (overBudget()) {
+            // Allow a bounded single-frame burst when all cached entries were
+            // drawn in this exact frame (so dense screens never vanish), while
+            // still respecting hard GPU VRAM headroom.
+            const bool gpuTight =
+                gpu.imageMemoryAvailable() < estimatedBytes + kGpuHeadroom;
+            const bool hardBurstExceeded =
+                m_lruList.size() >= kMaxCacheEntries + 64u ||
+                m_cacheBytes + estimatedBytes > kMaxCacheBytes + (2u * 1024u * 1024u);
+            m_maintenanceRequested = true;
+            if (gpuTight || hardBurstExceeded) {
+                SDL_UnlockSurface(rgba);
+                SDL_FreeSurface(rgba);
+                return nullptr;
+            }
+        }
     }
 
     m_lruList.emplace_front();
@@ -358,6 +400,7 @@ Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& tex
     entry.key = text;
     entry.w = w;
     entry.h = h;
+    entry.lastUsedFrame = curFrame;
     if (!entry.tex.loadFromSurface(gpu, ren, pixels, w, h, pitch)) {
         m_lruList.pop_front();
         m_maintenanceRequested = true;

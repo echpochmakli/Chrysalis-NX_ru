@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cocoon {
@@ -28,6 +29,7 @@ struct RaAchievement {
 
 struct RaGameProgress {
     int gameId = 0;
+    int consoleId = 0;
     std::string title;
     std::string normTitle; // Pre-normalized once on worker thread (0 allocs on UI scroll!)
     std::string consoleName;
@@ -61,11 +63,16 @@ public:
 
     RaUserProfile profileSnapshot();
 
-    // STRICT game-specific match! Never falls back to an unrelated game (e.g. Time Hollow).
-    // Returns outMatched = false when the selected game has no RetroAchievements set.
+    // STRICT game-specific + console-scoped match! Never cross-matches GBA vs DS vs PS1 or native Switch.
+    // Returns outMatched = false when the selected game has no matching RetroAchievements set.
     RaGameProgress getProgressForGame(const std::string& gameTitle,
                                       const std::string& platform,
-                                      bool& outMatched);
+                                      bool& outMatched,
+                                      const std::string& ticoSystem = "");
+
+    // Maps Chrysalis platform label or Tico system slug to RetroAchievements ConsoleID
+    // (-1 = non-RA platform like Switch/Homebrew, 0 = generic/unknown, >0 = exact RA ConsoleID)
+    static int consoleIdForSystem(const std::string& platformOrSlug);
 
     // For global RetroAchievements profile view (opened from Dock Trophy icon or [X])
     int globalGameCount();
@@ -87,6 +94,7 @@ private:
     };
 
     void workerLoop();
+    bool enqueueGameDetailsLocked(int gameId);
     std::string httpGet(const std::string& url) const;
     bool downloadBadge(const std::string& badgeName, bool unlocked, img::DecodedImage& out);
 
@@ -98,7 +106,7 @@ private:
     std::atomic<bool> m_wantSummary{false};
     std::atomic<uint64_t> m_revision{0};
     std::atomic<int> m_totalPoints{0};
-    std::unordered_map<std::string, int> m_matchCache; // title -> index in recentGames (-1 = none)
+    std::unordered_map<std::string, int> m_matchCache; // (ticoSys|platform|title) -> index in recentGames (-1 = none)
     std::thread m_worker;
 
     std::mutex m_mutex;
@@ -107,6 +115,9 @@ private:
     std::unordered_map<int, RaGameProgress> m_gameDetails;
     std::deque<int> m_gameDetailsOrder;
     std::deque<int> m_gameQueue;
+    std::unordered_set<int> m_gameInFlight;
+    std::unordered_map<int, int64_t> m_gameFailedUntil;
+    std::unordered_map<int, int> m_gameFailCount;
     std::deque<std::pair<std::string, bool>> m_badgeQueue;
     std::unordered_map<std::string, bool> m_badgeRequested;
     std::unordered_map<std::string, int64_t> m_badgeFailedUntil;

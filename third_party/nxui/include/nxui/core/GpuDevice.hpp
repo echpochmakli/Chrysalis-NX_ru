@@ -31,6 +31,13 @@ struct GpuPool {
     bool create(dk::Device dev, uint32_t sz, uint32_t flags) {
         size = (sz + kGpuAlign - 1) & ~(kGpuAlign - 1);
         block = dk::MemBlockMaker{dev, size}.setFlags(flags).create();
+        if (!block) {
+            size = 0;
+            used = 0;
+            cpuBase = nullptr;
+            gpuBase = 0;
+            return false;
+        }
         if (flags & DkMemBlockFlags_CpuUncached)
             cpuBase = block.getCpuAddr();
         gpuBase = block.getGpuAddr();
@@ -144,10 +151,12 @@ public:
     dk::UniqueMemBlock allocImageMemory(uint32_t size);
     void freeImageMemory(uint32_t size);
 
-    // The menu applet reserves a 224 MiB heap. Keep the dynamic image cache
-    // well below that process ceiling so CPU-side decodes, audio and Deko's
-    // fixed framebuffer/offscreen pools retain comfortable headroom.
+    // Dynamic image cache budget scales cleanly with available process heap
+    // (QLaunch runs with 96–288 MiB heap; standalone NRO with 208 MiB) while
+    // retaining comfortable headroom for CPU decodes, audio, and fixed pools.
     static constexpr uint64_t kDefaultImageBudget = 64u * 1024u * 1024u;
+    static constexpr uint64_t kMinImageBudget     = 32u * 1024u * 1024u;
+    static constexpr uint64_t kMaxImageBudget     = 96u * 1024u * 1024u;
     // Process free-memory cushion before accepting a new image alloc.
     // Default 2 MiB keeps SwitchU lush; raise temporarily (e.g. Frame Tap
     // viewer light path) so concurrent sysmodules keep remount headroom.
@@ -159,13 +168,25 @@ public:
     // Always leave this much process free for UI reloads while light.
     static constexpr uint64_t kFrameTapLightUiReserve = 6ull * 1024ull * 1024ull;
     uint64_t imageMemoryUsed() const { return m_imageMemUsed; }
-    uint64_t imageMemoryBudget() const { return kDefaultImageBudget; }
+    uint64_t imageMemoryBudget() const { return m_imageBudget; }
+    void     setImageMemoryBudget(uint64_t bytes) {
+        if (bytes < kMinImageBudget) bytes = kMinImageBudget;
+        if (bytes > kMaxImageBudget) bytes = kMaxImageBudget;
+        m_imageBudget = bytes;
+    }
     uint64_t imageMemoryAvailable() const {
-        return m_imageMemUsed < kDefaultImageBudget
-            ? kDefaultImageBudget - m_imageMemUsed : 0;
+        return m_imageMemUsed < m_imageBudget
+            ? m_imageBudget - m_imageMemUsed : 0;
     }
     uint64_t allocationHeadroom() const { return m_allocationHeadroom; }
     void setAllocationHeadroom(uint64_t bytes) { m_allocationHeadroom = bytes; }
+    uint64_t frameCount() const { return m_frameCount; }
+
+    /// Capture Horizon's last suspended application screenshot (1280x720 RGBA8,
+    /// alpha forced to 0xFF) for seamless return-from-game transitions in
+    /// QLaunch/SystemApplet mode. Returns false on cold boot or non-applet runs.
+    bool captureLastApplicationRgba(std::vector<uint8_t>& outRgba,
+                                    int& outW, int& outH);
 
 
     using LogSink = void (*)(const char* message);
@@ -198,35 +219,52 @@ public:
     bool offscreenReady() const { return false; }
     uint64_t imageMemoryUsed() const { return 0; }
     uint64_t imageMemoryBudget() const { return UINT64_MAX; }
+    void     setImageMemoryBudget(uint64_t) {}
     uint64_t imageMemoryAvailable() const { return UINT64_MAX; }
     static constexpr uint64_t kDefaultAllocationHeadroom = 2ull * 1024ull * 1024ull;
     static constexpr uint64_t kFrameTapLightAllocationHeadroom = 16ull * 1024ull * 1024ull;
     static constexpr uint64_t kFrameTapLightUiReserve = 6ull * 1024ull * 1024ull;
     uint64_t allocationHeadroom() const { return kDefaultAllocationHeadroom; }
     void setAllocationHeadroom(uint64_t) {}
+    uint64_t frameCount() const { return 0; }
+    bool captureLastApplicationRgba(std::vector<uint8_t>&, int&, int&) { return false; }
 #endif
 
 private:
     uint32_t m_swapInterval = 1;
 #ifdef NXUI_BACKEND_DEKO3D
+    static constexpr int      NUM_UPLOAD_SLOTS    = 2;
+    static constexpr uint32_t kUploadStagingBytes = 4u * 1024u * 1024u; // fits 1280x720 RGBA8
+    static constexpr uint32_t kUploadCmdBufSize   = 64u * 1024u;
+
+    struct UploadSlot {
+        GpuPool          cmdPool;
+        dk::UniqueCmdBuf cmdbuf;
+        GpuPool          stagingPool;
+        dk::Fence        fence;
+        bool             inFlight = false;
+    };
+
     void createFramebuffers();
     void createDepthStencil();
     void createOffscreenTargets();
+    void waitForUploadSlot(int idx);
+    void flushUploadSlot(int idx);
 
     dk::UniqueDevice    m_dev;
     dk::UniqueQueue     m_queue;
     dk::UniqueCmdBuf    m_cmdbuf[NUM_FB];
-    dk::UniqueCmdBuf    m_uploadCmdbuf;
     dk::UniqueSwapchain m_swapchain;
 
     GpuPool m_fbPool;
     GpuPool m_dsPool;
     GpuPool m_cmdPool[NUM_FB];
-    GpuPool m_uploadCmdPool;
     GpuPool m_codePool;
     GpuPool m_dataPool;
     GpuPool m_imagePool;
-    GpuPool m_stagingPool;
+
+    UploadSlot m_uploadSlots[NUM_UPLOAD_SLOTS];
+    int        m_uploadSlot = 0;
 
     dk::Image  m_fbImages[NUM_FB];
     dk::Image  m_dsImage;
@@ -237,10 +275,9 @@ private:
     // Per-slot fences: signalled in endFrame, waited in beginFrame, so that
     // the CPU never overwrites command/vertex memory the GPU is still reading.
     dk::Fence  m_frameFences[NUM_FB];
-    dk::Fence  m_uploadFence;
     bool       m_uploadBatchActive = false;
-    bool       m_uploadInFlight = false;
     unsigned   m_uploadBatchCount = 0;
+    uint64_t   m_frameCount = 0;
 
     uint32_t m_vtxOff[NUM_FB] {};
     uint32_t m_idxOff[NUM_FB] {};
@@ -250,6 +287,7 @@ private:
     uint32_t m_imgDescOff = 0;
     uint32_t m_samDescOff = 0;
 
+    uint64_t m_imageBudget  = kDefaultImageBudget;
     uint64_t m_imageMemUsed = 0;
     uint64_t m_poolMemUsed  = 0;
     uint64_t m_allocationHeadroom = kDefaultAllocationHeadroom;

@@ -1,12 +1,17 @@
 #include "services/AudioService.hpp"
 #include "core/AssetPath.hpp"
+#include "core/ClockWrap.hpp"
 #include "core/Config.hpp"
 #include "core/WorkerAffinity.hpp"
+#include "services/ProceduralSfx.hpp"
 #include "pcm_output.hpp"
 #include <SDL2/SDL.h>
 #include <switch.h>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <sys/stat.h>
@@ -16,20 +21,77 @@ namespace fs = std::filesystem;
 
 namespace cocoon {
 
+static_assert(static_cast<int>(SoundId::Count) == static_cast<int>(ProceduralSound::Count),
+              "SoundId and ProceduralSound enums must stay 1-to-1 aligned");
+
 namespace {
+constexpr float kPi = 3.14159265358979323846f;
+constexpr const char* kAmbientDayKey   = "__ambient__:day";
+constexpr const char* kAmbientNightKey = "__ambient__:night";
+
+inline bool isAmbientKey(const std::string& p) {
+    return p == kAmbientDayKey || p == kAmbientNightKey;
+}
+
+inline bool isNightHourNow() {
+    std::tm tmBuf{};
+    if (cocoon::clock::toLocalTm(cocoon::clock::nowUtcSec(), tmBuf)) {
+        return (tmBuf.tm_hour >= 19 || tmBuf.tm_hour < 7);
+    }
+    return false;
+}
+
+inline uint64_t audioNowMs() {
+    return armTicksToNs(armGetSystemTick()) / 1000000ULL;
+}
+
+struct FftTables {
+    static constexpr int N = 1024;
+    static constexpr int HalfN = N / 2;
+    float hann[N]{};
+    uint16_t bitRev[N]{};
+    float twRe[HalfN]{};
+    float twIm[HalfN]{};
+
+    FftTables() {
+        for (int i = 0; i < N; ++i) {
+            hann[i] = 0.5f * (1.0f - std::cos((2.0f * kPi * static_cast<float>(i)) / static_cast<float>(N - 1)));
+            uint16_t rev = 0;
+            int x = i;
+            for (int b = 0; b < 10; ++b) {
+                rev = static_cast<uint16_t>((rev << 1) | (x & 1));
+                x >>= 1;
+            }
+            bitRev[i] = rev;
+        }
+        for (int k = 0; k < HalfN; ++k) {
+            const float ang = -2.0f * kPi * static_cast<float>(k) / static_cast<float>(N);
+            twRe[k] = std::cos(ang);
+            twIm[k] = std::sin(ang);
+        }
+    }
+};
+
+const FftTables& fftTables() {
+    static const FftTables tables;
+    return tables;
+}
 struct SfxEntry { const char* primary; const char* altOverride; };
 constexpr SfxEntry kSfxMap[static_cast<int>(SoundId::Count)] = {
-    {"navigation.wav",     "move.wav"},      // Move
-    {"confirm.wav",        "select.wav"},    // Select
-    {"hide_modal.wav",     "back.wav"},      // Back
-    {"tab_transition.wav", "tab.wav"},       // Tab
-    {"activation.wav",     "folder.wav"},    // Folder
-    {"show_modal.wav",     "select.wav"},    // OpenModal
-    {"launch_game.wav",    "select.wav"},    // Launch
-    {"toggle_on.wav",      "select.wav"},    // ToggleOn
-    {"toggle_off.wav",     "back.wav"},      // ToggleOff
-    {"slider_up.wav",      "move.wav"},      // SliderUp
-    {"slider_down.wav",    "move.wav"},      // SliderDown
+    {"navigation.wav",     "move.wav"},          // Move
+    {"confirm.wav",        "select.wav"},        // Select
+    {"hide_modal.wav",     "back.wav"},          // Back
+    {"tab_transition.wav", "tab.wav"},           // Tab
+    {"activation.wav",     "folder.wav"},        // Folder
+    {"show_modal.wav",     "select.wav"},        // OpenModal
+    {"launch_game.wav",    "select.wav"},        // Launch
+    {"toggle_on.wav",      "select.wav"},        // ToggleOn
+    {"toggle_off.wav",     "back.wav"},          // ToggleOff
+    {"slider_up.wav",      "move.wav"},          // SliderUp
+    {"slider_down.wav",    "move.wav"},          // SliderDown
+    {"gift.wav",           "gift_unwrap.wav"},   // GiftUnwrap
+    {"page_skip.wav",      "tab_transition.wav"},// PageSkip
+    {"boot_chime.wav",     "show_modal.wav"},    // BootChime
 };
 
 bool isAudioFile(const fs::path& p) {
@@ -60,9 +122,10 @@ void scanMusicDir(const char* dir, std::vector<std::string>& out) {
     }
 }
 
-bool readFilePosixCancellable(const std::string& path, size_t maxBytes,
-                              const std::atomic<bool>& cancel,
-                              std::vector<uint8_t>& out) {
+template <typename CancelPred>
+bool readFilePosixCancellablePred(const std::string& path, size_t maxBytes,
+                                  const CancelPred& shouldCancel,
+                                  std::vector<uint8_t>& out) {
     out.clear();
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
@@ -74,7 +137,7 @@ bool readFilePosixCancellable(const std::string& path, size_t maxBytes,
     out.resize(static_cast<size_t>(st.st_size));
     size_t got = 0;
     while (got < out.size()) {
-        if (cancel.load()) {
+        if (shouldCancel()) {
             ::close(fd);
             out.clear();
             return false;
@@ -92,6 +155,12 @@ bool readFilePosixCancellable(const std::string& path, size_t maxBytes,
     return true;
 }
 
+bool readFilePosixCancellable(const std::string& path, size_t maxBytes,
+                              const std::atomic<bool>& cancel,
+                              std::vector<uint8_t>& out) {
+    return readFilePosixCancellablePred(path, maxBytes, [&cancel]() { return cancel.load(); }, out);
+}
+
 bool openSdlMixerDevice() {
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
         return false;
@@ -105,8 +174,10 @@ bool openSdlMixerDevice() {
     return true;
 }
 
+template <typename CancelPred>
 void readSfxBytesList(const std::string& overrideDir,
-                      const std::atomic<bool>& cancel,
+                      int sfxPack,
+                      const CancelPred& shouldCancel,
                       std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)>& out) {
     const std::string customSfxDirs[4] = {
         overrideDir,
@@ -114,31 +185,46 @@ void readSfxBytesList(const std::string& overrideDir,
         "sdmc:/switch/CocoonNX/sounds",
         "sdmc:/switch/SwitchU/sounds",
     };
+    const int pack = std::clamp(sfxPack, 0, static_cast<int>(SfxPack::ClassicRomfs));
+    const SfxPack packEnum = static_cast<SfxPack>(pack);
     std::error_code ec;
     for (int i = 0; i < static_cast<int>(SoundId::Count); ++i) {
-        if (cancel.load()) return;
+        if (shouldCancel()) return;
         out[i].clear();
         bool loaded = false;
+
+        // 1. Custom theme / SD card WAV overrides always take top priority when present
         for (const std::string& dir : customSfxDirs) {
             if (dir.empty()) continue;
             fs::path c1 = fs::path(dir) / kSfxMap[i].primary;
             fs::path c2 = fs::path(dir) / kSfxMap[i].altOverride;
             ec.clear();
             if (fs::is_regular_file(c1, ec) &&
-                readFilePosixCancellable(c1.string(), 4u * 1024u * 1024u, cancel, out[i])) {
+                readFilePosixCancellablePred(c1.string(), 4u * 1024u * 1024u, shouldCancel, out[i])) {
                 loaded = true;
                 break;
             }
             ec.clear();
             if (fs::is_regular_file(c2, ec) &&
-                readFilePosixCancellable(c2.string(), 4u * 1024u * 1024u, cancel, out[i])) {
+                readFilePosixCancellablePred(c2.string(), 4u * 1024u * 1024u, shouldCancel, out[i])) {
                 loaded = true;
                 break;
             }
         }
-        if (!loaded && !cancel.load()) {
-            const std::string defPath = assetPath(std::string("sounds/") + kSfxMap[i].primary);
-            readFilePosixCancellable(defPath, 4u * 1024u * 1024u, cancel, out[i]);
+
+        // 2. Procedural Nintendo-style DSP sound pack (0=ChrysalisGlass, 1=PlazaWarm, 2=PocketCrisp, 3=WiiMinimal)
+        if (!loaded && !shouldCancel() && packEnum != SfxPack::ClassicRomfs) {
+            out[i] = synthesizeSfxWav(packEnum, static_cast<ProceduralSound>(i), 48000);
+            if (!out[i].empty()) loaded = true;
+        }
+
+        // 3. Classic RomFS sounds/*.wav fallback (for ClassicRomfs pack or if synth returned empty)
+        if (!loaded && !shouldCancel()) {
+            const std::string def1 = assetPath(std::string("sounds/") + kSfxMap[i].primary);
+            if (!readFilePosixCancellablePred(def1, 4u * 1024u * 1024u, shouldCancel, out[i])) {
+                const std::string def2 = assetPath(std::string("sounds/") + kSfxMap[i].altOverride);
+                readFilePosixCancellablePred(def2, 4u * 1024u * 1024u, shouldCancel, out[i]);
+            }
         }
     }
 }
@@ -164,9 +250,11 @@ void AudioService::startAsync() {
 
     std::string sfxDir = m_pendingSfxDir;
     std::string bgmPath = m_pendingBgmPath;
+    int sfxPack = m_sfxPack;
     m_themeDirtyWhileOpening = false;
+    m_previewPendingWhileOpening = false;
 
-    m_openThread = std::thread([this, sfxDir, bgmPath]() {
+    m_openThread = std::thread([this, sfxDir, bgmPath, sfxPack]() {
         moveToWorkerCores();
         if (m_openCancel.load()) {
             m_openDone.store(true);
@@ -176,7 +264,7 @@ void AudioService::startAsync() {
         std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> sfxBytes;
         std::vector<std::string> playlist;
         if (ok && !m_openCancel.load()) {
-            readSfxBytesList(sfxDir, m_openCancel, sfxBytes);
+            readSfxBytesList(sfxDir, sfxPack, [this]() { return m_openCancel.load(); }, sfxBytes);
             if (!m_openCancel.load()) {
                 collectPlaylist(bgmPath, playlist);
             }
@@ -215,36 +303,47 @@ bool AudioService::finishOpenOnMainThread() {
     int freq = 48000, chans = 2;
     Uint16 fmt = 0;
     Mix_QuerySpec(&freq, &fmt, &chans);
+    if (freq > 0) m_outputSampleRate.store(freq, std::memory_order_relaxed);
+    m_cbPos = 0;
+    m_fftSeq.store(0, std::memory_order_relaxed);
+    m_lastAudioActiveMs.store(0, std::memory_order_relaxed);
     if (fmt == AUDIO_S16SYS && chans == 2) {
         switube::native::pcm::setOutputRate(freq);
         Mix_SetPostMix([](void* ud, Uint8* stream, int len) {
             auto* self = static_cast<AudioService*>(ud);
-            if (!self || self->m_sleeping.load() || len <= 0) return;
-            switube::native::pcm::mix(reinterpret_cast<std::int16_t*>(stream),
-                                      static_cast<std::size_t>(len) / (sizeof(std::int16_t) * 2));
+            if (!self || self->m_sleeping.load(std::memory_order_relaxed) || len <= 0) return;
+            auto* pcm = reinterpret_cast<std::int16_t*>(stream);
+            const std::size_t frames = static_cast<std::size_t>(len) / (sizeof(std::int16_t) * 2);
+            switube::native::pcm::mix(pcm, frames);
+            self->tapPostMixPcm(pcm, frames);
         }, this);
     }
 
     m_ready = true;
+    m_ambientIsNight = isNightHourNow();
+    m_ambientManualOverride = false;
+    m_lastAmbientTimeCheckMs = audioNowMs();
+
+    // Always install preloaded SFX immediately so UI has instant sound on Frame 0
+    applyLoadedSfxChunks(sfxBytes);
 
     if (m_themeDirtyWhileOpening) {
+        const bool preview = m_previewPendingWhileOpening;
         m_themeDirtyWhileOpening = false;
-        loadSfxSet(m_pendingSfxDir);
+        m_previewPendingWhileOpening = false;
+        m_loadedSfxPack = -1;
+        requestSfxReloadAsync(m_pendingSfxDir, m_sfxPack, preview);
         buildPlaylist(m_pendingBgmPath);
     } else {
-        for (int i = 0; i < static_cast<int>(SoundId::Count); ++i) {
-            if (!sfxBytes[i].empty()) {
-                SDL_RWops* rw = SDL_RWFromConstMem(sfxBytes[i].data(), static_cast<int>(sfxBytes[i].size()));
-                if (rw) m_sfx[i] = Mix_LoadWAV_RW(rw, 1);
-            }
-        }
+        m_loadedSfxDir = m_pendingSfxDir;
+        m_loadedSfxPack = m_sfxPack;
         m_playlist = std::move(playlist);
         m_trackIdx = 0;
     }
 
     Mix_Volume(-1, static_cast<int>(m_sfxVol * MIX_MAX_VOLUME));
     Mix_VolumeMusic(static_cast<int>(m_bgmVol * MIX_MAX_VOLUME));
-    switube::native::pcm::setVolume(m_bgmVol <= 0.001f ? 0.0f : std::clamp(m_bgmVol * 1.45f, 0.05f, 1.0f));
+    switube::native::pcm::setVolume(m_mediaVol.load(std::memory_order_relaxed));
 
     if (m_sleeping.load()) {
         Mix_Pause(-1);
@@ -273,6 +372,19 @@ bool AudioService::initialize() {
 void AudioService::shutdown() {
     m_openCancel.store(true);
     if (m_openThread.joinable()) m_openThread.join();
+
+    m_sfxStop.store(true);
+    m_sfxGen.fetch_add(1);
+    m_sfxCv.notify_all();
+    if (m_sfxWorker.joinable()) m_sfxWorker.join();
+    {
+        std::lock_guard<std::mutex> lk(m_sfxMutex);
+        m_sfxJobPending = false;
+        m_sfxReadyPending = false;
+        m_sfxReadyPreview = false;
+        for (auto& v : m_sfxPendingBytes) { v.clear(); v.shrink_to_fit(); }
+    }
+    m_sfxStop.store(false);
 
     if (!m_ready) {
         // Handle edge case where async thread opened SDL audio right before shutdown()
@@ -319,43 +431,84 @@ void AudioService::shutdown() {
     m_openStarted = false;
     m_openDone.store(false);
     m_openDeviceOk = false;
+    m_loadedSfxDir.clear();
+    m_loadedSfxPack = -1;
+    m_loadedTrackPath.clear();
+    m_lastAudioActiveMs.store(0, std::memory_order_relaxed);
+    m_fftSeq.store(0, std::memory_order_relaxed);
+    m_fftReadSeq = 0;
+    m_targetBands.fill(0.0f);
+    m_smoothedBands.fill(0.0f);
 }
 
-void AudioService::loadSfxSet(const std::string& overrideDir) {
+void AudioService::applyLoadedSfxChunks(
+    std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)>& sfxBytes) {
     if (!m_ready) return;
     // Halt all mixer channels BEFORE freeing any Mix_Chunk to avoid audio-thread UAF!
     Mix_HaltChannel(-1);
-
-    const std::string customSfxDirs[4] = {
-        overrideDir,
-        Config::kSoundsDir,
-        "sdmc:/switch/CocoonNX/sounds",
-        "sdmc:/switch/SwitchU/sounds",
-    };
-
-    std::error_code ec;
     for (int i = 0; i < static_cast<int>(SoundId::Count); ++i) {
         if (m_sfx[i]) { Mix_FreeChunk(m_sfx[i]); m_sfx[i] = nullptr; }
-        for (const std::string& dir : customSfxDirs) {
-            if (dir.empty()) continue;
-            fs::path c1 = fs::path(dir) / kSfxMap[i].primary;
-            fs::path c2 = fs::path(dir) / kSfxMap[i].altOverride;
-            ec.clear();
-            if (fs::is_regular_file(c1, ec)) {
-                m_sfx[i] = Mix_LoadWAV(c1.string().c_str());
-                if (m_sfx[i]) break;
-            }
-            ec.clear();
-            if (fs::is_regular_file(c2, ec)) {
-                m_sfx[i] = Mix_LoadWAV(c2.string().c_str());
-                if (m_sfx[i]) break;
-            }
-        }
-        if (!m_sfx[i]) {
-            const std::string defPath = assetPath(std::string("sounds/") + kSfxMap[i].primary);
-            m_sfx[i] = Mix_LoadWAV(defPath.c_str());
+        if (!sfxBytes[i].empty()) {
+            SDL_RWops* rw = SDL_RWFromConstMem(sfxBytes[i].data(), static_cast<int>(sfxBytes[i].size()));
+            if (rw) m_sfx[i] = Mix_LoadWAV_RW(rw, 1);
         }
     }
+    Mix_Volume(-1, static_cast<int>(m_sfxVol * MIX_MAX_VOLUME));
+}
+
+void AudioService::sfxWorkerLoop() {
+    moveToWorkerCores();
+    while (!m_sfxStop.load()) {
+        std::string dir;
+        int pack = 1;
+        bool preview = false;
+        uint64_t gen = 0;
+        {
+            std::unique_lock<std::mutex> lk(m_sfxMutex);
+            m_sfxCv.wait(lk, [this]() { return m_sfxStop.load() || m_sfxJobPending; });
+            if (m_sfxStop.load()) break;
+            m_sfxJobPending = false;
+            dir = m_sfxJobDir;
+            pack = m_sfxJobPack;
+            preview = m_sfxJobPreview;
+            gen = m_sfxJobGen;
+        }
+
+        std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> sfxBytes;
+        readSfxBytesList(dir, pack, [this, gen]() {
+            return m_sfxStop.load() || m_sfxGen.load(std::memory_order_relaxed) != gen;
+        }, sfxBytes);
+
+        if (!m_sfxStop.load() && m_sfxGen.load(std::memory_order_relaxed) == gen) {
+            std::lock_guard<std::mutex> lk(m_sfxMutex);
+            if (m_sfxGen.load(std::memory_order_relaxed) == gen) {
+                m_sfxPendingBytes = std::move(sfxBytes);
+                m_sfxReadyPack = pack;
+                m_sfxReadyDir = std::move(dir);
+                m_sfxReadyPreview = preview;
+                m_sfxReadyPending = true;
+            }
+        }
+    }
+}
+
+void AudioService::requestSfxReloadAsync(const std::string& overrideDir, int pack, bool playPreview) {
+    if (!m_ready) return;
+    const uint64_t gen = m_sfxGen.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    {
+        std::lock_guard<std::mutex> lk(m_sfxMutex);
+        m_sfxJobDir = overrideDir;
+        m_sfxJobPack = pack;
+        m_sfxJobPreview = playPreview;
+        m_sfxJobGen = gen;
+        m_sfxJobPending = true;
+        m_sfxReadyPending = false;
+        if (!m_sfxWorker.joinable()) {
+            m_sfxStop.store(false);
+            m_sfxWorker = std::thread(&AudioService::sfxWorkerLoop, this);
+        }
+    }
+    m_sfxCv.notify_one();
 }
 
 void AudioService::buildPlaylist(const std::string& themeBgmPath) {
@@ -363,19 +516,36 @@ void AudioService::buildPlaylist(const std::string& themeBgmPath) {
     m_trackIdx = 0;
 }
 
-void AudioService::playCurrentTrack(bool fadeIn) {
-    if (!m_ready || m_playlist.empty()) return;
-    const bool canStart = m_bgmEnabled && !m_externalMusic && !m_sleeping.load();
-    if (!canStart) return; // Never burn SD I/O or 6-12 MiB RAM when BGM is disabled or paused!
+bool AudioService::shouldUseAmbientBgm() const {
+    if (m_ambientBgmMode == 2) return true;
+    if (m_ambientBgmMode == 1) return m_playlist.empty();
+    return false;
+}
 
-    m_trackIdx = ((m_trackIdx % static_cast<int>(m_playlist.size())) +
-                  static_cast<int>(m_playlist.size())) % static_cast<int>(m_playlist.size());
-    const std::string& path = m_playlist[m_trackIdx];
+void AudioService::playCurrentTrack(bool fadeIn) {
+    if (!m_ready) return;
+    const bool useAmbient = shouldUseAmbientBgm();
+    if (!useAmbient && m_playlist.empty()) return;
+    const bool canStart = m_bgmEnabled && !m_externalMusic && !m_sleeping.load();
+    if (!canStart) return; // Never burn SD I/O or RAM when BGM is disabled or paused!
+
+    std::string path;
+    if (useAmbient) {
+        if (!m_ambientManualOverride) {
+            m_ambientIsNight = isNightHourNow();
+        }
+        path = m_ambientIsNight ? kAmbientNightKey : kAmbientDayKey;
+    } else {
+        m_trackIdx = ((m_trackIdx % static_cast<int>(m_playlist.size())) +
+                      static_cast<int>(m_playlist.size())) % static_cast<int>(m_playlist.size());
+        path = m_playlist[m_trackIdx];
+    }
 
     if (path == m_loadedTrackPath && m_bgm) {
         if (!Mix_PlayingMusic()) {
             Mix_VolumeMusic(static_cast<int>(m_bgmVol * MIX_MAX_VOLUME));
-            Mix_FadeInMusic(m_bgm, m_playlist.size() == 1 ? -1 : 1, fadeIn ? 600 : 150);
+            const int loops = (useAmbient || m_playlist.size() == 1) ? -1 : 1;
+            Mix_FadeInMusic(m_bgm, loops, fadeIn ? 600 : 150);
         }
         return;
     }
@@ -396,13 +566,19 @@ void AudioService::playCurrentTrack(bool fadeIn) {
         m_bgmPendingBytes.clear();
     }
 
-    // Load up to 12 MiB asynchronously on a worker core so UI stays locked at 60 FPS!
+    // Load file (up to 12 MiB) or synthesize seamless 16s Cozy Ambient WAV asynchronously on worker core!
     std::string loadPath = path;
     m_bgmLoader = std::thread([this, loadPath]() {
         moveToWorkerCores();
         constexpr size_t kMaxRamTrackBytes = 12u * 1024u * 1024u;
         std::vector<uint8_t> bytes;
-        readFilePosixCancellable(loadPath, kMaxRamTrackBytes, m_bgmLoadCancel, bytes);
+        if (loadPath == kAmbientDayKey) {
+            if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(false, 24000);
+        } else if (loadPath == kAmbientNightKey) {
+            if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(true, 24000);
+        } else {
+            readFilePosixCancellable(loadPath, kMaxRamTrackBytes, m_bgmLoadCancel, bytes);
+        }
         if (!m_bgmLoadCancel.load()) {
             std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
             m_bgmPendingBytes = std::move(bytes);
@@ -419,9 +595,77 @@ void AudioService::reloadThemeAudio(const std::string& sfxDir, const std::string
         if (m_openStarted) m_themeDirtyWhileOpening = true;
         return;
     }
-    loadSfxSet(sfxDir);
+    if (sfxDir != m_loadedSfxDir || m_sfxPack != m_loadedSfxPack) {
+        requestSfxReloadAsync(sfxDir, m_sfxPack, false);
+    }
     buildPlaylist(bgmPath);
-    playCurrentTrack(true);
+    if (!shouldUseAmbientBgm() && m_playlist.empty()) {
+        if (Mix_PlayingMusic()) Mix_FadeOutMusic(250);
+        m_loadedTrackPath.clear();
+    } else {
+        playCurrentTrack(true);
+    }
+}
+
+void AudioService::setSfxPack(int pack) {
+    const int clamped = std::clamp(pack, 0, static_cast<int>(SfxPack::ClassicRomfs));
+    if (clamped == m_sfxPack) return;
+    m_sfxPack = clamped;
+    if (!m_ready) {
+        if (m_openStarted) m_themeDirtyWhileOpening = true;
+        return;
+    }
+    requestSfxReloadAsync(m_pendingSfxDir, m_sfxPack, false);
+}
+
+void AudioService::previewSfxPack(int pack) {
+    const int clamped = std::clamp(pack, 0, static_cast<int>(SfxPack::ClassicRomfs));
+    const bool changed = (clamped != m_sfxPack) || (clamped != m_loadedSfxPack);
+    m_sfxPack = clamped;
+    if (!m_ready) {
+        if (m_openStarted) {
+            m_themeDirtyWhileOpening = true;
+            m_previewPendingWhileOpening = true;
+        }
+        return;
+    }
+    if (changed) {
+        requestSfxReloadAsync(m_pendingSfxDir, m_sfxPack, true);
+    } else {
+        play(SoundId::Select);
+    }
+}
+
+void AudioService::setAmbientBgmMode(int mode) {
+    const int clamped = std::clamp(mode, 0, 2);
+    if (clamped == m_ambientBgmMode) return;
+    m_ambientBgmMode = clamped;
+    m_ambientManualOverride = false;
+    m_ambientIsNight = isNightHourNow();
+    if (!m_ready) return;
+
+    if (shouldUseAmbientBgm()) {
+        if (!isAmbientKey(m_loadedTrackPath) || !Mix_PlayingMusic()) {
+            playCurrentTrack(true);
+        }
+    } else {
+        // Cancel any pending ambient synthesis job so it can't start after user turned ambient Off
+        {
+            std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+            if (isAmbientKey(m_bgmPendingPath)) {
+                m_bgmLoadCancel.store(true);
+                m_bgmReadyPending = false;
+            }
+        }
+        if (isAmbientKey(m_loadedTrackPath)) {
+            m_loadedTrackPath.clear();
+            if (!m_playlist.empty() && m_bgmEnabled && !m_externalMusic && !m_sleeping.load()) {
+                playCurrentTrack(true);
+            } else if (Mix_PlayingMusic()) {
+                Mix_FadeOutMusic(250);
+            }
+        }
+    }
 }
 
 void AudioService::update() {
@@ -432,7 +676,34 @@ void AudioService::update() {
         return;
     }
 
-    // Pick up completed background BGM file read on UI thread
+    // 1. Pick up completed async SFX pack synthesis/load on UI thread (zero blocking!)
+    bool sfxReady = false;
+    bool sfxPreview = false;
+    int sfxPackLoaded = m_sfxPack;
+    std::string sfxDirLoaded;
+    std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> sfxBytes;
+    {
+        std::lock_guard<std::mutex> lk(m_sfxMutex);
+        if (m_sfxReadyPending) {
+            sfxReady = true;
+            m_sfxReadyPending = false;
+            sfxPreview = m_sfxReadyPreview;
+            m_sfxReadyPreview = false;
+            sfxPackLoaded = m_sfxReadyPack;
+            sfxDirLoaded = m_sfxReadyDir;
+            sfxBytes = std::move(m_sfxPendingBytes);
+        }
+    }
+    if (sfxReady) {
+        applyLoadedSfxChunks(sfxBytes);
+        m_loadedSfxPack = sfxPackLoaded;
+        m_loadedSfxDir = std::move(sfxDirLoaded);
+        if (sfxPreview) {
+            play(SoundId::Select);
+        }
+    }
+
+    // 2. Pick up completed background BGM file read / Cozy Ambient synthesis on UI thread
     bool ready = false;
     bool fadeIn = true;
     std::string path;
@@ -448,6 +719,11 @@ void AudioService::update() {
         }
     }
     if (ready) {
+        const bool isAmb = isAmbientKey(path);
+        // Discard stale background load if ambient mode toggled while worker was busy
+        if (isAmb != shouldUseAmbientBgm()) {
+            return;
+        }
         Mix_HaltMusic();
         if (m_bgm) { Mix_FreeMusic(m_bgm); m_bgm = nullptr; }
         m_bgmBuf = std::move(bytes);
@@ -462,26 +738,41 @@ void AudioService::update() {
                 m_bgmBuf.shrink_to_fit();
             }
         }
-        if (!m_bgm) {
+        if (!m_bgm && !isAmb) {
             m_bgm = Mix_LoadMUS(path.c_str());
         }
         if (!m_bgm) {
-            m_retryAfterMs = (armTicksToNs(armGetSystemTick()) / 1000000ULL) + 2000ULL;
+            m_retryAfterMs = audioNowMs() + 2000ULL;
         } else {
             m_retryAfterMs = 0;
             if (m_bgmEnabled && !m_externalMusic && !m_sleeping.load()) {
                 Mix_VolumeMusic(static_cast<int>(m_bgmVol * MIX_MAX_VOLUME));
-                Mix_FadeInMusic(m_bgm, m_playlist.size() == 1 ? -1 : 1, fadeIn ? 650 : 200);
+                const int loops = (isAmb || m_playlist.size() == 1) ? -1 : 1;
+                Mix_FadeInMusic(m_bgm, loops, fadeIn ? 650 : 200);
             }
         }
         return;
     }
 
-    if (!m_bgmEnabled || m_externalMusic || m_sleeping.load() || m_playlist.empty() || m_bgmLoading.load()) return;
+    const bool useAmbient = shouldUseAmbientBgm();
+    if (!m_bgmEnabled || m_externalMusic || m_sleeping.load() || m_bgmLoading.load()) return;
+    if (!useAmbient && m_playlist.empty()) return;
+
+    const uint64_t nowMs = audioNowMs();
+    // Auto-transition Daytime <-> Nighttime Cozy Ambient voicing across 07:00 / 19:00
+    if (useAmbient && !m_ambientManualOverride && (nowMs - m_lastAmbientTimeCheckMs >= 30000ULL)) {
+        m_lastAmbientTimeCheckMs = nowMs;
+        const bool nightNow = isNightHourNow();
+        if (nightNow != m_ambientIsNight) {
+            m_ambientIsNight = nightNow;
+            playCurrentTrack(true);
+            return;
+        }
+    }
+
     if (!Mix_PlayingMusic() && !Mix_PausedMusic()) {
-        const uint64_t nowMs = armTicksToNs(armGetSystemTick()) / 1000000ULL;
         if (m_retryAfterMs != 0 && nowMs < m_retryAfterMs) return;
-        if (m_playlist.size() > 1 && !m_loadedTrackPath.empty()) {
+        if (!useAmbient && m_playlist.size() > 1 && !m_loadedTrackPath.empty()) {
             m_trackIdx = (m_trackIdx + 1) % static_cast<int>(m_playlist.size());
         }
         playCurrentTrack(true);
@@ -502,6 +793,7 @@ void AudioService::setExternalMusicActive(bool active) {
 
 void AudioService::pauseForSleep() {
     if (m_sleeping.exchange(true)) return;
+    m_lastAudioActiveMs.store(0, std::memory_order_relaxed);
     if (!m_ready) return;
     if (Mix_PlayingMusic() && !Mix_PausedMusic()) Mix_PauseMusic();
     Mix_Pause(-1);
@@ -520,7 +812,15 @@ void AudioService::resumeFromSleep() {
 }
 
 std::string AudioService::nextTrack() {
-    if (!m_ready || m_playlist.empty()) return {};
+    if (!m_ready) return {};
+    if (shouldUseAmbientBgm()) {
+        m_ambientManualOverride = true;
+        m_ambientIsNight = !m_ambientIsNight;
+        m_loadedTrackPath.clear();
+        playCurrentTrack(true);
+        return currentTrackName();
+    }
+    if (m_playlist.empty()) return {};
     m_trackIdx = (m_trackIdx + 1) % static_cast<int>(m_playlist.size());
     m_loadedTrackPath.clear();
     playCurrentTrack(false);
@@ -528,6 +828,11 @@ std::string AudioService::nextTrack() {
 }
 
 std::string AudioService::currentTrackName() const {
+    if (shouldUseAmbientBgm()) {
+        const bool night = m_loadedTrackPath.empty() ? (m_ambientManualOverride ? m_ambientIsNight : isNightHourNow())
+                                                     : (m_loadedTrackPath == kAmbientNightKey);
+        return night ? "Starlight Lounge (Ambient)" : "Sunny Plaza (Ambient)";
+    }
     if (m_playlist.empty()) return "None";
     int idx = std::clamp(m_trackIdx, 0, static_cast<int>(m_playlist.size()) - 1);
     return fs::path(m_playlist[idx]).stem().string();
@@ -542,7 +847,7 @@ void AudioService::setVolumes(bool sfxOn, float sfxVol, bool bgmOn, float bgmVol
     if (!m_ready) return;
     Mix_Volume(-1, static_cast<int>(m_sfxVol * MIX_MAX_VOLUME));
     Mix_VolumeMusic(static_cast<int>(m_bgmVol * MIX_MAX_VOLUME));
-    switube::native::pcm::setVolume(m_bgmVol <= 0.001f ? 0.0f : std::clamp(m_bgmVol * 1.45f, 0.05f, 1.0f));
+    // P1 FIX: Do NOT couple YouTube Music / media volume to HOME bgmVolume!
     if (m_bgmEnabled && !m_externalMusic && !m_sleeping.load()) {
         if (Mix_PausedMusic()) Mix_ResumeMusic();
         else if (!Mix_PlayingMusic()) playCurrentTrack(true);
@@ -551,12 +856,221 @@ void AudioService::setVolumes(bool sfxOn, float sfxVol, bool bgmOn, float bgmVol
     }
 }
 
+void AudioService::setMediaVolume(float vol) {
+    const float clamped = std::clamp(vol, 0.0f, 1.0f);
+    m_mediaVol.store(clamped, std::memory_order_relaxed);
+    if (m_ready) {
+        switube::native::pcm::setVolume(clamped);
+    }
+}
+
+void AudioService::tapPostMixPcm(const int16_t* stereoPcm, size_t frames) {
+    if (!stereoPcm || frames == 0) return;
+
+    // Strictly lock-free & allocation-free inside SDL2 audout post-mix callback!
+    int peak = 0;
+    constexpr float kMonoScale = 0.5f / 32768.0f;
+    for (size_t i = 0; i < frames; ++i) {
+        const int l = stereoPcm[i * 2];
+        const int r = stereoPcm[i * 2 + 1];
+        const int al = l < 0 ? -l : l;
+        const int ar = r < 0 ? -r : r;
+        if (al > peak) peak = al;
+        if (ar > peak) peak = ar;
+
+        m_cbAccum[m_cbPos++] = static_cast<float>(l + r) * kMonoScale;
+        if (m_cbPos >= kFftSize) {
+            const uint32_t seq = m_fftSeq.load(std::memory_order_relaxed);
+            std::memcpy(m_fftSlots[seq & (kFftSlots - 1u)], m_cbAccum, sizeof(m_cbAccum));
+            m_fftSeq.store(seq + 1u, std::memory_order_release);
+            m_cbPos = 0;
+        }
+    }
+
+    if (peak > 48) {
+        m_lastAudioActiveMs.store(audioNowMs(), std::memory_order_relaxed);
+    }
+}
+
+bool AudioService::isAudioActive() const {
+    if (!m_ready || m_sleeping.load(std::memory_order_relaxed)) return false;
+    const uint64_t last = m_lastAudioActiveMs.load(std::memory_order_relaxed);
+    if (last == 0) return false;
+    const uint64_t now = audioNowMs();
+    return (now >= last) && ((now - last) <= 450ULL);
+}
+
+void AudioService::getSpectrum(float outBands[32]) const {
+    if (!outBands) return;
+
+    const uint64_t now = audioNowMs();
+    float dt = 0.016f;
+    if (m_lastSpecUpdateMs != 0 && now >= m_lastSpecUpdateMs) {
+        dt = std::clamp(static_cast<float>(now - m_lastSpecUpdateMs) * 0.001f, 0.001f, 0.1f);
+    }
+    m_lastSpecUpdateMs = now;
+
+    const bool active = isAudioActive();
+    if (!active) {
+        m_targetBands.fill(0.0f);
+    } else {
+        const uint32_t latest = m_fftSeq.load(std::memory_order_acquire);
+        if (latest > 0 && latest != m_fftReadSeq &&
+            (m_lastFftComputeMs == 0 || now - m_lastFftComputeMs >= 16ULL)) {
+            uint32_t readSeq = m_fftReadSeq + 1u;
+            if (m_fftReadSeq == 0 || (latest - readSeq) >= (kFftSlots - 1u)) {
+                // Keep within guaranteed un-overwritten slots; step smoothly through 4-slice callbacks
+                readSeq = (latest >= 2u) ? (latest - 1u) : latest;
+            }
+
+            float samples[kFftSize];
+            bool copiedClean = false;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const uint32_t slot = (readSeq - 1u) & (kFftSlots - 1u);
+                std::memcpy(samples, m_fftSlots[slot], sizeof(samples));
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t after = m_fftSeq.load(std::memory_order_acquire);
+                if ((after - readSeq) < (kFftSlots - 1u)) {
+                    copiedClean = true;
+                    break;
+                }
+                readSeq = after;
+            }
+
+            if (copiedClean) {
+                m_fftReadSeq = readSeq;
+                m_lastFftComputeMs = now;
+
+                const FftTables& tbl = fftTables();
+                float re[kFftSize];
+                float im[kFftSize];
+                for (uint32_t i = 0; i < kFftSize; ++i) {
+                    const uint16_t r = tbl.bitRev[i];
+                    re[r] = samples[i] * tbl.hann[i];
+                    im[r] = 0.0f;
+                }
+
+                // In-place Cooley-Tukey Radix-2 1024-pt FFT
+                for (uint32_t len = 2; len <= kFftSize; len <<= 1) {
+                    const uint32_t half = len >> 1;
+                    const uint32_t step = kFftSize / len;
+                    for (uint32_t i = 0; i < kFftSize; i += len) {
+                        uint32_t twIdx = 0;
+                        for (uint32_t j = 0; j < half; ++j) {
+                            const float wr = tbl.twRe[twIdx];
+                            const float wi = tbl.twIm[twIdx];
+                            twIdx += step;
+
+                            const uint32_t u = i + j;
+                            const uint32_t v = u + half;
+                            const float tr = wr * re[v] - wi * im[v];
+                            const float ti = wr * im[v] + wi * re[v];
+
+                            re[v] = re[u] - tr;
+                            im[v] = im[u] - ti;
+                            re[u] += tr;
+                            im[u] += ti;
+                        }
+                    }
+                }
+
+                constexpr int kHalf = static_cast<int>(kFftSize / 2u);
+                float mag[kHalf];
+                constexpr float kNorm = 1.0f / 256.0f; // Compensates N/2 & 0.5 Hann coherent gain
+                for (int k = 0; k < kHalf; ++k) {
+                    mag[k] = std::sqrt(re[k] * re[k] + im[k] * im[k]) * kNorm;
+                }
+
+                const float sr = static_cast<float>(std::max(8000, m_outputSampleRate.load(std::memory_order_relaxed)));
+                const float binHz = sr / static_cast<float>(kFftSize);
+                constexpr float kMinHz = 45.0f;
+                constexpr float kMaxHz = 16000.0f;
+                const float freqRatio = kMaxHz / kMinHz;
+
+                for (int b = 0; b < kSpectrumBands; ++b) {
+                    const float t0 = static_cast<float>(b) / static_cast<float>(kSpectrumBands);
+                    const float t1 = static_cast<float>(b + 1) / static_cast<float>(kSpectrumBands);
+                    const float f0 = kMinHz * std::pow(freqRatio, t0);
+                    const float f1 = kMinHz * std::pow(freqRatio, t1);
+                    const float fc = std::sqrt(f0 * f1);
+
+                    const int lo = std::clamp(static_cast<int>(std::floor(f0 / binHz)), 1, kHalf - 1);
+                    const int hi = std::clamp(static_cast<int>(std::ceil(f1 / binHz)), lo, kHalf - 1);
+
+                    float energy = 0.0f;
+                    if (hi <= lo + 1) {
+                        // Smooth linear interpolation in low bass bands where band width < 1 FFT bin
+                        const float fb = std::clamp(fc / binHz, 1.0f, static_cast<float>(kHalf - 2));
+                        const int bi = static_cast<int>(fb);
+                        const float frac = fb - static_cast<float>(bi);
+                        energy = mag[bi] * (1.0f - frac) + mag[bi + 1] * frac;
+                    } else {
+                        float sumSq = 0.0f;
+                        float peakBin = 0.0f;
+                        for (int k = lo; k <= hi; ++k) {
+                            sumSq += mag[k] * mag[k];
+                            if (mag[k] > peakBin) peakBin = mag[k];
+                        }
+                        const float rms = std::sqrt(sumSq / static_cast<float>(hi - lo + 1));
+                        energy = 0.55f * peakBin + 0.45f * rms;
+                    }
+
+                    // Logarithmic dB mapping (-62 dB .. -6 dB -> 0.0 .. 1.0)
+                    const float db = 20.0f * std::log10(energy + 1e-6f);
+                    const float norm = std::clamp((db + 62.0f) / 56.0f, 0.0f, 1.0f);
+                    m_targetBands[b] = norm;
+                }
+            }
+        }
+    }
+
+    const float attackAlpha = 1.0f - std::exp(-dt * 28.0f);
+    const float decayAlpha  = 1.0f - std::exp(-dt * 9.5f);
+    for (int b = 0; b < kSpectrumBands; ++b) {
+        const float target = m_targetBands[b];
+        float cur = m_smoothedBands[b];
+        const float alpha = (target > cur) ? attackAlpha : decayAlpha;
+        cur += (target - cur) * alpha;
+        if (cur < 0.002f && target == 0.0f) cur = 0.0f;
+        m_smoothedBands[b] = std::clamp(cur, 0.0f, 1.0f);
+        outBands[b] = m_smoothedBands[b];
+    }
+}
+
 void AudioService::play(SoundId id) {
     if (!m_ready || !m_sfxEnabled || m_sleeping.load()) return;
     int idx = static_cast<int>(id);
     if (idx < 0 || idx >= static_cast<int>(SoundId::Count) || !m_sfx[idx]) return;
     Mix_VolumeChunk(m_sfx[idx], static_cast<int>(m_sfxVol * MIX_MAX_VOLUME));
-    Mix_PlayChannel(-1, m_sfx[idx], 0);
+    const int ch = Mix_PlayChannel(-1, m_sfx[idx], 0);
+    if (ch >= 0) {
+        Mix_SetPanning(ch, 255, 255); // Ensure non-panned sounds always play dead center
+    }
+}
+
+void AudioService::playMovePan(float normX) {
+    if (!m_ready || !m_sfxEnabled || m_sleeping.load()) return;
+    constexpr int idx = static_cast<int>(SoundId::Move);
+    if (!m_sfx[idx]) return;
+
+    Uint8 left = 255;
+    Uint8 right = 255;
+    if (std::isfinite(normX)) {
+        const float clamped = std::clamp(normX, 0.0f, 1.0f);
+        // Subtle +-12% spatial pan across screen width (Wii U / 3DS style!)
+        const float pan = (clamped * 2.0f - 1.0f) * 0.12f;
+        if (pan > 0.001f) {
+            left = static_cast<Uint8>(std::clamp<long>(std::lround(255.0f * (1.0f - pan)), 200L, 255L));
+        } else if (pan < -0.001f) {
+            right = static_cast<Uint8>(std::clamp<long>(std::lround(255.0f * (1.0f + pan)), 200L, 255L));
+        }
+    }
+
+    Mix_VolumeChunk(m_sfx[idx], static_cast<int>(m_sfxVol * MIX_MAX_VOLUME));
+    const int ch = Mix_PlayChannel(-1, m_sfx[idx], 0);
+    if (ch >= 0) {
+        Mix_SetPanning(ch, left, right);
+    }
 }
 
 } // namespace cocoon

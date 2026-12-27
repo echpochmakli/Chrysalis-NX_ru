@@ -426,7 +426,7 @@ const char* CocoonApp::layoutModeLabel(HomeLayoutMode m) {
         case HomeLayoutMode::HeroShelf:    return "Hero + Glass Shelf";
         case HomeLayoutMode::FullGrid:     return "Full Squircle Grid";
         case HomeLayoutMode::CinemaCovers: return "Cinema Cover Flow";
-        case HomeLayoutMode::DeckStage:    return "Deck Stage";
+        case HomeLayoutMode::DeckStage:    return "Top Rail (PSP)";
         default:                           return "Hero + Glass Shelf";
     }
 }
@@ -2511,6 +2511,18 @@ void CocoonApp::onUpdate(float dt) {
             app().requestRedraw();
         }
         m_lastHeroPending = heroPendNow;
+
+        const auto bulkSt = m_sgdb.bulkStatus();
+        static bool s_lastBulkAct = false;
+        static int s_lastBulkDone = -1;
+        static int s_lastBulkDl = -1;
+        if (bulkSt.active != s_lastBulkAct ||
+            (bulkSt.active && (bulkSt.done != s_lastBulkDone || bulkSt.downloaded != s_lastBulkDl))) {
+            s_lastBulkAct = bulkSt.active;
+            s_lastBulkDone = bulkSt.done;
+            s_lastBulkDl = bulkSt.downloaded;
+            app().requestRedraw();
+        }
     }
 
     // Smoothly breathe dynamic accent color + 6 presets every frame!
@@ -2572,8 +2584,9 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         clipTop = 104.f;
         clipBot = 520.f;
     } else if (m_cfg.layoutMode == HomeLayoutMode::DeckStage) {
-        clipTop = 442.f;
-        clipBot = 636.f;
+        const float railY = showCatBar ? 104.f : 74.f;
+        clipTop = showCatBar ? 100.f : 72.f;
+        clipBot = railY + 128.f;
     }
 
     auto playMoveForIndex = [&](int idx) {
@@ -3971,7 +3984,13 @@ void CocoonApp::renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget) {
     if (m_cfg.layoutMode == HomeLayoutMode::FullGrid && m_gridZoomOutRect.width > 4.f) {
         pillX = std::min(pillX, m_gridZoomOutRect.x - 16.f - pillW);
     }
-    const nxui::Rect pill{pillX, 70.f, pillW, pillH};
+    float pillY = 70.f;
+    if (m_cfg.layoutMode == HomeLayoutMode::DeckStage) {
+        const bool showCatBar = m_cfg.showCategoryPills && m_activeFolder.empty() &&
+                                m_searchQuery.empty() && !m_movingIcon;
+        pillY = showCatBar ? 68.f : 208.f;
+    }
+    const nxui::Rect pill{pillX, pillY, pillW, pillH};
     m_nowPlayingPillRect = pill;
 
     const nxui::Color pillBg = pal.isDark ? nxui::Color(0x161B24DCu) : pal.surfacePill;
@@ -4007,7 +4026,11 @@ void CocoonApp::renderGreetingPill(nxui::Renderer& ren, int glassTarget) {
     const std::string txt = draw::ellipsize(m_greetingText, m_fonts.small, 520.f);
     const nxui::Vec2 tsz = m_fonts.small.measure(txt);
     const float pw = tsz.x + 54.f;
-    const float py = (m_cfg.showCategoryPills && m_activeFolder.empty() && m_searchQuery.empty()) ? 104.f : 74.f;
+    const bool showCatBar = m_cfg.showCategoryPills && m_activeFolder.empty() && m_searchQuery.empty();
+    float py = showCatBar ? 104.f : 74.f;
+    if (m_cfg.layoutMode == HomeLayoutMode::DeckStage) {
+        py = showCatBar ? 242.f : 212.f;
+    }
     const float slideY = (1.f - fadeIn) * -10.f;
     const nxui::Rect pill{(kScreenW - pw) * 0.5f, py + slideY, pw, 36.f};
 
@@ -4999,7 +5022,7 @@ void CocoonApp::renderCinemaCoversHome(nxui::Renderer& ren) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// LAYOUT 3: DECK STAGE (EXTRA-TALL FULL-BLEED HERO + FLOATING BOTTOM GLOSSY RAIL)
+// LAYOUT 3: TOP RAIL (PSP) — FULL-BLEED CINEMATIC HERO + SLEEK TOP ICON RAIL
 // ═════════════════════════════════════════════════════════════════════════════
 
 void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
@@ -5011,17 +5034,18 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
     m_moveDoneRect      = {};
     m_moveCancelRect    = {};
 
-    // Full-screen cinematic Hero stage
+    // Full-bleed cinematic Hero artwork across the entire 1280x720 canvas
     drawHeroLayer(ren, {0.f, 0.f, kScreenW, kScreenH}, sel, 0.f);
 
-    // Rich left-stage readability vignette + dynamic bottom-left accent bloom!
-    ren.drawGradientRect({0.f, 0.f, kScreenW, 130.f},
-                         nxui::Color(0.f, 0.f, 0.f, 0.36f), nxui::Color(0.f, 0.f, 0.f, 0.f));
-    ren.drawGradientRect({0.f, 220.f, kScreenW, 500.f},
-                         nxui::Color(0.f, 0.f, 0.f, 0.f), nxui::Color(0x0A0E16DFu));
+    // Smooth dark gradient scrim along the top (0..220px) and bottom (420..720px)
+    // keeping the middle panoramic showcase wide open and crisp!
+    ren.drawGradientRect({0.f, 0.f, kScreenW, 220.f},
+                         nxui::Color(0x070A12C8u), nxui::Color(0x070A1200u));
+    ren.drawGradientRect({0.f, 420.f, kScreenW, 300.f},
+                         nxui::Color(0x070A1200u), nxui::Color(0x070A12E8u));
     if (m_cfg.adaptiveAccentGlow) {
-        ren.drawGradientRect({0.f, 300.f, 640.f, 420.f},
-                             pal.accentMint.withAlpha(0.f), pal.accentMint.withAlpha(0.24f));
+        ren.drawGradientRect({0.f, 420.f, 700.f, 300.f},
+                             pal.accentMint.withAlpha(0.f), pal.accentMint.withAlpha(0.22f));
     }
 
     int glassTarget = -1;
@@ -5031,6 +5055,7 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
         glassTarget = 0;
     }
 
+    // Top Status Pills (y = 18px)
     const int totalCount = m_lib.totalSwitchCount() + m_lib.totalTicoCount();
     const nxui::Texture* dcAv = (m_cachedDcOnline && !m_cachedDcAvatarUrl.empty())
                                     ? m_social.getAvatarTexture(m_cachedDcAvatarUrl) : nullptr;
@@ -5056,121 +5081,65 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
                      &m_fonts.body, pal.textPrimary);
     }
 
-    renderCategoryPillsBar(ren, 70.f, glassTarget);
+    // Category Filter Pill Bar (if enabled, y = 68px)
+    const bool showCatBar = m_cfg.showCategoryPills && m_activeFolder.empty() &&
+                            m_searchQuery.empty() && !m_movingIcon;
+    renderCategoryPillsBar(ren, 68.f, glassTarget);
 
-    // Extra-tall Stage Spotlight: Bold Game Logo + Live Playtime & Status Pills!
-    const float railY = 446.f;
-    if (sel) {
-        const std::string dispTitle = LibraryManager::displayTitle(*sel, m_cfg);
-        const nxui::Texture* curLogo = m_sgdb.currentLogoFor(sel->key);
-        if (curLogo && curLogo->valid() && sel->kind != EntryKind::Folder) {
-            draw::drawTextureContain(ren, curLogo, {46.f, 114.f, 520.f, 200.f}, true);
-        } else if (sel->kind == EntryKind::Folder || !m_sgdb.isFocusedArtPending()) {
-            const std::string bigTitle = draw::ellipsize(dispTitle, m_fonts.title, 760.f);
-            ren.drawText(bigTitle, {48.f, 246.f}, &m_fonts.title, nxui::Color(0.f, 0.f, 0.f, 0.55f), 1.18f);
-            ren.drawText(bigTitle, {46.f, 244.f}, &m_fonts.title, nxui::Color::white(), 1.18f);
-            std::string sub = (sel->kind == EntryKind::Folder)
-                ? (std::to_string(sel->folderItemCount) + " titles in folder")
-                : (sel->publisher.empty() ? sel->platform : sel->publisher);
-            ren.drawText(sub, {48.f, 292.f}, &m_fonts.body, nxui::Color(1.f, 1.f, 1.f, 0.85f));
-        }
-
-        // Playtime, Status, Trophies, Screenshots & Platform Pills row
-        float px = 46.f;
-        const float py = 336.f;
-        const float ph = 34.f;
-        if (sel->kind == EntryKind::Folder) {
-            px += draw::drawStatPill(ren, px, py, ph, sel->folderColorTop, sel->folderGlyphCp,
-                                     std::to_string(sel->folderItemCount) + " Titles", m_fonts) + 10.f;
-            draw::drawStatPill(ren, px, py, ph, pal.badgePlatform, draw::icon::kFolder, "Open Folder", m_fonts);
-        } else {
-            if (isEntrySuspended(*sel)) {
-                px += draw::drawStatPill(ren, px, py, ph, pal.accentMint, draw::icon::kPlay,
-                                         "Running  •  A Resume", m_fonts) + 10.f;
-            }
-            const uint8_t gameSt = m_cfg.getGameStatus(sel->key);
-            if (gameSt >= 1 && gameSt <= 5) {
-                draw::drawGameStatusBadge(ren, m_fonts.small, px, py + 5.f, gameSt, false);
-                px += m_fonts.small.measure(Config::gameStatusLabel(gameSt)).x + 36.f;
-            }
-            if (sel->titleId != 0) {
-                px += draw::drawStatPill(ren, px, py, ph, pal.badgeTime, draw::icon::kClock,
-                                         SystemInfo::formatDuration(m_cachedSelPlaySec), m_fonts) + 10.f;
-                const int shotCnt = m_album.shotCountForTitle(sel->titleId);
-                if (shotCnt > 0) {
-                    const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
-                                                        draw::icon::kPicnic, std::to_string(shotCnt), m_fonts);
-                    m_heroShotsPillRect = {px, py, sw, ph};
-                    px += sw + 10.f;
-                }
-            }
-            if (m_cachedSelRaMatched && m_cachedSelRaTotal > 0) {
-                std::string raStr = std::to_string(m_cachedSelRaUnlocked) + "/" + std::to_string(m_cachedSelRaTotal);
-                px += draw::drawStatPill(ren, px, py, ph, pal.badgeTrophy, draw::icon::kTrophy, raStr, m_fonts) + 10.f;
-            }
-            draw::drawStatPill(ren, px, py, ph, pal.badgePlatform, draw::icon::kCheckCircle, sel->platform, m_fonts);
-        }
-
-        // Sleek Deck Action Hints strip right below pills
-        float hx = 46.f;
-        const float hy = 386.f;
-        float w1 = 0.f, w2 = 0.f, w3 = 0.f;
-        draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "A",
-                                 (sel->kind == EntryKind::Folder) ? "Open"
-                                 : (isEntrySuspended(*sel) ? "Resume" : "Play"), &w1);
-        hx += w1 + 8.f;
-        draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "-", "Quick Actions", &w2);
-        hx += w2 + 8.f;
-        draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "Y", "Game Details", &w3);
-        hx += w3 + 8.f;
-        draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "R", "Quick Controls");
-
-        // Top-right of rail: quick action icon capsule + live count
-        char idxBuf[32]{};
-        std::snprintf(idxBuf, sizeof(idxBuf), "%d / %d",
-                      m_visible.empty() ? 0 : (m_selectedIndex + 1),
-                      static_cast<int>(m_visible.size()));
-        const nxui::Vec2 isz = m_fonts.small.measure(idxBuf);
-        const nxui::Rect cntPill{kScreenW - 36.f - (isz.x + 28.f), 392.f, isz.x + 28.f, 30.f};
-        draw::drawSurface(ren, cntPill, 15.f, pal, glassTarget);
-        ren.drawText(idxBuf, {cntPill.center().x - isz.x * 0.5f, cntPill.center().y - isz.y * 0.5f - 0.5f},
-                     &m_fonts.small, pal.accentMint);
-    }
-
-    // Sleek Floating Single Bottom Horizontal Glass Rail of larger glossy tiles!
-    const nxui::Rect rail{28.f, railY, kScreenW - 56.f, 190.f};
+    // ── Sleek Horizontal Game Icon Rail across the TOP ───────────────────────
+    const float railY = showCatBar ? 104.f : 74.f;
+    const float railH = 124.f;
+    const nxui::Rect rail{24.f, railY, kScreenW - 48.f, railH};
     const nxui::Color railBg = pal.useLiquidGlass ? pal.surfacePill
-                             : (pal.isDark ? nxui::Color(0x161A22DCu) : nxui::Color(0xF6F8FCE6u));
-    draw::drawSurface(ren, rail, 28.f, pal, glassTarget, pal.useLiquidGlass ? nullptr : &railBg);
-    ren.drawRoundedRectOutline(rail, pal.accentMint.withAlpha(0.32f), 28.f, 1.3f);
+                             : (pal.isDark ? nxui::Color(0x0E121CC2u) : nxui::Color(0xF6F8FCD6u));
+    draw::drawSurface(ren, rail, 24.f, pal, glassTarget, pal.useLiquidGlass ? nullptr : &railBg);
+    ren.drawRoundedRectOutline(rail, pal.accentMint.withAlpha(0.30f), 24.f, 1.2f);
 
     m_tileHitRects.clear();
     m_tileHitRects.resize(m_visible.size());
 
     if (m_visible.empty() && !m_lib.scanning()) {
-        const nxui::Rect emptyCard{rail.x + 260.f, rail.y + 18.f, rail.width - 520.f, rail.height - 36.f};
-        draw::drawEmptyStateCard(ren, m_fonts.body, m_theme, emptyCard,
-                                 "No Titles Here", "Try another category pill or clear search.",
-                                 "Press B or L to Reset");
-    } else {
-        const float tileSz = 148.f;
-        const float gapX = 20.f;
-        const float padLeft = rail.x + 24.f;
-        const float stepX = tileSz + gapX;
-        const float tileY = rail.center().y - tileSz * 0.5f;
+        const nxui::Rect ec{(kScreenW - 520.f) * 0.5f, railY + 178.f, 520.f, 182.f};
+        if (!m_searchQuery.empty()) {
+            draw::drawEmptyStateCard(ren, m_fonts.body, m_theme, ec, "No Matching Titles",
+                                     ("No games matched \"" + m_searchQuery + "\".").c_str(),
+                                     "Press B or L3 to Clear Search");
+        } else if (m_categoryFilter != CategoryFilter::All) {
+            draw::drawEmptyStateCard(ren, m_fonts.body, m_theme, ec,
+                                     (std::string("Nothing in ") + categoryFilterLabel(m_categoryFilter)).c_str(),
+                                     "Use [-] Quick Actions on any game to tag Playing or Backlog.",
+                                     "Press B or D-Up to Reset");
+        } else {
+            draw::drawEmptyStateCard(ren, m_fonts.body, m_theme, ec, "Folder Is Empty",
+                                     "Add titles using [-] Quick Actions or Game Details -> Manage.",
+                                     "Press B to Go Back");
+        }
+    } else if (!m_visible.empty()) {
+        constexpr float kTileSz = 96.f;  // 96x96 unfocused, 112x112 focused (+8px each side)
+        constexpr float kGapX   = 16.f;
+        constexpr float kPadX   = 22.f;
+        const float stepX = kTileSz + kGapX;
+        const float tileY = rail.center().y - kTileSz * 0.5f;
 
-        const float selCenterX = padLeft + m_selectedIndex * stepX + tileSz * 0.5f;
-        const float maxScroll = std::max(0.f, 48.f + static_cast<float>(m_visible.size()) * stepX - gapX - rail.width);
-        m_deckTargetScrollX = std::clamp(selCenterX - (rail.x + rail.width * 0.36f), 0.f, maxScroll);
+        const float contentW = static_cast<float>(m_visible.size()) * stepX - kGapX;
+        const float innerW = rail.width - kPadX * 2.f;
+        const float baseStartX = (contentW < innerW)
+            ? (rail.x + (rail.width - contentW) * 0.5f)
+            : (rail.x + kPadX);
+        const float maxScroll = std::max(0.f, contentW - innerW);
+        const float selCenterX = baseStartX + static_cast<float>(m_selectedIndex) * stepX + kTileSz * 0.5f;
+        m_deckTargetScrollX = (maxScroll > 0.f)
+            ? std::clamp(selCenterX - rail.center().x, 0.f, maxScroll)
+            : 0.f;
 
-        ren.pushClipRect({rail.x + 6.f, rail.y - 16.f, rail.width - 12.f, rail.height + 24.f});
+        ren.pushClipRect({rail.x + 2.f, rail.y - 12.f, rail.width - 4.f, rail.height + 24.f});
 
         int focusedDrawIdx = -1;
         for (int i = 0; i < static_cast<int>(m_visible.size()); ++i) {
-            const float tx = padLeft + i * stepX - m_deckScrollX;
-            const nxui::Rect r{tx, tileY, tileSz, tileSz};
+            const float tx = baseStartX + static_cast<float>(i) * stepX - m_deckScrollX;
+            const nxui::Rect r{tx, tileY, kTileSz, kTileSz};
             m_tileHitRects[i] = r;
-            if (tx + tileSz < rail.x - 30.f || tx > rail.right() + 30.f) continue;
+            if (tx + kTileSz < rail.x - 24.f || tx > rail.right() + 24.f) continue;
 
             if (!m_dockFocused && !m_categoryBarFocused && i == m_selectedIndex) {
                 focusedDrawIdx = i;
@@ -5187,13 +5156,25 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                          m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
             }
+            if (!m_movingIcon && m_touchHoldTileIdx == i && m_touchHoldTimer > 0.08f) {
+                const float prog = (m_touchHoldTimer - 0.08f) / 0.27f;
+                const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+                draw::drawMoveChargeRing(ren, r, rad, prog);
+            }
         }
 
         if (focusedDrawIdx >= 0 && !m_movingIcon) {
             const auto& e = *m_visible[focusedDrawIdx];
-            const float expandPx = tileSz * (0.036f * m_tileSpringVal);
+            float liftProg = 0.f;
+            if (m_holdAActive && m_holdATimer > 0.08f) {
+                liftProg = std::clamp((m_holdATimer - 0.08f) / 0.27f, 0.f, 1.f);
+            } else if (m_touchHoldTileIdx == focusedDrawIdx && m_touchHoldTimer > 0.08f) {
+                liftProg = std::clamp((m_touchHoldTimer - 0.08f) / 0.27f, 0.f, 1.f);
+            }
+            const float expandPx = 8.f * m_tileSpringVal + liftProg * 3.0f;
             nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(expandPx);
-            r.y -= (5.0f * std::max(0.f, m_tileSpringVal));
+            r.y -= (2.0f * std::max(0.f, m_tileSpringVal) + liftProg * 4.f);
+            m_tileHitRects[focusedDrawIdx] = r;
 
             m_focusRingTarget = r;
             m_focusRingTargetValid = true;
@@ -5219,6 +5200,10 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                          m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
             }
+            if (liftProg > 0.01f) {
+                const float rad = std::min(pal.tileRadius, r.width * 0.22f);
+                draw::drawMoveChargeRing(ren, r, rad, liftProg);
+            }
         }
         ren.popClipRect();
 
@@ -5226,7 +5211,7 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
             const auto& e = *m_visible[focusedDrawIdx];
             const float bob = std::sin(m_time * 6.0f) * 2.5f;
             nxui::Rect r = m_tileHitRects[focusedDrawIdx].expanded(8.f);
-            r.y -= (8.f + bob);
+            r.y += (4.f + bob);
             const float rad = std::min(pal.tileRadius, r.width * 0.22f);
             draw::drawShadow(ren, {r.x, r.y + 10.f, r.width, r.height}, rad, 0.36f);
             if (e.kind == EntryKind::Folder) {
@@ -5245,12 +5230,132 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
         }
     }
 
-    renderAlphaScrubber(ren, rail.y + 8.f, rail.bottom() - 8.f, glassTarget);
+    // ── Wide Unobstructed Center/Lower Hero Showcase (y = railY + 132 .. 632) ─
+    if (sel) {
+        const std::string dispTitle = LibraryManager::displayTitle(*sel, m_cfg);
+        const nxui::Texture* curLogo = m_sgdb.currentLogoFor(sel->key);
+        if (curLogo && curLogo->valid() && sel->kind != EntryKind::Folder) {
+            draw::drawTextureContain(ren, curLogo, {44.f, 424.f, 460.f, 150.f}, true);
+        } else if (sel->kind == EntryKind::Folder || !m_sgdb.isFocusedArtPending()) {
+            const std::string bigTitle = draw::ellipsize(dispTitle, m_fonts.title, 760.f);
+            ren.drawText(bigTitle, {46.f, 496.f}, &m_fonts.title, nxui::Color(0.f, 0.f, 0.f, 0.58f), 1.15f);
+            ren.drawText(bigTitle, {44.f, 494.f}, &m_fonts.title, nxui::Color::white(), 1.15f);
+            std::string sub = (sel->kind == EntryKind::Folder)
+                ? (std::to_string(sel->folderItemCount) + " titles in folder")
+                : (sel->publisher.empty() ? sel->platform : sel->publisher);
+            if (!sub.empty()) {
+                ren.drawText(draw::ellipsize(sub, m_fonts.body, 700.f), {46.f, 542.f},
+                             &m_fonts.body, nxui::Color(1.f, 1.f, 1.f, 0.88f));
+            }
+        }
 
+        // Playtime / Play Count / Screenshot Quick-Badge / Platform / Completion Status pills (y = 585px)
+        float px = 44.f;
+        const float py = 585.f;
+        const float ph = 34.f;
+        if (sel->kind == EntryKind::Folder) {
+            px += draw::drawStatPill(ren, px, py, ph, sel->folderColorTop, sel->folderGlyphCp,
+                                     std::to_string(sel->folderItemCount) + " Titles", m_fonts) + 10.f;
+            draw::drawStatPill(ren, px, py, ph, pal.badgePlatform, draw::icon::kFolder, "Press A to Open", m_fonts);
+        } else {
+            if (isEntrySuspended(*sel)) {
+                px += draw::drawStatPill(ren, px, py, ph, pal.accentMint, draw::icon::kPlay,
+                                         "A Resume  •  X Close", m_fonts) + 10.f;
+            }
+            const uint8_t gameSt = m_cfg.getGameStatus(sel->key);
+            if (gameSt >= 1 && gameSt <= 5) {
+                draw::drawGameStatusBadge(ren, m_fonts.small, px, py + 6.f, gameSt, false);
+                px += std::max(56.f, m_fonts.small.measure(Config::gameStatusLabel(gameSt)).x + 30.f) + 10.f;
+            }
+            if (m_cachedSelRaMatched && m_cachedSelRaTotal > 0) {
+                std::string raStr = std::to_string(m_cachedSelRaUnlocked) + "/" + std::to_string(m_cachedSelRaTotal);
+                px += draw::drawStatPill(ren, px, py, ph, pal.badgeTrophy, draw::icon::kTrophy, raStr, m_fonts) + 10.f;
+            }
+            if (sel->titleId != 0) {
+                px += draw::drawStatPill(ren, px, py, ph, pal.badgeTime, draw::icon::kClock,
+                                         SystemInfo::formatDuration(m_cachedSelPlaySec), m_fonts) + 10.f;
+                std::string sessStr = m_cachedSelLaunches > 0
+                    ? (std::to_string(m_cachedSelLaunches) + (m_cachedSelLaunches == 1 ? " play" : " plays"))
+                    : ("v" + sel->version);
+                px += draw::drawStatPill(ren, px, py, ph, pal.badgeSessions, draw::icon::kHistory,
+                                         sessStr, m_fonts) + 10.f;
+                const int shotCnt = m_album.shotCountForTitle(sel->titleId);
+                if (shotCnt > 0 && px < 860.f) {
+                    const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
+                                                        draw::icon::kPicnic, std::to_string(shotCnt), m_fonts);
+                    m_heroShotsPillRect = {px, py, sw, ph};
+                    px += sw + 10.f;
+                }
+            }
+            if (px < 940.f) {
+                draw::drawStatPill(ren, px, py, ph, pal.badgePlatform, draw::icon::kCheckCircle,
+                                   sel->platform, m_fonts);
+            }
+        }
+
+        // Right-aligned Quick Action Pills (Move, Layout, Info) + compact index counter
+        const bool showMoveBtn = !m_movingIcon && m_searchQuery.empty() &&
+                                 m_categoryFilter == CategoryFilter::All && m_visible.size() > 1;
+        const float actW = showMoveBtn ? 160.f : 114.f;
+        const nxui::Rect actPill{kScreenW - 28.f - actW, py - 5.f, actW, 44.f};
+        draw::drawSurface(ren, actPill, 22.f, pal, glassTarget);
+        if (showMoveBtn) {
+            m_heroMoveBtnRect   = {actPill.x + 8.f,   actPill.y + 4.f, 44.f, 36.f};
+            m_heroLayoutBtnRect = {actPill.x + 58.f,  actPill.y + 4.f, 44.f, 36.f};
+            m_heroInfoBtnRect   = {actPill.x + 108.f, actPill.y + 4.f, 44.f, 36.f};
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMove,
+                                    m_heroMoveBtnRect.center(), pal.textSecondary, 21.f);
+        } else {
+            m_heroLayoutBtnRect = {actPill.x + 8.f, actPill.y + 4.f, 46.f, 36.f};
+            m_heroInfoBtnRect   = {actPill.x + 60.f, actPill.y + 4.f, 46.f, 36.f};
+        }
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGridView,
+                                m_heroLayoutBtnRect.center(), pal.textSecondary, 22.f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kInfo,
+                                m_heroInfoBtnRect.center(), pal.accentMint, 24.f);
+
+        char idxBuf[32]{};
+        std::snprintf(idxBuf, sizeof(idxBuf), "%d / %d",
+                      m_visible.empty() ? 0 : (m_selectedIndex + 1),
+                      static_cast<int>(m_visible.size()));
+        const nxui::Vec2 isz = m_fonts.micro.measure(idxBuf);
+        const float cntW = isz.x + 24.f;
+        const nxui::Rect cntPill{kScreenW - 28.f - cntW, actPill.y - 36.f, cntW, 28.f};
+        draw::drawSurface(ren, cntPill, 14.f, pal, glassTarget);
+        ren.drawText(idxBuf, {cntPill.center().x - isz.x * 0.5f, cntPill.center().y - isz.y * 0.5f - 0.5f},
+                     &m_fonts.micro, pal.accentMint);
+
+        const auto pp = m_sgdb.preloadProgress();
+        if (pp.active && pp.total > 0 && pp.loaded < pp.total) {
+            std::string pt = "Caching Art " + std::to_string(pp.loaded) + "/" + std::to_string(pp.total);
+            nxui::Vec2 psz = m_fonts.micro.measure(pt);
+            const float pw = psz.x + 34.f;
+            const nxui::Rect prePill{actPill.x - pw - 10.f, py + 2.f, pw, 30.f};
+            draw::drawSurface(ren, prePill, 15.f, pal, glassTarget);
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSparkle,
+                                    {prePill.x + 15.f, prePill.center().y}, pal.accentMint, 14.f);
+            ren.drawText(pt, {prePill.x + 26.f, prePill.center().y - psz.y * 0.5f},
+                         &m_fonts.micro, pal.textSecondary);
+        }
+    }
+
+    renderAlphaScrubber(ren, rail.bottom() + 12.f, 534.f, glassTarget);
+
+    // Bottom Dock tucked cleanly at y ≈ 650px with compact pill button hints
     const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
                          m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
-    if (m_movingIcon) renderMoveDockHints(ren);
+    if (m_movingIcon) {
+        renderMoveDockHints(ren);
+    } else {
+        const float pillY = m_dockLayout.pillRect.center().y - 14.f;
+        float w1 = 0.f;
+        draw::drawButtonHintPill(ren, m_fonts.small, pal, m_dockLayout.pillRect.x - 216.f, pillY, "-", "Actions", &w1);
+        draw::drawButtonHintPill(ren, m_fonts.small, pal, m_dockLayout.pillRect.x - 216.f + w1 + 8.f, pillY, "Y", "Info");
+        float rw1 = 0.f;
+        draw::drawButtonHintPill(ren, m_fonts.small, pal, m_dockLayout.pillRect.right() + 14.f, pillY, "R", "Quick", &rw1);
+        draw::drawButtonHintPill(ren, m_fonts.small, pal, m_dockLayout.pillRect.right() + 14.f + rw1 + 8.f, pillY, "+", "Power");
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -6851,7 +6956,13 @@ void CocoonApp::renderFloatingStatusPills(nxui::Renderer& ren) {
     const auto bulk = m_sgdb.bulkStatus();
     if (bulk.active) {
         std::string label = "SteamGridDB " + std::to_string(bulk.done) + "/" +
-                            std::to_string(bulk.total) + "  •  " + bulk.currentTitle;
+                            std::to_string(bulk.total);
+        if (bulk.downloaded > 0) {
+            label += " (" + std::to_string(bulk.downloaded) + " downloaded)";
+        }
+        if (!bulk.currentTitle.empty()) {
+            label += "  •  " + bulk.currentTitle;
+        }
         label = draw::ellipsize(label, m_fonts.small, 420.f);
         nxui::Vec2 sz = m_fonts.small.measure(label);
         const float w = sz.x + 56.f;

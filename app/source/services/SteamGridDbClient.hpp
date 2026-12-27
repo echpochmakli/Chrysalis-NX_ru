@@ -378,14 +378,18 @@ private:
 
     std::vector<int> resolveSgdbGameIds(const ArtRequest& req, const std::string& apiKey,
                                         const std::atomic<bool>* cancel, bool& outNetworkError,
-                                        bool bypassBackoff = false);
+                                        bool bypassBackoff = false,
+                                        long* outLastHttp = nullptr,
+                                        int* outLastCurlRc = nullptr);
     std::vector<SgdbCandidate> querySgdbCandidatesForGame(int gameId, ArtAssetType type,
                                                           const std::string& apiKey, bool forPicker,
                                                           const std::atomic<bool>* cancel,
                                                           bool& outNetworkError,
-                                                          bool bypassBackoff = false) const;
+                                                          bool bypassBackoff = false,
+                                                          long* outLastHttp = nullptr,
+                                                          int* outLastCurlRc = nullptr) const;
     int resolveSteamAppId(const ArtRequest& req, const std::atomic<bool>* cancel,
-                          bool bypassBackoff = false);
+                          bool bypassBackoff = false, bool* outNetErr = nullptr);
     bool fetchSlotFromSgdb(const ArtRequest& req, const std::vector<int>& gameIds,
                            ArtAssetType type, const std::string& apiKey,
                            img::DecodedImage& outImg, bool decodeImage,
@@ -400,11 +404,14 @@ private:
                       bool wantHero, bool wantLogo, bool wantCover,
                       img::DecodedImage& outHero, img::DecodedImage& outLogo,
                       img::DecodedImage& outCover, bool decodeImages,
-                      const std::atomic<bool>* cancel = nullptr);
+                      const std::atomic<bool>* cancel = nullptr,
+                      bool* outHadNetErr = nullptr,
+                      bool allowSgdbWithoutAutoFetch = false);
 
     int  findGpuSet(const std::string& key) const;
     int  pickEvictionSlot(bool preferOccupied = false) const;
     void evictExtraVram(nxui::GpuDevice& gpu);
+    void evictNonCurrentArtForThumbs(nxui::GpuDevice& gpu);
     void syncGpuKeysLocked();
     bool copyFromRamCacheLocked(const std::string& key, DecodedEntry& out);
     void putRamCacheLocked(DecodedEntry entry);
@@ -414,7 +421,7 @@ private:
     void clearKeyFromGpu(const std::string& key);
     void ensureCandThreadLocked();
     void ensureGameSearchThreadLocked();
-    void ensureThumbThreadsLocked();
+    void ensureThumbThreadLocked();
     void ensureBulkThreadsLocked();
 
     static std::string sanitizeKey(const std::string& key);
@@ -431,7 +438,8 @@ private:
     std::atomic<bool> m_busy{false};
     std::atomic<bool> m_focusedBusy{false};
 
-    // Network rate-limit & per-host offline backoff state (thread-safe, zero Switch IPC!)
+    // SwitchU-exact serialized HTTP transfer mutex + rate-limit & per-host backoff state
+    mutable std::mutex m_httpMutex;
     mutable std::atomic<int64_t> m_sgdbRateLimitUntilSec{0};
     mutable std::mutex m_hostBackoffMutex;
     mutable std::unordered_map<std::string, int> m_hostConsecErrors;
@@ -464,24 +472,26 @@ private:
     std::vector<SgdbGameCandidate> m_gameSearchResults;
     std::string m_gameSearchStatus;
 
-    // Persistent 3-worker parallel candidate thumbnail pool + bounded GPU texture cache
-    static constexpr int kThumbWorkers = 3;
-    std::array<std::thread, kThumbWorkers> m_thumbThreads;
+    // Dedicated single-worker LIFO candidate thumbnail fetcher + compact GPU texture cache
+    std::thread m_thumbThread;
     std::condition_variable m_thumbCv;
     std::atomic<uint64_t> m_thumbGen{0};
     std::atomic<uint64_t> m_thumbVersion{0};
     std::atomic<int> m_thumbActiveWorkers{0};
+    std::atomic<bool> m_evictHeroesForThumbs{false};
     mutable std::mutex m_thumbMutex;
     std::shared_ptr<std::atomic<bool>> m_thumbBatchCancel;
     std::deque<ThumbJob> m_thumbQueue;
     std::unordered_set<std::string> m_thumbQueuedUrls;
     std::unordered_map<std::string, std::string> m_thumbFallbackUrls;
     std::deque<ThumbReady> m_thumbReady;
+    std::string m_thumbLastError;
+    bool m_thumbLoggedFirstOk = false;
     std::unordered_map<std::string, ThumbGpuSlot> m_thumbGpuCache;
     uint64_t m_thumbLruCounter = 0;
     static constexpr size_t kMaxThumbGpuSlots = 24;
 
-    // Persisted per-key SGDB game ID overrides + 7-day negative lookup cache
+    // Persisted per-key SGDB game ID overrides + 24-hour negative lookup cache
     mutable std::mutex m_overrideMutex;
     std::unordered_map<std::string, GameOverride> m_gameOverrides;
 
@@ -507,8 +517,8 @@ private:
     bool m_saveClearRequested = false;
     std::atomic<bool> m_pendingPostClearReload{false};
 
-    // Bounded 2-worker persistent bulk-fetch & background neighbor disk-cacher pool
-    static constexpr int kBulkWorkers = 2;
+    // Serialized single-worker persistent bulk-fetch & background neighbor disk-cacher
+    static constexpr int kBulkWorkers = 1;
     std::array<std::thread, kBulkWorkers> m_bulkThreads;
     std::condition_variable m_bulkCv;
     std::atomic<bool> m_bulkCancel{false};

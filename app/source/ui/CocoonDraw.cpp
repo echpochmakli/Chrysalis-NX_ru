@@ -992,7 +992,7 @@ void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
         case HomeLayoutMode::FullGrid:
             layoutGlyph = icon::kHeroView;   layoutLabel = "Cover Flow";  layoutIconIdx = 2; break;
         case HomeLayoutMode::CinemaCovers:
-            layoutGlyph = icon::kFullscreen; layoutLabel = "Deck Stage";  layoutIconIdx = 2; break;
+            layoutGlyph = icon::kFullscreen; layoutLabel = "Top Rail (PSP)"; layoutIconIdx = 2; break;
         case HomeLayoutMode::DeckStage:
             layoutGlyph = icon::kHeroView;   layoutLabel = "Hero View";   layoutIconIdx = 2; break;
     }

@@ -217,7 +217,13 @@ extern "C" {
         if (g_managedLayerId) {
             cocoon::display::applyScreenFit(-1);
         }
-        g_okSock = R_SUCCEEDED(socketInitializeDefault());
+        // 6 BSD sessions instead of default 3 (SwitchU ThemeHttp.cpp pattern):
+        // Discord gateway holds 1 session permanently in poll(), so 3 starves SGDB/Art Studio!
+        SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
+        sockCfg.num_bsd_sessions = 6;
+        Result sockRc = socketInitialize(&sockCfg);
+        if (R_FAILED(sockRc)) sockRc = socketInitializeDefault();
+        g_okSock = R_SUCCEEDED(sockRc);
     }
 
     void __appExit(void) {
@@ -252,7 +258,11 @@ int main(int argc, char** argv) {
 
 #ifndef COCOON_QLAUNCH
     const bool okRomfs  = R_SUCCEEDED(romfsInit());
-    const bool okSock   = R_SUCCEEDED(socketInitializeDefault());
+    SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
+    sockCfg.num_bsd_sessions = 6;
+    Result sockRc = socketInitialize(&sockCfg);
+    if (R_FAILED(sockRc)) sockRc = socketInitializeDefault();
+    const bool okSock   = R_SUCCEEDED(sockRc);
     const bool okNs     = R_SUCCEEDED(nsInitialize());
     const bool okAcc    = R_SUCCEEDED(accountInitialize(AccountServiceType_Application));
     const bool okPdm    = R_SUCCEEDED(pdmqryInitialize());

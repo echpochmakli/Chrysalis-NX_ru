@@ -327,7 +327,7 @@ const char* layoutShortLabel(HomeLayoutMode m) {
         case HomeLayoutMode::HeroShelf:    return "Hero + Shelf";
         case HomeLayoutMode::FullGrid:     return "Full Grid";
         case HomeLayoutMode::CinemaCovers: return "Cinema Covers";
-        case HomeLayoutMode::DeckStage:    return "Deck Stage";
+        case HomeLayoutMode::DeckStage:    return "Top Rail (PSP)";
         default:                           return "Hero + Shelf";
     }
 }
@@ -869,7 +869,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
 
         // Home & Navigation
         addCycle(SetId::HomeLayout, "Home & Navigation", "Home Layout Mode", layoutShortLabel(cfg.layoutMode),
-                 "Switch between Hero + Glass Shelf, Full Squircle Grid, Cinema Cover Flow (600x900), and Deck Stage.",
+                 "Switch between Hero + Glass Shelf, Full Squircle Grid, Cinema Cover Flow (600x900), and Top Rail (PSP).",
                  draw::icon::kGridView);
         addCycle(SetId::GridColumns, "Home & Navigation", "Full Grid Columns",
                  std::to_string(std::clamp(cfg.gridColumns, 4, 7)) + " Columns",
@@ -935,7 +935,8 @@ static std::vector<SettingRow> buildTabSettingsRows(
         // Artwork & Services
         const auto bulk = sgdb.bulkStatus();
         std::string bulkVal = bulk.active
-            ? (std::to_string(bulk.done) + "/" + std::to_string(bulk.total) + " (Cancel)")
+            ? (std::to_string(bulk.done) + "/" + std::to_string(bulk.total) +
+               " (" + std::to_string(bulk.downloaded) + " downloaded) — Cancel")
             : "Download Missing";
         std::string defUserLabel = "Ask on Launch";
         if (!cfg.defaultUserUidHex.empty()) {
@@ -951,7 +952,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
                   "Decode Heroes at crisp 1280x720 (On) vs lightweight 640x360 fast cache (Off).",
                   draw::icon::kHeroView);
         addAction(SetId::FetchAllSgdb, "Artwork & Services", "Fetch All Missing Artwork", bulkVal,
-                  "Download missing Heroes, Logos & Portrait Covers in background using 2 worker threads.",
+                  "Download missing Heroes & Logos cleanly in background (select again while active to cancel).",
                   draw::icon::kDownload, bulk.active);
         addToggle(SetId::AutoFetchSgdb, "Artwork & Services", "Auto-Fetch on Browse", cfg.autoFetchSgdb,
                   "Automatically fetch missing online artwork as you scroll through games on HOME.",
@@ -2973,7 +2974,7 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
                     ? dangerCol
                     : ((sel || r.highlight) ? pal.accentMint : pal.textSecondary);
                 draw::drawGlyphCentered(ren, m_fonts.icons, r.glyph, {rr.x + 22.f, rr.center().y}, icCol, 20.f);
-                ren.drawText(draw::ellipsize(r.label, m_fonts.body, rr.width - 320.f),
+                ren.drawText(draw::ellipsize(r.label, m_fonts.body, rr.width - 380.f),
                              {rr.x + 46.f, rr.center().y - 9.5f}, &m_fonts.body,
                              r.destructive ? dangerCol : pal.textPrimary);
 
@@ -3006,7 +3007,7 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
                 } else {
                     std::string valStr = r.value;
                     if (sel && r.kind == ControlKind::Cycle) valStr = "<  " + valStr + "  >";
-                    valStr = draw::ellipsize(valStr, m_fonts.small, 270.f);
+                    valStr = draw::ellipsize(valStr, m_fonts.small, 330.f);
                     nxui::Vec2 vsz = m_fonts.small.measure(valStr);
                     const nxui::Color valCol = r.destructive
                         ? dangerCol

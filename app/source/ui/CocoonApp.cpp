@@ -1,5 +1,6 @@
 #include "ui/CocoonApp.hpp"
 #include "core/AssetPath.hpp"
+#include "core/ClockWrap.hpp"
 #include "core/DisplayFit.hpp"
 #include <nxui/Application.hpp>
 #include <nxui/core/SharedFonts.hpp>
@@ -72,6 +73,9 @@ bool CocoonApp::onCreate() {
     }
 
     m_daemon.initialize();
+    if (m_daemon.timeSeed().posix_utc > 0) {
+        cocoon::clock::seedTime(m_daemon.timeSeed().posix_utc, m_daemon.timeSeed().tz_offset_sec);
+    }
 
     m_cfg.load();
     m_theme.scanPacks();

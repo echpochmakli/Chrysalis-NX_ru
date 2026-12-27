@@ -137,10 +137,10 @@ extern "C" void __appInit(void) {
     if (R_FAILED(rc))
         svcOutputDebugString("[Chrysalis-daemon] setsysInitialize FAIL", 40);
 
-    rc = setInitialize();
-    g_setReady = R_SUCCEEDED(rc);
-    if (R_FAILED(rc))
-        svcOutputDebugString("[Chrysalis-daemon] setInitialize FAIL", 37);
+    // Do not permanently pin unused/rare services (set, nssu, avm, lbl) in the
+    // 24/7 QLaunch daemon — saves 4 global Horizon IPC sessions across games
+    // and sysmodule-heavy setups (prevents 2021-0003 sm::ResultOutOfSessions).
+    g_setReady = false;
 
     if (g_setsysReady) {
         SetSysFirmwareVersion fw = {};
@@ -169,25 +169,15 @@ extern "C" void __appInit(void) {
     }
     g_accountReady = true;
 
-    rc = nssuInitialize();
-    g_nssuReady = R_SUCCEEDED(rc);
-    if (R_FAILED(rc))
-        svcOutputDebugString("[Chrysalis-daemon] nssuInitialize FAIL", 38);
-
-    rc = avmInitialize();
-    g_avmReady = R_SUCCEEDED(rc);
-    if (R_FAILED(rc))
-        svcOutputDebugString("[Chrysalis-daemon] avmInitialize FAIL", 37);
+    g_nssuReady = false;
+    g_avmReady  = false;
 
     rc = psmInitialize();
     g_psmReady = R_SUCCEEDED(rc);
     if (R_FAILED(rc))
         svcOutputDebugString("[Chrysalis-daemon] psmInitialize FAIL", 37);
 
-    rc = lblInitialize();
-    g_lblReady = R_SUCCEEDED(rc);
-    if (R_FAILED(rc))
-        svcOutputDebugString("[Chrysalis-daemon] lblInitialize FAIL", 37);
+    g_lblReady = false;
 
     rc = hidInitialize();
     g_hidReady = R_SUCCEEDED(rc);
@@ -2320,11 +2310,10 @@ static void startSleepSequence(const char* source) {
         static_cast<unsigned>(g_pendingHomeMenuMode));
     // Preserve the final state even if the sleep ends in a forced power loss.
     switchu::commitSdCard("sleep");
-    // With Lock view on, the menu holds ~1.2s so the panel retains Lock for
-    // wake. Without it, a short beat is enough to pause audio / stop presents.
-    // Pump AE during the handoff so a pre-sleep LockScreen launch can land
-    // ChangeIntoForeground (a blind svcSleepThread would miss it).
-    const u64 handoffNs = g_lockScreenEnabled.load() ? 1'500'000'000ULL : 50'000'000ULL;
+    // If menu is already active on HOME, give it a brief 400ms window to pause
+    // audio/MTP/Discord and commit state. If sleeping directly from a game (no
+    // menu active), sleep after 50ms without launching a new menu process.
+    const u64 handoffNs = daemon::menu_la::isActive() ? 400'000'000ULL : 50'000'000ULL;
     const u64 deadline = armGetSystemTick() + armNsToTicks(handoffNs);
     bool sleepNotified = false;
     auto notifySleepIfMenuUp = [&]() {
@@ -2733,33 +2722,13 @@ static void handleAppletMessages() {
             g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
             g_pendingHomeMenuLockWake = 0;
         }
-        // With Lock on, steal FG from the game *before* sleep so the wake
-        // framebuffer isn't the game (avoids the flash→leave-splash→Lock path).
-        if (g_lockScreenEnabled.load() && daemon::app::isRunning()
-                && !daemon::menu_la::isActive()) {
-            switchu::FileLog::log(
-                "[ae] pre-sleep Lock: take FG + open LockScreen before sleep");
-            if (daemon::app::hasForeground()) {
-                takeForegroundFromRunningApp("pre-sleep-lock");
-            } else {
-                daemon::app::onHomeSuspend();
-                appletRequestToGetForeground();
-            }
-            g_pendingHomeMenuLaunch = true;
-            g_pendingHomeMenuSource = "pre-sleep-lock";
-            g_pendingHomeMenuStartedAt = armGetSystemTick();
-            g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
-            g_pendingHomeMenuLockWake = 1;
-            armCatalogHold(kCatalogHoldAfterHomeNs);
-            startSleepSequence("applet-sleep-lock");
-            break;
-        }
-        // The application keeps its IApplicationAccessor across system sleep,
-        // but must reacquire the foreground after wake. Keep our session state
-        // in sync so the Wakeup path is allowed to call app::resume().
+        // Do NOT spawn a fresh heavy menu process right before sleep while a
+        // game is still holding memory & IPC sessions: on sysmodule-heavy
+        // consoles that session spike during sleep entry can exhaust sm:
+        // (2021-0003 sm::ResultOutOfSessions -> fatal panic 0100000000000034).
+        // Let the console sleep immediately; Wakeup (msg=26) opens LockScreen
+        // cleanly via wake-lock once the system is awake.
         daemon::app::onHomeSuspend();
-        // Horizon has already committed to sleep on these messages — we cannot
-        // remap Power to Lock-only. Handoff Lock when enabled, then sleep.
         startSleepSequence("applet-sleep");
         break;
 
@@ -3626,8 +3595,9 @@ static void handleMenuCommand() {
 
     case smi::SystemMessage::SetBrightness: {
         auto args = reader.pop<smi::BrightnessArgs>();
-        Result rc = MAKERESULT(Module_Libnx, 1);
-        if (g_lblReady) {
+        Result rc = lblInitialize();
+        const bool lblOk = R_SUCCEEDED(rc);
+        if (lblOk) {
             const float v = args.brightness < 0.05f ? 0.05f
                 : (args.brightness > 1.f ? 1.f : args.brightness);
             lblDisableAutoBrightnessControl();
@@ -3636,9 +3606,10 @@ static void handleMenuCommand() {
                 rc = lblApplyCurrentBrightnessSettingToBacklight();
             if (R_SUCCEEDED(rc))
                 lblSaveCurrentSetting();
+            lblExit();
         }
         switchu::FileLog::log("[smi] SetBrightness %.3f lbl=%d rc=0x%X",
-                              args.brightness, g_lblReady ? 1 : 0, rc);
+                              args.brightness, lblOk ? 1 : 0, rc);
         pushCommandResult(requestId, rc, "SetBrightness");
         return;
     }

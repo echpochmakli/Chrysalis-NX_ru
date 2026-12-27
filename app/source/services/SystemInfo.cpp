@@ -1,4 +1,5 @@
 #include "services/SystemInfo.hpp"
+#include "core/ClockWrap.hpp"
 #include "core/ImageUtil.hpp"
 #include "core/WorkerAffinity.hpp"
 #include <curl/curl.h>
@@ -103,8 +104,11 @@ void SystemInfo::initialize(nxui::GpuDevice& gpu, nxui::Renderer& ren,
     }
 
     float br = 0.7f;
-    if (R_SUCCEEDED(lblGetCurrentBrightnessSetting(&br))) {
-        m_status.brightness = std::clamp(br, 0.05f, 1.0f);
+    if (R_SUCCEEDED(lblInitialize())) {
+        if (R_SUCCEEDED(lblGetCurrentBrightnessSetting(&br))) {
+            m_status.brightness = std::clamp(br, 0.05f, 1.0f);
+        }
+        lblExit();
     }
 
     // Scan pdm:qry play events asynchronously on worker core so boot is never blocked!
@@ -200,28 +204,11 @@ void SystemInfo::pollHardware(bool use24Hour) {
         m_status.wifiStrength = 0;
     }
 
-    u64 nowPosix = 0;
-    if (R_FAILED(timeGetCurrentTime(TimeType_UserSystemClock, &nowPosix)) || nowPosix == 0) {
-        if (R_FAILED(timeGetCurrentTime(TimeType_LocalSystemClock, &nowPosix)) || nowPosix == 0) {
-            nowPosix = static_cast<u64>(std::time(nullptr));
-        }
-    }
+    const uint64_t nowPosix = cocoon::clock::nowUtcSec();
 
     int year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, wday = 0;
-    TimeCalendarTime cal{};
-    TimeCalendarAdditionalInfo calInfo{};
-    if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(nowPosix, &cal, &calInfo))) {
-        year   = cal.year;
-        month  = cal.month;
-        day    = cal.day;
-        hour   = cal.hour;
-        minute = cal.minute;
-        second = cal.second;
-        wday   = static_cast<int>(calInfo.wday);
-    } else {
-        std::time_t tt = static_cast<std::time_t>(nowPosix);
-        std::tm tmBuf{};
-        localtime_r(&tt, &tmBuf);
+    std::tm tmBuf{};
+    if (cocoon::clock::toLocalTm(nowPosix, tmBuf)) {
         year   = tmBuf.tm_year + 1900;
         month  = tmBuf.tm_mon + 1;
         day    = tmBuf.tm_mday;
@@ -623,7 +610,10 @@ GameActivityStats SystemInfo::getOverallActivity() {
 
 void SystemInfo::setBrightness(float b) {
     m_status.brightness = std::clamp(b, 0.05f, 1.0f);
-    lblSetCurrentBrightnessSetting(m_status.brightness);
+    if (R_SUCCEEDED(lblInitialize())) {
+        lblSetCurrentBrightnessSetting(m_status.brightness);
+        lblExit();
+    }
 }
 
 static int sysUtilProgressCb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
@@ -677,14 +667,20 @@ bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>
         return false;
     }
 
-    Result rc1 = timeSetCurrentTime(TimeType_UserSystemClock, utcSec);
-    Result rc2 = timeSetCurrentTime(TimeType_NetworkSystemClock, utcSec);
+    Result rc1 = MAKERESULT(Module_Libnx, 1);
+    Result rc2 = MAKERESULT(Module_Libnx, 1);
+    if (R_SUCCEEDED(timeInitialize())) {
+        rc1 = timeSetCurrentTime(TimeType_UserSystemClock, utcSec);
+        rc2 = timeSetCurrentTime(TimeType_NetworkSystemClock, utcSec);
+        timeExit();
+    }
     if (R_FAILED(rc1) && R_FAILED(rc2)) {
         char buf[64]{};
         std::snprintf(buf, sizeof(buf), "Could not set system clock (0x%08X).", rc1);
         outMsg = buf;
         return false;
     }
+    cocoon::clock::seedTime(utcSec, cocoon::clock::tzOffsetSec());
     outMsg = "System clock synced via HTTPS (" + formatDate(utcSec) + ")!";
     return true;
 }
@@ -698,20 +694,35 @@ bool SystemInfo::setManualClock(int year, int month, int day, int hour, int minu
     cal.minute = static_cast<u8>(std::clamp(minute, 0, 59));
     cal.second = 0;
 
+    if (R_FAILED(timeInitialize())) {
+        outMsg = "Time service busy.";
+        return false;
+    }
     u64 posixOut = 0;
     s32 totalOut = 0;
     Result rc = timeToPosixTimeWithMyRule(&cal, &posixOut, 1, &totalOut);
     if (R_FAILED(rc) || totalOut <= 0 || posixOut == 0) {
+        timeExit();
         outMsg = "Invalid date/time.";
         return false;
     }
     Result rcSet = timeSetCurrentTime(TimeType_UserSystemClock, static_cast<u64>(posixOut));
+    int32_t tzOff = cocoon::clock::tzOffsetSec();
+    if (R_SUCCEEDED(rcSet)) {
+        TimeCalendarTime c2{};
+        TimeCalendarAdditionalInfo info{};
+        if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(posixOut, &c2, &info))) {
+            tzOff = info.offset;
+        }
+    }
+    timeExit();
     if (R_FAILED(rcSet)) {
         char buf[64]{};
         std::snprintf(buf, sizeof(buf), "Set time failed (0x%08X).", rcSet);
         outMsg = buf;
         return false;
     }
+    cocoon::clock::seedTime(posixOut, tzOff);
     outMsg = "System clock updated!";
     return true;
 }
@@ -822,19 +833,14 @@ std::string SystemInfo::formatDuration(uint64_t seconds) {
 
 std::string SystemInfo::formatDate(uint64_t posixSec) {
     if (posixSec == 0) return "--";
-    TimeCalendarTime cal{};
-    TimeCalendarAdditionalInfo info{};
     char buf[32]{};
-    if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(posixSec, &cal, &info))) {
-        std::snprintf(buf, sizeof(buf), "%u/%u/%04u", cal.month, cal.day, cal.year);
+    std::tm tmBuf{};
+    if (cocoon::clock::toLocalTm(posixSec, tmBuf)) {
+        std::snprintf(buf, sizeof(buf), "%d/%d/%04d",
+                      tmBuf.tm_mon + 1, tmBuf.tm_mday, tmBuf.tm_year + 1900);
         return buf;
     }
-    std::time_t tt = static_cast<std::time_t>(posixSec);
-    std::tm tmBuf{};
-    localtime_r(&tt, &tmBuf);
-    std::snprintf(buf, sizeof(buf), "%d/%d/%04d",
-                  tmBuf.tm_mon + 1, tmBuf.tm_mday, tmBuf.tm_year + 1900);
-    return buf;
+    return "--";
 }
 
 } // namespace cocoon

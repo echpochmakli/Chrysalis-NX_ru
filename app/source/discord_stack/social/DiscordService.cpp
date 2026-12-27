@@ -46,22 +46,23 @@ std::string readAll(const char* path) {
     return out.str();
 }
 
-// "Today at 18:04", "Yesterday at 09:30" or "12/10/2026", in the console's time zone.
+extern "C" uint64_t cocoon_clock_now_utc_sec(void);
+extern "C" int32_t cocoon_clock_tz_offset_sec(void);
+
+// "Today at 18:04", "Yesterday at 09:30" or "12/10/2026", in the console's time zone (zero time:* IPC).
 std::string when(int64_t ms) {
-    TimeCalendarTime at{}, now{};
-    TimeCalendarAdditionalInfo info{};
-    if (R_FAILED(timeToCalendarTimeWithMyRule(ms / 1000, &at, &info))) return {};
-    u64 nowSec = 0;
-    if (R_FAILED(timeGetCurrentTime(TimeType_UserSystemClock, &nowSec))
-        || R_FAILED(timeToCalendarTimeWithMyRule(nowSec, &now, &info)))
-        return {};
+    const int64_t tz = static_cast<int64_t>(cocoon_clock_tz_offset_sec());
+    const std::time_t atTt = static_cast<std::time_t>((ms / 1000) + tz);
+    const std::time_t nowTt = static_cast<std::time_t>(static_cast<int64_t>(cocoon_clock_now_utc_sec()) + tz);
+    std::tm at{}, now{};
+    if (!gmtime_r(&atTt, &at) || !gmtime_r(&nowTt, &now)) return {};
     char hm[8];
-    std::snprintf(hm, sizeof(hm), "%02d:%02d", at.hour, at.minute);
-    const bool sameMonth = at.year == now.year && at.month == now.month;
-    if (sameMonth && at.day == now.day) return std::string("Today at ") + hm;
-    if (sameMonth && at.day + 1 == now.day) return std::string("Yesterday at ") + hm;
+    std::snprintf(hm, sizeof(hm), "%02d:%02d", at.tm_hour, at.tm_min);
+    const bool sameMonth = (at.tm_year == now.tm_year && at.tm_mon == now.tm_mon);
+    if (sameMonth && at.tm_mday == now.tm_mday) return std::string("Today at ") + hm;
+    if (sameMonth && at.tm_mday + 1 == now.tm_mday) return std::string("Yesterday at ") + hm;
     char d[16];
-    std::snprintf(d, sizeof(d), "%02d/%02d/%04d", at.day, at.month, at.year);
+    std::snprintf(d, sizeof(d), "%02d/%02d/%04d", at.tm_mday, at.tm_mon + 1, at.tm_year + 1900);
     return d;
 }
 

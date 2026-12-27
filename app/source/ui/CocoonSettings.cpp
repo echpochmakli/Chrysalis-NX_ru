@@ -587,7 +587,10 @@ void CocoonApp::refreshSystemSettingsCache() {
     }
 
     // 4. Display & Audio
-    if (R_SUCCEEDED(lblIsAutoBrightnessControlEnabled(&flag))) s.autoBrightness = flag;
+    if (R_SUCCEEDED(lblInitialize())) {
+        if (R_SUCCEEDED(lblIsAutoBrightnessControlEnabled(&flag))) s.autoBrightness = flag;
+        lblExit();
+    }
     SetSysBacklightSettings bl{};
     if (R_SUCCEEDED(setsysGetBacklightSettings(&bl))) {
         s.burnInReduction = (bl.auto_brightness_flags & 1u) != 0;
@@ -1345,7 +1348,11 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::ProWired: {
             bool nv = !m_sysSet.usbFullKey;
             Result rc1 = setsysSetUsbFullKeyEnableFlag(nv);
-            Result rc2 = hidsysEnableUsbFullKeyController(nv);
+            Result rc2 = MAKERESULT(Module_Libnx, 1);
+            if (R_SUCCEEDED(hidsysInitialize())) {
+                rc2 = hidsysEnableUsbFullKeyController(nv);
+                hidsysExit();
+            }
             if (R_SUCCEEDED(rc1) || R_SUCCEEDED(rc2)) {
                 m_sysSet.usbFullKey = nv;
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
@@ -1454,7 +1461,11 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         }
         case SetId::AutoBright: {
             bool nv = !m_sysSet.autoBrightness;
-            Result rc = nv ? lblEnableAutoBrightnessControl() : lblDisableAutoBrightnessControl();
+            Result rc = MAKERESULT(Module_Libnx, 1);
+            if (R_SUCCEEDED(lblInitialize())) {
+                rc = nv ? lblEnableAutoBrightnessControl() : lblDisableAutoBrightnessControl();
+                lblExit();
+            }
             if (R_SUCCEEDED(rc)) {
                 m_sysSet.autoBrightness = nv;
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);

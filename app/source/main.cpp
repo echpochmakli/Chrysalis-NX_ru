@@ -1,4 +1,5 @@
 #include "core/AssetPath.hpp"
+#include "core/ClockWrap.hpp"
 #include "core/DisplayFit.hpp"
 #include "ui/CocoonApp.hpp"
 #include <nxui/Application.hpp>
@@ -143,9 +144,9 @@ size_t cocoonHeapSizeBytes() { return g_cocoonHeapSize; }
 extern "C" {
 
     static bool g_okNs = false, g_okAcc = false, g_okPdm = false, g_okPsm = false;
-    static bool g_okNifm = false, g_okTime = false, g_okLbl = false, g_okPl = false;
-    static bool g_okCapsa = false, g_okSetsys = false, g_okSet = false, g_okHidsys = false;
-    static bool g_okSpsm = false, g_okSock = false;
+    static bool g_okNifm = false, g_okPl = false;
+    static bool g_okCapsa = false, g_okSetsys = false;
+    static bool g_okSock = false;
 
     void __appInit(void) {
         if (R_FAILED(smInitialize())) diagAbortWithResult(MAKERESULT(Module_Libnx, 500));
@@ -153,26 +154,18 @@ extern "C" {
         if (R_FAILED(appletInitialize())) diagAbortWithResult(MAKERESULT(Module_Libnx, 502));
         hidInitialize();
 
-        Result timeRc = timeInitialize();
-        for (int a = 0; a < 3 && R_FAILED(timeRc); ++a) {
-            svcSleepThread(50'000'000ULL);
-            timeExit();
-            timeRc = timeInitialize();
-        }
-        g_okTime = R_SUCCEEDED(timeRc);
-        if (g_okTime) __libnx_init_time();
+        // Seed clock once and IMMEDIATELY close timeInitialize() (frees 5-6 global
+        // glue/time IPC sessions so sysmodule-heavy Switches never hit 2021-0003!).
+        // Also avoid pinning rare/unused services (set, hidsys, lbl, spsm).
+        cocoon::clock::seedFromLibnxOnce();
 
         g_okSetsys = R_SUCCEEDED(setsysInitialize());
-        g_okSet    = R_SUCCEEDED(setInitialize());
-        g_okHidsys = R_SUCCEEDED(hidsysInitialize());
         g_okPl     = R_SUCCEEDED(plInitialize(PlServiceType_User));
         g_okPsm    = R_SUCCEEDED(psmInitialize());
-        g_okLbl    = R_SUCCEEDED(lblInitialize());
         g_okAcc    = R_SUCCEEDED(accountInitialize(AccountServiceType_System));
         g_okPdm    = R_SUCCEEDED(pdmqryInitialize());
         g_okNifm   = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
         g_okCapsa  = R_SUCCEEDED(capsaInitialize());
-        g_okSpsm   = R_SUCCEEDED(spsmInitialize());
 
         // Mandatory in custom __appInit: populate hosversionGet() so ns/hid/vi/haze work!
         if (g_okSetsys) {
@@ -232,18 +225,13 @@ extern "C" {
         __nx_win_exit();
         if (g_okSock && !lingering) socketExit();
         if (g_okNs)     nsExit();
-        if (g_okSpsm)   spsmExit();
         if (g_okCapsa)  capsaExit();
         if (g_okNifm && !lingering) nifmExit();
         if (g_okPdm)    pdmqryExit();
         if (g_okAcc)    accountExit();
-        if (g_okLbl)    lblExit();
         if (g_okPsm)    psmExit();
         if (g_okPl)     plExit();
-        if (g_okHidsys) hidsysExit();
-        if (g_okSet)    setExit();
         if (g_okSetsys) setsysExit();
-        if (g_okTime)   timeExit();
         hidExit();
         appletExit();
         if (!lingering) {
@@ -270,12 +258,10 @@ int main(int argc, char** argv) {
     const bool okPdm    = R_SUCCEEDED(pdmqryInitialize());
     const bool okPsm    = R_SUCCEEDED(psmInitialize());
     const bool okNifm   = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
-    const bool okTime   = R_SUCCEEDED(timeInitialize());
-    const bool okLbl    = R_SUCCEEDED(lblInitialize());
+    cocoon::clock::seedFromLibnxOnce();
     const bool okPl     = R_SUCCEEDED(plInitialize(PlServiceType_User));
     const bool okCapsa  = R_SUCCEEDED(capsaInitialize());
     const bool okSetsys = R_SUCCEEDED(setsysInitialize());
-    const bool okHidsys = R_SUCCEEDED(hidsysInitialize());
     const bool okSpsm   = R_SUCCEEDED(spsmInitialize());
 #endif
 
@@ -301,12 +287,9 @@ int main(int argc, char** argv) {
 
 #ifndef COCOON_QLAUNCH
     if (okSpsm)   spsmExit();
-    if (okHidsys) hidsysExit();
     if (okSetsys) setsysExit();
     if (okCapsa)  capsaExit();
     if (okPl)     plExit();
-    if (okLbl)    lblExit();
-    if (okTime)   timeExit();
     if (okNifm && !lingering) nifmExit();
     if (okPsm)    psmExit();
     if (okPdm)    pdmqryExit();

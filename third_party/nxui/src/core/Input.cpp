@@ -194,7 +194,10 @@ void Input::initialize() {
     // system Npad policy and Horizontal hold so Change Grip/Order single Joy-Cons
     // show up as JoyLeft/JoyRight (issue #218). Tomas's #190 remap only runs then.
     hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
-    hidsysApplyNpadSystemCommonPolicy();
+    if (R_SUCCEEDED(hidsysInitialize())) {
+        hidsysApplyNpadSystemCommonPolicy();
+        hidsysExit();
+    }
     // Policy can narrow styles; keep Gc / SystemExt for HOME (#99).
     hidSetSupportedNpadStyleSet(kSupportedNpadStyles);
     hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);

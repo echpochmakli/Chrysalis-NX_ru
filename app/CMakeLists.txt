@@ -8,6 +8,11 @@ set(CMAKE_C_STANDARD 11)
 option(COCOON_QLAUNCH "Build as QLaunch LibraryApplet" OFF)
 
 set(DEVKITPRO "/opt/devkitpro" CACHE PATH "devkitPro root")
+set(SDL2_AUDOUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/sdl2-audout" CACHE PATH "SDL2 audout backend root")
+set(SDL2_AUDOUT_LIB "${SDL2_AUDOUT_DIR}/lib/libSDL2.a")
+if(NOT EXISTS "${SDL2_AUDOUT_LIB}")
+    message(FATAL_ERROR "Missing audout-backed SDL2 at ${SDL2_AUDOUT_LIB}. Run scripts/prepare_sdl2_audout.sh first.")
+endif()
 set(THIRD_PARTY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
 set(NXUI_ROOT        "${THIRD_PARTY_ROOT}/nxui")
 set(HAZE_ROOT        "${THIRD_PARTY_ROOT}/haze")
@@ -77,6 +82,7 @@ target_compile_definitions(nxui PUBLIC
 target_include_directories(nxui PUBLIC
     ${NXUI_ROOT}/include
     ${NXUI_ROOT}/include/nxui/third_party/stb
+    ${SDL2_AUDOUT_DIR}/include
     ${DEVKITPRO}/libnx/include
     ${DEVKITPRO}/portlibs/switch/include
 )
@@ -163,7 +169,7 @@ add_executable(ChrysalisNX ${CHRYSALIS_SOURCES})
 
 target_compile_definitions(ChrysalisNX PRIVATE
     __SWITCH__
-    COCOON_VERSION="1.2.1"
+    COCOON_VERSION="1.2.2"
     $<$<BOOL:${COCOON_QLAUNCH}>:COCOON_QLAUNCH=1>
 )
 
@@ -172,6 +178,7 @@ target_include_directories(ChrysalisNX PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
     ${DISCORD_STACK_ROOT}
     ${COMMON_INCLUDE}
+    ${SDL2_AUDOUT_DIR}/include
     ${DEVKITPRO}/libnx/include
     ${DEVKITPRO}/portlibs/switch/include
 )
@@ -214,7 +221,7 @@ target_link_libraries(ChrysalisNX PRIVATE
     freetype
     png16
     bz2
-    SDL2
+    ${SDL2_AUDOUT_LIB}
     expat
     zstd
     webp
@@ -260,7 +267,7 @@ else()
 
     add_custom_command(
         OUTPUT ${NACP_FILE}
-        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "1.2.1" ${NACP_FILE}
+        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "1.2.2" ${NACP_FILE}
         COMMENT "Generating ChrysalisNX.nacp"
     )
 

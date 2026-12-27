@@ -17,6 +17,21 @@ namespace fs = std::filesystem;
 namespace cocoon {
 
 namespace {
+struct SfxEntry { const char* primary; const char* altOverride; };
+constexpr SfxEntry kSfxMap[static_cast<int>(SoundId::Count)] = {
+    {"navigation.wav",     "move.wav"},      // Move
+    {"confirm.wav",        "select.wav"},    // Select
+    {"hide_modal.wav",     "back.wav"},      // Back
+    {"tab_transition.wav", "tab.wav"},       // Tab
+    {"activation.wav",     "folder.wav"},    // Folder
+    {"show_modal.wav",     "select.wav"},    // OpenModal
+    {"launch_game.wav",    "select.wav"},    // Launch
+    {"toggle_on.wav",      "select.wav"},    // ToggleOn
+    {"toggle_off.wav",     "back.wav"},      // ToggleOff
+    {"slider_up.wav",      "move.wav"},      // SliderUp
+    {"slider_down.wav",    "move.wav"},      // SliderDown
+};
+
 bool isAudioFile(const fs::path& p) {
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(),
@@ -52,7 +67,7 @@ bool readFilePosixCancellable(const std::string& path, size_t maxBytes,
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 64 || static_cast<size_t>(st.st_size) > maxBytes) {
+    if (::fstat(fd, &st) != 0 || st.st_size <= 16 || static_cast<size_t>(st.st_size) > maxBytes) {
         ::close(fd);
         return false;
     }
@@ -76,19 +91,128 @@ bool readFilePosixCancellable(const std::string& path, size_t maxBytes,
     ::close(fd);
     return true;
 }
-} // namespace
 
-bool AudioService::initialize() {
+bool openSdlMixerDevice() {
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
         return false;
     Mix_Init(MIX_INIT_MP3 | MIX_INIT_OGG | MIX_INIT_FLAC | MIX_INIT_OPUS);
-    if (Mix_OpenAudio(44100, AUDIO_S16SYS, 2, 2048) < 0) {
+    // 48000 Hz + 4096 samples matches Switch audout native rate & CardsNX buffer size!
+    if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 4096) < 0) {
         Mix_Quit();
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         return false;
     }
+    return true;
+}
+
+void readSfxBytesList(const std::string& overrideDir,
+                      const std::atomic<bool>& cancel,
+                      std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)>& out) {
+    const std::string customSfxDirs[4] = {
+        overrideDir,
+        Config::kSoundsDir,
+        "sdmc:/switch/CocoonNX/sounds",
+        "sdmc:/switch/SwitchU/sounds",
+    };
+    std::error_code ec;
+    for (int i = 0; i < static_cast<int>(SoundId::Count); ++i) {
+        if (cancel.load()) return;
+        out[i].clear();
+        bool loaded = false;
+        for (const std::string& dir : customSfxDirs) {
+            if (dir.empty()) continue;
+            fs::path c1 = fs::path(dir) / kSfxMap[i].primary;
+            fs::path c2 = fs::path(dir) / kSfxMap[i].altOverride;
+            ec.clear();
+            if (fs::is_regular_file(c1, ec) &&
+                readFilePosixCancellable(c1.string(), 4u * 1024u * 1024u, cancel, out[i])) {
+                loaded = true;
+                break;
+            }
+            ec.clear();
+            if (fs::is_regular_file(c2, ec) &&
+                readFilePosixCancellable(c2.string(), 4u * 1024u * 1024u, cancel, out[i])) {
+                loaded = true;
+                break;
+            }
+        }
+        if (!loaded && !cancel.load()) {
+            const std::string defPath = assetPath(std::string("sounds/") + kSfxMap[i].primary);
+            readFilePosixCancellable(defPath, 4u * 1024u * 1024u, cancel, out[i]);
+        }
+    }
+}
+
+void collectPlaylist(const std::string& themeBgmPath, std::vector<std::string>& out) {
+    out.clear();
+    if (!themeBgmPath.empty()) {
+        out.push_back(themeBgmPath);
+    }
+    scanMusicDir(Config::kMusicDir, out);
+    scanMusicDir("sdmc:/switch/CocoonNX/music", out);
+    scanMusicDir("sdmc:/switch/SwitchU/music", out);
+    scanMusicDir("sdmc:/config/SwitchU/music", out);
+}
+} // namespace
+
+void AudioService::startAsync() {
+    if (m_ready || m_openStarted) return;
+    m_openStarted = true;
+    m_openDone.store(false);
+    m_openCancel.store(false);
+    m_openDeviceOk = false;
+
+    std::string sfxDir = m_pendingSfxDir;
+    std::string bgmPath = m_pendingBgmPath;
+    m_themeDirtyWhileOpening = false;
+
+    m_openThread = std::thread([this, sfxDir, bgmPath]() {
+        moveToWorkerCores();
+        if (m_openCancel.load()) {
+            m_openDone.store(true);
+            return;
+        }
+        const bool ok = openSdlMixerDevice();
+        std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> sfxBytes;
+        std::vector<std::string> playlist;
+        if (ok && !m_openCancel.load()) {
+            readSfxBytesList(sfxDir, m_openCancel, sfxBytes);
+            if (!m_openCancel.load()) {
+                collectPlaylist(bgmPath, playlist);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_openMutex);
+            m_openDeviceOk = ok;
+            m_preloadedSfx = std::move(sfxBytes);
+            m_preloadedPlaylist = std::move(playlist);
+        }
+        m_openDone.store(true);
+    });
+}
+
+bool AudioService::finishOpenOnMainThread() {
+    if (m_ready) return true;
+    if (!m_openStarted || !m_openDone.load()) return false;
+    if (m_openThread.joinable()) m_openThread.join();
+
+    bool ok = false;
+    std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> sfxBytes;
+    std::vector<std::string> playlist;
+    {
+        std::lock_guard<std::mutex> lk(m_openMutex);
+        ok = m_openDeviceOk;
+        sfxBytes = std::move(m_preloadedSfx);
+        playlist = std::move(m_preloadedPlaylist);
+    }
+
+    if (!ok) {
+        m_openStarted = false;
+        return false;
+    }
+
     Mix_AllocateChannels(12);
-    int freq = 44100, chans = 2;
+    int freq = 48000, chans = 2;
     Uint16 fmt = 0;
     Mix_QuerySpec(&freq, &fmt, &chans);
     if (fmt == AUDIO_S16SYS && chans == 2) {
@@ -100,12 +224,76 @@ bool AudioService::initialize() {
                                       static_cast<std::size_t>(len) / (sizeof(std::int16_t) * 2));
         }, this);
     }
+
     m_ready = true;
+
+    if (m_themeDirtyWhileOpening) {
+        m_themeDirtyWhileOpening = false;
+        loadSfxSet(m_pendingSfxDir);
+        buildPlaylist(m_pendingBgmPath);
+    } else {
+        for (int i = 0; i < static_cast<int>(SoundId::Count); ++i) {
+            if (!sfxBytes[i].empty()) {
+                SDL_RWops* rw = SDL_RWFromConstMem(sfxBytes[i].data(), static_cast<int>(sfxBytes[i].size()));
+                if (rw) m_sfx[i] = Mix_LoadWAV_RW(rw, 1);
+            }
+        }
+        m_playlist = std::move(playlist);
+        m_trackIdx = 0;
+    }
+
+    Mix_Volume(-1, static_cast<int>(m_sfxVol * MIX_MAX_VOLUME));
+    Mix_VolumeMusic(static_cast<int>(m_bgmVol * MIX_MAX_VOLUME));
+    switube::native::pcm::setVolume(m_bgmVol <= 0.001f ? 0.0f : std::clamp(m_bgmVol * 1.45f, 0.05f, 1.0f));
+
+    if (m_sleeping.load()) {
+        Mix_Pause(-1);
+        SDL_PauseAudio(1);
+    } else {
+        playCurrentTrack(true);
+    }
     return true;
 }
 
+bool AudioService::ensureReadyNow() {
+    if (m_ready) return true;
+    if (!m_openStarted) {
+        startAsync();
+    }
+    if (m_openThread.joinable()) {
+        m_openThread.join();
+    }
+    return finishOpenOnMainThread();
+}
+
+bool AudioService::initialize() {
+    return ensureReadyNow();
+}
+
 void AudioService::shutdown() {
-    if (!m_ready) return;
+    m_openCancel.store(true);
+    if (m_openThread.joinable()) m_openThread.join();
+
+    if (!m_ready) {
+        // Handle edge case where async thread opened SDL audio right before shutdown()
+        bool openedByWorker = false;
+        {
+            std::lock_guard<std::mutex> lk(m_openMutex);
+            openedByWorker = m_openDeviceOk;
+            m_openDeviceOk = false;
+            for (auto& v : m_preloadedSfx) { v.clear(); v.shrink_to_fit(); }
+            m_preloadedPlaylist.clear();
+        }
+        if (openedByWorker) {
+            Mix_CloseAudio();
+            Mix_Quit();
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        }
+        m_openStarted = false;
+        m_openDone.store(false);
+        return;
+    }
+
     m_bgmLoadCancel.store(true);
     if (m_bgmLoader.joinable()) m_bgmLoader.join();
     Mix_SetPostMix(nullptr, nullptr);
@@ -128,27 +316,15 @@ void AudioService::shutdown() {
     Mix_Quit();
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
     m_ready = false;
+    m_openStarted = false;
+    m_openDone.store(false);
+    m_openDeviceOk = false;
 }
 
 void AudioService::loadSfxSet(const std::string& overrideDir) {
     if (!m_ready) return;
     // Halt all mixer channels BEFORE freeing any Mix_Chunk to avoid audio-thread UAF!
     Mix_HaltChannel(-1);
-
-    struct SfxEntry { const char* primary; const char* altOverride; };
-    static constexpr SfxEntry kMap[static_cast<int>(SoundId::Count)] = {
-        {"navigation.wav",     "move.wav"},      // Move
-        {"confirm.wav",        "select.wav"},    // Select
-        {"hide_modal.wav",     "back.wav"},      // Back
-        {"tab_transition.wav", "tab.wav"},       // Tab
-        {"activation.wav",     "folder.wav"},    // Folder
-        {"show_modal.wav",     "select.wav"},    // OpenModal
-        {"launch_game.wav",    "select.wav"},    // Launch
-        {"toggle_on.wav",      "select.wav"},    // ToggleOn
-        {"toggle_off.wav",     "back.wav"},      // ToggleOff
-        {"slider_up.wav",      "move.wav"},      // SliderUp
-        {"slider_down.wav",    "move.wav"},      // SliderDown
-    };
 
     const std::string customSfxDirs[4] = {
         overrideDir,
@@ -162,8 +338,8 @@ void AudioService::loadSfxSet(const std::string& overrideDir) {
         if (m_sfx[i]) { Mix_FreeChunk(m_sfx[i]); m_sfx[i] = nullptr; }
         for (const std::string& dir : customSfxDirs) {
             if (dir.empty()) continue;
-            fs::path c1 = fs::path(dir) / kMap[i].primary;
-            fs::path c2 = fs::path(dir) / kMap[i].altOverride;
+            fs::path c1 = fs::path(dir) / kSfxMap[i].primary;
+            fs::path c2 = fs::path(dir) / kSfxMap[i].altOverride;
             ec.clear();
             if (fs::is_regular_file(c1, ec)) {
                 m_sfx[i] = Mix_LoadWAV(c1.string().c_str());
@@ -176,22 +352,14 @@ void AudioService::loadSfxSet(const std::string& overrideDir) {
             }
         }
         if (!m_sfx[i]) {
-            const std::string defPath = assetPath(std::string("sounds/") + kMap[i].primary);
+            const std::string defPath = assetPath(std::string("sounds/") + kSfxMap[i].primary);
             m_sfx[i] = Mix_LoadWAV(defPath.c_str());
         }
     }
 }
 
 void AudioService::buildPlaylist(const std::string& themeBgmPath) {
-    m_playlist.clear();
-    if (!themeBgmPath.empty()) {
-        m_playlist.push_back(themeBgmPath);
-    }
-    // User-supplied BGM on SD card (supports ChrysalisNX, legacy CocoonNX, and SwitchU music folders!)
-    scanMusicDir(Config::kMusicDir, m_playlist);
-    scanMusicDir("sdmc:/switch/CocoonNX/music", m_playlist);
-    scanMusicDir("sdmc:/switch/SwitchU/music", m_playlist);
-    scanMusicDir("sdmc:/config/SwitchU/music", m_playlist);
+    collectPlaylist(themeBgmPath, m_playlist);
     m_trackIdx = 0;
 }
 
@@ -245,13 +413,24 @@ void AudioService::playCurrentTrack(bool fadeIn) {
 }
 
 void AudioService::reloadThemeAudio(const std::string& sfxDir, const std::string& bgmPath) {
+    m_pendingSfxDir = sfxDir;
+    m_pendingBgmPath = bgmPath;
+    if (!m_ready) {
+        if (m_openStarted) m_themeDirtyWhileOpening = true;
+        return;
+    }
     loadSfxSet(sfxDir);
     buildPlaylist(bgmPath);
     playCurrentTrack(true);
 }
 
 void AudioService::update() {
-    if (!m_ready) return;
+    if (!m_ready) {
+        if (m_openStarted && m_openDone.load()) {
+            finishOpenOnMainThread();
+        }
+        return;
+    }
 
     // Pick up completed background BGM file read on UI thread
     bool ready = false;

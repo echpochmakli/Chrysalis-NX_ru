@@ -60,6 +60,8 @@ bool playlistHasTrack(const YtSavedPlaylist& pl, const std::string& trackId) {
 } // namespace
 
 void CocoonApp::openMusicOverlay() {
+    m_audioStartTriggered = true;
+    m_audio.ensureReadyNow();
     m_musicOpen = true;
     m_musicTab = 0;
     m_musicOpenPlaylist = -1;

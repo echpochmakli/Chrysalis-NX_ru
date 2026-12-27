@@ -1,6 +1,8 @@
 #pragma once
 #include <SDL2/SDL_mixer.h>
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -26,9 +28,17 @@ enum class SoundId : int {
 class AudioService {
 public:
     ~AudioService() { shutdown(); }
+
+    // Synchronous open (still supported for direct callers / ensureReadyNow)
     bool initialize();
+    // CardsNX-style async open on a worker core so startup & wake never stall
+    void startAsync();
+    // Blocks only if needed so VideoPlayer / YouTube Music always have mixer live
+    bool ensureReadyNow();
+    bool isReady() const { return m_ready; }
+
     void shutdown();
-    void update(); // Auto-advances BGM playlist when a track finishes
+    void update(); // Completes async open & auto-advances BGM playlist
 
     void reloadThemeAudio(const std::string& sfxDir, const std::string& bgmPath);
     void setVolumes(bool sfxOn, float sfxVol, bool bgmOn, float bgmVol);
@@ -41,11 +51,25 @@ public:
     std::string currentTrackName() const;
 
 private:
+    bool finishOpenOnMainThread();
     void loadSfxSet(const std::string& overrideDir);
     void buildPlaylist(const std::string& themeBgmPath);
     void playCurrentTrack(bool fadeIn);
 
     bool m_ready = false;
+    bool m_openStarted = false;
+    std::atomic<bool> m_openDone{false};
+    std::atomic<bool> m_openCancel{false};
+    bool m_openDeviceOk = false;
+    std::thread m_openThread;
+    std::mutex m_openMutex;
+    std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> m_preloadedSfx;
+    std::vector<std::string> m_preloadedPlaylist;
+
+    std::string m_pendingSfxDir;
+    std::string m_pendingBgmPath;
+    bool m_themeDirtyWhileOpening = false;
+
     bool m_sfxEnabled = true;
     bool m_bgmEnabled = true;
     bool m_externalMusic = false;

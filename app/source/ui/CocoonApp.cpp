@@ -108,7 +108,8 @@ bool CocoonApp::onCreate() {
         }
     }
 
-    m_audio.initialize();
+    // CardsNX pattern: defer SDL2 audout opening until after first frames & unlock
+    // (zero startup/wake audio hitch, zero audio device open if resuming straight from Lock Screen!)
     if (m_safeModeRecovery) {
         m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, false, 0.f);
     } else {
@@ -1227,6 +1228,12 @@ void CocoonApp::onUpdate(float dt) {
         updateAutoDayNightTheme();
     }
 
+    // CardsNX pattern: open audout audio asynchronously after first frames settle
+    // (and wait until Lock Screen is dismissed so wake -> [X] resume stays instant!)
+    if (!m_audioStartTriggered && !m_sleeping && !m_lockScreenOpen && m_time >= 0.75f) {
+        m_audioStartTriggered = true;
+        m_audio.startAsync();
+    }
     m_ytMusic.update();
     m_audio.setExternalMusicActive(m_ytMusic.isActive() || m_picnicVideoOpen);
     m_audio.update();
@@ -2249,6 +2256,8 @@ void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
         AlbumShot cur{};
         if (!m_album.getShot(m_picnicIndex, cur)) return;
         if (cur.isVideo) {
+            m_audioStartTriggered = true;
+            m_audio.ensureReadyNow();
             closePicnicVideo();
             const auto ytNow = m_ytMusic.nowPlayingSummary();
             if (ytNow.playing && !ytNow.paused) {

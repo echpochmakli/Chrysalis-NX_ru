@@ -25,9 +25,15 @@ jobs:
           path: third_party/Atmosphere-libs/libstratosphere/lib
           key: stratosphere-${{ hashFiles('.gitmodules') }}
 
+      - name: Cache SDL2 audout backend
+        uses: actions/cache@v4
+        with:
+          path: build/sdl2-audout
+          key: sdl2-audout-${{ hashFiles('scripts/prepare_sdl2_audout.sh') }}
+
       - name: Build all Chrysalis-NX Switch binaries
         run: |
-          chmod +x build.sh scripts/package_release.sh
+          chmod +x build.sh scripts/package_release.sh scripts/prepare_sdl2_audout.sh
           ./build.sh
 
       - name: Package drop-in SD release ZIP

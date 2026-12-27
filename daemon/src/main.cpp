@@ -508,11 +508,15 @@ static constexpr uint64_t kControlCacheCoalesceNs = 600'000'000ULL;
 
 static daemon::SystemActionQueue g_actionQueue;
 static smi::OperationOutcome g_lastOperationFailure{};
+static std::atomic<bool> g_sleepInProgress{false};
+static bool g_systemHasForeground = true; // updated by AE messages 1 (FG) / 2 (BG)
 static bool g_foregroundAppletActive = false;
 static bool g_pendingForegroundAppletHome = false;
 static bool g_pendingHomeMenuLaunch = false;
 static const char* g_pendingHomeMenuSource = nullptr;
 static uint64_t g_pendingHomeMenuStartedAt = 0;
+static uint64_t g_pendingHomeMenuRetryAt = 0;
+static constexpr uint64_t kHomeMenuRetryNs = 2'000'000'000ULL;
 // MainMenu for HOME; LockScreen when waking with Lock enabled + suspended game.
 static smi::MenuStartMode g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
 // Non-zero when mode is LockScreen (menu startLocked belt).
@@ -520,11 +524,18 @@ static uint8_t g_pendingHomeMenuLockWake = 0;
 static uint8_t g_lastBatteryPercent = 0xFF;
 static PsmChargerType g_lastChargerType = (PsmChargerType)0xFF;
 
+static void clearPendingHomeMenuLaunch() {
+    g_pendingHomeMenuLaunch = false;
+    g_pendingHomeMenuSource = nullptr;
+    g_pendingHomeMenuStartedAt = 0;
+    g_pendingHomeMenuRetryAt = 0;
+    g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
+    g_pendingHomeMenuLockWake = 0;
+}
+
 static bool shouldDeferViewPolling() {
-    // Hold off views/catalog while a HOME handoff is in flight — once the game
-    // yields FG, shouldDefer would otherwise go false and a ~1.6s rebuild can
-    // starve ChangeIntoForeground (AUDIT-SWITCHU-PERF #1).
-    if (g_pendingHomeMenuLaunch)
+    // Hold off views/catalog while asleep or while a HOME handoff is in flight.
+    if (g_sleepInProgress.load() || g_pendingHomeMenuLaunch)
         return true;
     // Never stall the daemon main thread while SwitchU menu is still booting
     // (delays MenuReady and stretches return/leave-splash on large libraries).
@@ -1863,18 +1874,17 @@ static void requestParentalLock(const char* source) {
     switchu::FileLog::log("[pctl] parental lock from %s (already=%d game_fg=1)",
                           source ? source : "?", already ? 1 : 0);
 
-    if (!takeForegroundFromRunningApp(source ? source : "pctl"))
-        appletRequestToGetForeground();
     g_pendingHomeMenuLaunch = true;
     g_pendingHomeMenuSource = source ? source : "pctl";
     g_pendingHomeMenuStartedAt = armGetSystemTick();
+    g_pendingHomeMenuRetryAt = 0;
     g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
     g_pendingHomeMenuLockWake = 1;
     armCatalogHold(kCatalogHoldAfterHomeNs);
 }
 
 static void honorPlayTimerTick() {
-    if (g_powerSequenceStarted.load())
+    if (g_powerSequenceStarted.load() || g_sleepInProgress.load())
         return;
 
     const uint64_t now = armGetSystemTick();
@@ -1908,21 +1918,21 @@ static void stopEventManager();
 static void handleGeneralChannel();
 
 static Result launchPendingHomeMenu() {
-    if (!g_pendingHomeMenuLaunch)
+    if (!g_pendingHomeMenuLaunch || !g_systemHasForeground || g_sleepInProgress.load()
+        || g_foregroundAppletActive || daemon::menu_la::hasHolder())
         return 0;
+
+    daemon::app::onHomeSuspend();
+    const Result stopRc = switchu::pctl_honor::stopPlayTimer();
+    if (R_FAILED(stopRc))
+        switchu::FileLog::log("[home] pctl StopPlayTimer rc=0x%X", stopRc);
 
     const char* source = g_pendingHomeMenuSource ? g_pendingHomeMenuSource : "home";
     const uint64_t startedAt = g_pendingHomeMenuStartedAt;
     const smi::MenuStartMode mode = g_pendingHomeMenuMode;
     const uint8_t lockWakeKind = g_pendingHomeMenuLockWake;
-    g_pendingHomeMenuLaunch = false;
-    g_pendingHomeMenuSource = nullptr;
-    g_pendingHomeMenuStartedAt = 0;
-    g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
-    g_pendingHomeMenuLockWake = 0;
+    clearPendingHomeMenuLaunch();
 
-    // Restore pre-#161 HOME behaviour: suspended homebrew/forwarders stay
-    // suspended and can be resumed instead of being force-closed on HOME.
     if (mode == smi::MenuStartMode::LockScreen)
         g_nextStatusLockWake.store(lockWakeKind != 0 ? lockWakeKind : 1);
     const auto status = buildSystemStatus();
@@ -1931,8 +1941,6 @@ static Result launchPendingHomeMenu() {
         source, static_cast<unsigned>(mode), static_cast<unsigned>(status.lock_wake),
         status.app_running ? 1 : 0, status.suspended_app_id);
     // Give VI a beat after the app loses foreground before Album creates a layer.
-    // Keep the happy path snappy; gfx-fail recovery uses a longer settle instead.
-    // LockScreen: short settle so the game layer is gone before first cover paint.
     const uint64_t settleNs = (mode == smi::MenuStartMode::LockScreen)
         ? 80'000'000ULL
         : ((status.suspended_app_id != 0)
@@ -1950,6 +1958,14 @@ static Result launchPendingHomeMenu() {
     const uint64_t launchStartedAt = armGetSystemTick();
     const Result rc = daemon::menu_la::launch(mode, status);
     const uint64_t launchDoneAt = armGetSystemTick();
+    if (R_FAILED(rc)) {
+        g_pendingHomeMenuLaunch = true;
+        g_pendingHomeMenuMode = mode;
+        g_pendingHomeMenuSource = source;
+        g_pendingHomeMenuStartedAt = startedAt;
+        g_pendingHomeMenuLockWake = lockWakeKind;
+        g_pendingHomeMenuRetryAt = armGetSystemTick() + armNsToTicks(kHomeMenuRetryNs);
+    }
     switchu::FileLog::log(
         "[%s] HOME menu launch mode=%u rc=0x%X foreground_wait=%lums launch=%lums total=%lums",
         source, static_cast<unsigned>(mode), rc,
@@ -1963,25 +1979,22 @@ static Result launchPendingHomeMenu() {
 }
 
 // The foreground handoff waited past kHomeForegroundHandoffDeadlineNs with no
-// ChangeIntoForeground: open the menu now (or drop the request if one is up).
+// ChangeIntoForeground: force-complete only if not asleep or already active.
 static void expirePendingHomeHandoff(const char* source) {
-    if (!g_pendingHomeMenuLaunch)
+    if (!g_pendingHomeMenuLaunch || g_sleepInProgress.load())
         return;
     const uint64_t waitedMs =
         armTicksToNs(armGetSystemTick() - g_pendingHomeMenuStartedAt) / 1'000'000ULL;
     if (daemon::menu_la::isActive()) {
         switchu::FileLog::log("[%s] HOME handoff expired after %lums; menu already active",
                               source, static_cast<unsigned long>(waitedMs));
-        g_pendingHomeMenuLaunch = false;
-        g_pendingHomeMenuSource = nullptr;
-        g_pendingHomeMenuStartedAt = 0;
-        g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
-        g_pendingHomeMenuLockWake = 0;
+        clearPendingHomeMenuLaunch();
         return;
     }
     switchu::FileLog::log("[%s] HOME: no ChangeIntoForeground after %lums; launching mode=%u",
                           source, static_cast<unsigned long>(waitedMs),
                           static_cast<unsigned>(g_pendingHomeMenuMode));
+    g_systemHasForeground = true;
     launchPendingHomeMenu();
 }
 
@@ -2303,73 +2316,59 @@ static std::atomic<bool> g_lockScreenEnabled{false};
 static std::atomic<uint8_t> g_powerButtonAction{0};
 
 static void startSleepSequence(const char* source) {
+    if (g_sleepInProgress.exchange(true))
+        return;
+
     switchu::FileLog::logCommit(
         "[power] sleep requested source=%s menuActive=%d pending=%d mode=%u",
         source, daemon::menu_la::isActive() ? 1 : 0,
         g_pendingHomeMenuLaunch ? 1 : 0,
         static_cast<unsigned>(g_pendingHomeMenuMode));
-    // Preserve the final state even if the sleep ends in a forced power loss.
-    switchu::commitSdCard("sleep");
-    // If menu is already active on HOME, give it a brief 400ms window to pause
-    // audio/MTP/Discord and commit state. If sleeping directly from a game (no
-    // menu active), sleep after 50ms without launching a new menu process.
-    const u64 handoffNs = daemon::menu_la::isActive() ? 400'000'000ULL : 50'000'000ULL;
-    const u64 deadline = armGetSystemTick() + armNsToTicks(handoffNs);
-    bool sleepNotified = false;
-    auto notifySleepIfMenuUp = [&]() {
-        if (sleepNotified || !daemon::menu_la::isActive())
-            return;
-        pushNotification(smi::MenuMessage::SleepSequence);
-        sleepNotified = true;
-        switchu::FileLog::log("[power] SleepSequence pushed (menu active)");
-    };
-    notifySleepIfMenuUp();
-    while (armGetSystemTick() < deadline) {
-        handleGeneralChannel();
-        u32 msg = 0;
-        while (R_SUCCEEDED(appletGetMessage(&msg))) {
-            if (msg == AppletMessage_OperationModeChanged
-                || msg == AppletMessage_PerformanceModeChanged
-                || msg == AppletMessage_FocusStateChanged) {
-                appletProcessMessage(msg);
-            }
-            if (msg == 1) {
-                switchu::FileLog::log("[ae] handoff ChangeIntoForeground");
-                launchPendingHomeMenu();
-                notifySleepIfMenuUp();
-            } else if (msg == 22 || msg == 29 || msg == 32) {
-                switchu::FileLog::log("[ae] handoff: ignore nested sleep msg=%u", msg);
-            } else if (msg == 26) {
-                switchu::FileLog::log("[ae] handoff: ignore wake msg during sleep prep");
-            }
-            // Other AE messages wait until after sleep — avoid re-entering sleep.
-        }
-        if (g_pendingHomeMenuLaunch
-            && armTicksToNs(armGetSystemTick() - g_pendingHomeMenuStartedAt)
-                >= kHomeForegroundHandoffDeadlineNs) {
-            expirePendingHomeHandoff(source);
-            notifySleepIfMenuUp();
-        }
-        notifySleepIfMenuUp();
-        svcSleepThread(5'000'000ULL);
+
+    if (g_pendingHomeMenuLaunch) {
+        switchu::FileLog::log("[power] clearing pending HOME foreground handoff before sleep");
+        clearPendingHomeMenuLaunch();
     }
-    if (!sleepNotified)
+
+    // Preserve final SD state before Horizon suspends the SoC.
+    switchu::commitSdCard("sleep");
+
+    // Exact CardsNX sleep sequence:
+    // - If HOME menu is currently active, notify SleepSequence and give a short
+    //   150ms settle so it pauses audio/MTP/Discord cleanly (NEVER launch a new
+    //   menu or yank foreground from a game during sleep entry!).
+    // - Invalidate the AM transition layer when Lock Screen is enabled so wake
+    //   doesn't flash stale game/menu frames.
+    if (daemon::menu_la::isActive()) {
         pushNotification(smi::MenuMessage::SleepSequence);
-    appletStartSleepSequence(true);
+        svcSleepThread(150'000'000ULL);
+    }
+    if (g_lockScreenEnabled.load() || g_parentalLockActive.load()) {
+        appletInvalidateTransitionLayer();
+    }
+
+    const Result rc = appletStartSleepSequence(true);
+    switchu::FileLog::log("[power] StartSleepSequence rc=0x%X", rc);
+    if (R_FAILED(rc)) {
+        g_sleepInProgress.store(false);
+        if (daemon::menu_la::isActive()) {
+            pushNotification(smi::MenuMessage::WakeUp);
+        }
+    }
 }
 
 static void startPowerSequence(const char* source, smi::SystemMessage action) {
     cancelViewPolling(source);
-    takeForegroundFromRunningApp(source);
 
-    // Sleep keeps the filesystem mounted and the daemon alive. Stopping its
-    // workers here would leave notifications and metadata caching disabled
-    // after wake, which is an unsafe side effect of the fork implementation.
+    // Sleep keeps the filesystem mounted, the running game intact, and the
+    // daemon alive (CardsNX pattern: enter startSleepSequence BEFORE touching
+    // foreground ownership!).
     if (action == smi::SystemMessage::EnterSleep) {
         startSleepSequence(source);
         return;
     }
 
+    takeForegroundFromRunningApp(source);
     g_powerSequenceStarted.store(true);
 
     // The menu committed its writers before sending this command. The daemon
@@ -2407,39 +2406,37 @@ static void openMenuFromHome(const char* source) {
     logHomeState(source, "request");
     cancelViewPolling("home");
 
+    if (g_sleepInProgress.load())
+        return;
+
     if (g_pendingHomeMenuLaunch) {
         if (armTicksToNs(homeStartedAt - g_pendingHomeMenuStartedAt)
                 >= kHomeForegroundHandoffDeadlineNs) {
             expirePendingHomeHandoff(source);
             return;
         }
-        // Ask again: a lost or pre-empted request must not leave HOME dead.
-        const Result fgRc = appletRequestToGetForeground();
-        switchu::FileLog::log("[%s] HOME repeat while handoff pending: RequestToGetForeground rc=0x%X",
-                              source, fgRc);
+        // Reset retry timer so mainLoop asks AM cleanly if still waiting.
+        g_pendingHomeMenuRetryAt = 0;
+        switchu::FileLog::log("[%s] HOME ignored: foreground handoff already pending", source);
         return;
     }
 
-    if (daemon::app::isRunning() && daemon::app::hasForeground()) {
-        if (!takeForegroundFromRunningApp(source)) {
-            switchu::FileLog::log("[%s] HOME aborted: foreground request failed", source);
-            return;
-        }
-
-        // appletRequestToGetForeground() only queues the ownership transfer.
-        // Creating an AllForeground library applet before AE confirms message 1
-        // races qlaunch's own foreground transition and can crash the daemon.
+    // CardsNX unified foreground handoff: whenever no menu/applet holds the screen,
+    // queue g_pendingHomeMenuLaunch and let mainLoop confirm ChangeIntoForeground
+    // before launching the AllForeground menu applet.
+    if (!daemon::menu_la::hasHolder() && !g_foregroundAppletActive) {
+        g_menuGfxRelaunchTries = 0;
+        g_menuGfxRelaunchPending = false;
+        g_menuRelaunchCooldown = 0;
         g_pendingHomeMenuLaunch = true;
         g_pendingHomeMenuSource = source;
         g_pendingHomeMenuStartedAt = homeStartedAt;
+        g_pendingHomeMenuRetryAt = 0;
         g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
         g_pendingHomeMenuLockWake = 0;
-        // Defer catalog rebuild until after the menu is up (PERF audit #1).
         armCatalogHold(kCatalogHoldAfterHomeNs);
-        switchu::FileLog::log(
-            "[%s] HOME waiting for ChangeIntoForeground tick_ms=%lu catalog_hold_ms=%lu",
-            source, tickMsNow(),
-            static_cast<unsigned long>(kCatalogHoldAfterHomeNs / 1'000'000ULL));
+        switchu::FileLog::log("[%s] HOME queued foreground handoff (sysFg=%d)",
+                              source, g_systemHasForeground ? 1 : 0);
         return;
     }
 
@@ -2449,17 +2446,6 @@ static void openMenuFromHome(const char* source) {
     } else if (g_foregroundAppletActive) {
         switchu::FileLog::log("[%s] HOME requested while foreground applet active", source);
         g_pendingForegroundAppletHome = true;
-    } else {
-        // Fresh HOME press: clear soft-recovery stop so the user can retry
-        // after a died-before-ready / hung-watchdog halt.
-        g_menuGfxRelaunchTries = 0;
-        g_menuGfxRelaunchPending = false;
-        g_menuRelaunchCooldown = 0;
-        switchu::FileLog::log("[%s] HOME no app/menu active; launching MainMenu", source);
-        Result menuRc = daemon::menu_la::launch(smi::MenuStartMode::MainMenu, buildSystemStatus());
-        switchu::FileLog::log("[%s] HOME MainMenu launch rc=0x%X", source, menuRc);
-        if (R_SUCCEEDED(menuRc))
-            armCatalogHold(kCatalogHoldAfterMenuLaunchNs);
     }
 }
 
@@ -2669,11 +2655,70 @@ static void handleGeneralChannel() {
     }
 }
 
-static void handleAppletMessages() {
+static void finishSleepSequence() {
+    g_sleepInProgress.exchange(false);
+    switchu::FileLog::log("[power] wake (menuActive=%d appRunning=%d fgApplet=%d lock=%d)",
+                          daemon::menu_la::isActive() ? 1 : 0,
+                          daemon::app::isRunning() ? 1 : 0,
+                          g_foregroundAppletActive ? 1 : 0,
+                          (g_lockScreenEnabled.load() || g_parentalLockActive.load()) ? 1 : 0);
+    g_batteryRefreshPending.store(true);
+
+    const bool lockEnabled = g_lockScreenEnabled.load() || g_parentalLockActive.load();
+    if (g_foregroundAppletActive && !lockEnabled)
+        return;
+
+    if (lockEnabled)
+        appletInvalidateTransitionLayer();
+
+    // Exact CardsNX wakeTarget routing:
+    // 1. Existing active menu -> push WakeUp + OperationModeChanged + keep FG.
+    if (daemon::menu_la::isActive()) {
+        pushNotification(smi::MenuMessage::WakeUp);
+        const auto mode = static_cast<uint32_t>(appletGetOperationMode());
+        pushNotification(smi::MenuMessage::OperationModeChanged, 0, mode);
+        appletRequestToGetForeground();
+        return;
+    }
+
+    // 2. Lock Screen / Parental lock active -> defer to mainLoop foreground handoff
+    //    (NEVER call appletRequestToGetForeground synchronously inside AE msg=26!).
+    if (lockEnabled) {
+        g_pendingHomeMenuLaunch = true;
+        g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
+        g_pendingHomeMenuLockWake = 1;
+        g_pendingHomeMenuSource = "wake-lock";
+        g_pendingHomeMenuStartedAt = armGetSystemTick();
+        g_pendingHomeMenuRetryAt = 0;
+        armCatalogHold(kCatalogHoldAfterHomeNs);
+        if (g_foregroundAppletActive) {
+            g_pendingForegroundAppletHome = true;
+        }
+        return;
+    }
+
+    if (g_pendingHomeMenuLaunch) {
+        g_pendingHomeMenuRetryAt = 0;
+        return;
+    }
+
+    // 3. Running game with lock screen off -> resume game directly.
+    if (daemon::app::isRunning()) {
+        if (daemon::app::hasForeground() || R_SUCCEEDED(daemon::app::resume())) {
+            g_systemHasForeground = false;
+            return;
+        }
+    }
+
+    // 4. Otherwise open HOME menu cleanly via foreground handoff.
+    openMenuFromHome("wake");
+}
+
+static bool handleAppletMessages() {
     u32 msg = 0;
     Result rc = appletGetMessage(&msg);
     if (R_FAILED(rc))
-        return;
+        return false;
 
     switchu::FileLog::log("[ae] msg=%u", msg);
 
@@ -2687,6 +2732,9 @@ static void handleAppletMessages() {
 
     switch (msg) {
         case 1:
+        if (!g_systemHasForeground)
+            g_pendingHomeMenuRetryAt = 0;
+        g_systemHasForeground = true;
         if (g_pendingHomeMenuLaunch && g_pendingHomeMenuStartedAt != 0) {
             switchu::FileLog::log(
                 "[ae] -> ChangeIntoForeground pending_wait_ms=%lu tick_ms=%lu",
@@ -2694,91 +2742,33 @@ static void handleAppletMessages() {
         } else {
             switchu::FileLog::log("[ae] -> ChangeIntoForeground tick_ms=%lu", tickMsNow());
         }
-        launchPendingHomeMenu();
         break;
 
         case 2:
         // AppletMessage_ChangeIntoBackground: another foreground participant is
-        // taking over. The menu no longer stays alive in a hidden suspended
-        // state, so there is no extra holder to clean up here.
+        // taking over.
+        g_systemHasForeground = false;
         switchu::FileLog::log("[ae] -> ChangeIntoBackground");
         break;
 
         case 20:
-        openMenuFromHome("ae");
+        if (g_sleepInProgress.load())
+            finishSleepSequence();
+        else
+            openMenuFromHome("ae");
         break;
 
         case 22:
+        case 27: // thermal sleep request
+        case 28: // low battery sleep request
         case 29:
         case 32:
         switchu::FileLog::log("[ae] -> Sleep (msg=%u)", msg);
-        if (g_pendingHomeMenuLaunch) {
-            // A HOME still waiting for the foreground must not survive sleep:
-            // after wake the app resumes and a fresh HOME press starts over.
-            switchu::FileLog::log("[ae] clearing pending HOME foreground handoff: sleep");
-            g_pendingHomeMenuLaunch = false;
-            g_pendingHomeMenuSource = nullptr;
-            g_pendingHomeMenuStartedAt = 0;
-            g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
-            g_pendingHomeMenuLockWake = 0;
-        }
-        // Do NOT spawn a fresh heavy menu process right before sleep while a
-        // game is still holding memory & IPC sessions: on sysmodule-heavy
-        // consoles that session spike during sleep entry can exhaust sm:
-        // (2021-0003 sm::ResultOutOfSessions -> fatal panic 0100000000000034).
-        // Let the console sleep immediately; Wakeup (msg=26) opens LockScreen
-        // cleanly via wake-lock once the system is awake.
-        daemon::app::onHomeSuspend();
         startSleepSequence("applet-sleep");
         break;
 
         case 26:
-        switchu::FileLog::log("[ae] -> Wakeup");
-        g_batteryRefreshPending.store(true);
-        // True lock: with Lock Screen on (or PlayGuard parental lockout), never
-        // drop straight into a suspended game. Open LockScreen; resume after unlock.
-        if ((g_lockScreenEnabled.load() || g_parentalLockActive.load())
-                && daemon::app::isRunning()
-                && !daemon::menu_la::isActive()) {
-            switchu::FileLog::log(
-                "[ae] wake: Lock/parental — defer game resume, open LockScreen");
-            if (daemon::app::hasForeground()) {
-                if (!takeForegroundFromRunningApp("wake-lock")) {
-                    switchu::FileLog::log("[ae] wake-lock: RequestToGetForeground failed");
-                    appletRequestToGetForeground();
-                }
-            } else {
-                appletRequestToGetForeground();
-            }
-            g_pendingHomeMenuLaunch = true;
-            g_pendingHomeMenuSource = "wake-lock";
-            g_pendingHomeMenuStartedAt = armGetSystemTick();
-            g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
-            g_pendingHomeMenuLockWake = 1;
-            armCatalogHold(kCatalogHoldAfterHomeNs);
-            switchu::FileLog::log("[ae] wake-lock waiting for ChangeIntoForeground");
-            break;
-        }
-        if (daemon::app::isRunning() && !daemon::menu_la::isActive()) {
-            Result rc = daemon::app::resume();
-            if (R_FAILED(rc)) {
-                switchu::FileLog::log("[ae] wake resume FAIL: 0x%X", rc);
-                appletRequestToGetForeground();
-            } else {
-                switchu::FileLog::log("[ae] wake resume OK");
-            }
-        } else {
-            appletRequestToGetForeground();
-        }
-        if (daemon::menu_la::isActive()) {
-            pushNotification(smi::MenuMessage::WakeUp);
-            // Menu libnx mode cache is stale across sleep; re-send current mode
-            // so layer fit matches TV vs LCD after wake.
-            const auto mode = static_cast<uint32_t>(appletGetOperationMode());
-            pushNotification(smi::MenuMessage::OperationModeChanged, 0, mode);
-        } else if (!daemon::app::isRunning()) {
-            daemon::menu_la::launch(smi::MenuStartMode::MainMenu, buildSystemStatus());
-        }
+        finishSleepSequence();
         break;
 
         case AppletMessage_OperationModeChanged: {
@@ -2793,11 +2783,12 @@ static void handleAppletMessages() {
             break;
         }
     }
+    return true;
 }
 
 static void pumpForegroundAppletMessages() {
     handleGeneralChannel();
-    handleAppletMessages();
+    while (handleAppletMessages()) {}
 }
 
 static bool consumeForegroundAppletHomeRequest() {
@@ -3678,6 +3669,7 @@ static bool handleAction(daemon::SystemAction& action) {
                 daemon::menu_la::launch(smi::MenuStartMode::MainMenu,
                                         buildSystemStatus());
             } else {
+                g_systemHasForeground = false;
                 const Result startRc = switchu::pctl_honor::startPlayTimer();
                 switchu::FileLog::log("[action] pctl StartPlayTimer rc=0x%X", startRc);
             }
@@ -3704,6 +3696,7 @@ static bool handleAction(daemon::SystemAction& action) {
                 daemon::menu_la::launch(smi::MenuStartMode::MainMenu,
                                         buildSystemStatus());
             } else {
+                g_systemHasForeground = false;
                 const Result startRc = switchu::pctl_honor::startPlayTimer();
                 switchu::FileLog::log("[action] pctl StartPlayTimer rc=0x%X", startRc);
             }
@@ -3773,6 +3766,7 @@ static bool handleAction(daemon::SystemAction& action) {
                 switchu::FileLog::log("[action] parental auth → launch 0x%016lX rc=0x%X",
                                       action.titleId, launchRc);
                 if (R_SUCCEEDED(launchRc)) {
+                    g_systemHasForeground = false;
                     switchu::pctl_honor::startPlayTimer();
                     return true;
                 }
@@ -3780,6 +3774,7 @@ static bool handleAction(daemon::SystemAction& action) {
                 Result resumeRc = daemon::app::resume();
                 switchu::FileLog::log("[action] parental auth → resume rc=0x%X", resumeRc);
                 if (R_SUCCEEDED(resumeRc)) {
+                    g_systemHasForeground = false;
                     switchu::pctl_honor::startPlayTimer();
                     return true;
                 }
@@ -3862,6 +3857,8 @@ static bool handleAction(daemon::SystemAction& action) {
                 clearFullRamHomebrewEcs("launch-fail");
                 daemon::menu_la::launch(smi::MenuStartMode::AppletReturn,
                                         buildSystemStatus());
+            } else {
+                g_systemHasForeground = false;
             }
             return true;
         }
@@ -3896,6 +3893,7 @@ static bool handleAction(daemon::SystemAction& action) {
                                                   donor, loaderPath, isDirectHbmenu ? 1 : 0, accountUidIsValid(&uid) ? 1 : 0);
                             rc = daemon::app::launch(donor, uid);
                             if (R_SUCCEEDED(rc)) {
+                                g_systemHasForeground = false;
                                 recordOperationResult(action.requestId,
                                                       smi::SystemMessage::LaunchHomebrewFullRam, rc, donor);
                                 return true;
@@ -4086,12 +4084,12 @@ static bool consumeOneAction() {
 
 static void mainLoop() {
     handleGeneralChannel();
-    handleAppletMessages();
+    while (handleAppletMessages()) {}
     handleMenuCommand();
 
-    // SPSM terminates the process asynchronously. Do not schedule catalogue,
-    // cache or logging work after the power request has begun.
-    if (g_powerSequenceStarted.load())
+    // SPSM terminates the process asynchronously; during sleep stay completely
+    // quiet until Wakeup (msg=26) or HOME wake (msg=20) clears g_sleepInProgress.
+    if (g_powerSequenceStarted.load() || g_sleepInProgress.load())
         return;
 
     honorPlayTimerTick();
@@ -4447,14 +4445,8 @@ static void mainLoop() {
         didWork = true;
     }
 
-    if (g_pendingHomeMenuLaunch
-        && armTicksToNs(armGetSystemTick() - g_pendingHomeMenuStartedAt)
-               >= kHomeForegroundHandoffDeadlineNs) {
-        expirePendingHomeHandoff("main");
-        didWork = true;
-    }
-
-    didWork |= consumeOneAction();
+    const bool consumedAction = consumeOneAction();
+    didWork |= consumedAction;
     didWork |= finishTerminateWorker();
 
     // Skip while Close Software owns the Join (avoids racing the terminate worker).
@@ -4464,19 +4456,14 @@ static void mainLoop() {
         clearFullRamHomebrewEcs("app-exit");
         restoreNormalPerformance("app-exit");
         if (g_pendingHomeMenuLaunch) {
-            switchu::FileLog::log("[main] clearing pending HOME foreground handoff: app exited");
-            g_pendingHomeMenuLaunch = false;
-            g_pendingHomeMenuSource = nullptr;
-            g_pendingHomeMenuStartedAt = 0;
-            g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
-            g_pendingHomeMenuLockWake = 0;
+            switchu::FileLog::log("[main] app exited during foreground handoff");
         }
         if (daemon::menu_la::isActive()) {
             // Menu stayed up — still keep catalog/views off the nav path briefly
             // while the closed title's FS teardown settles.
             armCatalogHold(kCatalogHoldAfterAppExitNs);
             pushNotification(smi::MenuMessage::ApplicationExited);
-        } else {
+        } else if (!g_pendingHomeMenuLaunch) {
             // AppletReturn: leave splash + lean init + no cold-boot Lock.
             armCatalogHold(kCatalogHoldAfterAppExitNs);
             noteMenuLaunch("app-exit");
@@ -4485,7 +4472,31 @@ static void mainLoop() {
         didWork = true;
     }
 
-    if (!didWork && g_menuRelaunchCooldown <= 0 && g_actionQueue.empty() &&
+    // Exact CardsNX foreground handoff driver: wait for ChangeIntoForeground
+    // (AE msg=1) before launching an AllForeground menu applet.
+    if (!consumedAction && g_pendingHomeMenuLaunch && !g_sleepInProgress.load()
+        && !daemon::menu_la::hasHolder() && !g_foregroundAppletActive
+        && armGetSystemTick() >= g_pendingHomeMenuRetryAt) {
+        if (g_systemHasForeground) {
+            launchPendingHomeMenu();
+        } else {
+            const Result fgRc = appletRequestToGetForeground();
+            g_pendingHomeMenuRetryAt = armGetSystemTick() + armNsToTicks(kHomeMenuRetryNs);
+            switchu::FileLog::log("[%s] HOME foreground request rc=0x%X",
+                                  g_pendingHomeMenuSource ? g_pendingHomeMenuSource : "home", fgRc);
+        }
+        didWork = true;
+    }
+
+    if (g_pendingHomeMenuLaunch && !g_sleepInProgress.load()
+        && armTicksToNs(armGetSystemTick() - g_pendingHomeMenuStartedAt)
+               >= kHomeForegroundHandoffDeadlineNs) {
+        expirePendingHomeHandoff("main");
+        didWork = true;
+    }
+
+    if (!didWork && !g_pendingHomeMenuLaunch && !g_sleepInProgress.load()
+        && g_menuRelaunchCooldown <= 0 && g_actionQueue.empty() &&
         !daemon::app::isRunning() && !daemon::menu_la::hasHolder() &&
         !g_foregroundAppletActive
         && !g_menuGfxRelaunchPending
@@ -4504,8 +4515,10 @@ static void mainLoop() {
 }
 
 static bool mainLoopNeedsFastTick() {
-    if (g_powerSequenceStarted.load())
+    if (g_powerSequenceStarted.load() || g_sleepInProgress.load())
         return false;
+    if (g_pendingHomeMenuLaunch)
+        return true;
     if (shouldDeferViewPolling()) {
         return g_menuRelaunchCooldown > 0 || g_menuGfxRelaunchDelay > 0
             || g_menuGfxRelaunchPending || g_menuGfxAwaitingReady

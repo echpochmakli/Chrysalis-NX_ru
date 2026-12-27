@@ -266,6 +266,9 @@ int main(int argc, char** argv) {
 #endif
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
+    // Do NOT pass SDL_INIT_AUDIO here (CardsNX pattern): AudioService opens
+    // SDL2's audout backend asynchronously after the first frames render.
+    SDL_Init(0);
     TTF_Init();
 
     nxui::Renderer::setShaderBasePath(cocoon::assetPath("shaders/"));
@@ -280,6 +283,7 @@ int main(int argc, char** argv) {
     }
 
     TTF_Quit();
+    SDL_Quit();
     const bool lingering = cocoon::display::hasLingeringNetworkThreads();
     if (!lingering) {
         curl_global_cleanup();

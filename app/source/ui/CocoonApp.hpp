@@ -282,6 +282,7 @@ private:
     float                   m_lockTapTimer = 0.f;
     int                     m_lastAutoThemeHour = -1;
     bool                    m_menuReadySent = false;
+    bool                    m_audioStartTriggered = false;
 
     // Quick Power Menu modal (Sleep / Restart / Reboot to Hekate / Power Off)
     bool                    m_powerMenuOpen = false;

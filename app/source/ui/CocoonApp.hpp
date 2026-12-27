@@ -553,9 +553,19 @@ private:
     std::string             m_lastArtKey;
     uint64_t                m_lastAccentVer = ~0ULL;
     uint64_t                m_lastThumbVer = 0;
+    uint64_t                m_lastCandVer = 0;
     uint64_t                m_lastMostPlayedStatsRev = ~0ULL;
     bool                    m_lastHeroPending = false;
     bool                    m_lastThemeWallValid = false;
+    bool                    m_autoArtCacheTriggered = false;
+    bool                    m_wasLibReady = false;
+    bool                    m_wasLibScanning = false;
+    bool                    m_initialScanFinished = false;
+    size_t                  m_lastAutoCacheTargets = 0;
+    bool                    m_neighborsSeeded = false;
+    bool                    m_lastPreloadActive = false;
+    int                     m_lastPreloadDone = -1;
+    int                     m_lastPreloadTotal = -1;
     int                     m_lastClockMinute = -1;
     int                     m_lastBatteryPct = -1;
 
@@ -811,6 +821,7 @@ private:
     nxui::Rect              m_heroMoveBtnRect;
     nxui::Rect              m_heroInfoBtnRect;
     nxui::Rect              m_heroLayoutBtnRect;
+    nxui::Rect              m_deckPlayBtnRect{};
     nxui::Rect              m_detailsTabRects[5];
     nxui::Rect              m_infoShotRects[4];
 };

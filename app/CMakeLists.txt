@@ -169,7 +169,7 @@ add_executable(ChrysalisNX ${CHRYSALIS_SOURCES})
 
 target_compile_definitions(ChrysalisNX PRIVATE
     __SWITCH__
-    COCOON_VERSION="2.0.2"
+    COCOON_VERSION="2.0.3"
     $<$<BOOL:${COCOON_QLAUNCH}>:COCOON_QLAUNCH=1>
 )
 
@@ -267,7 +267,7 @@ else()
 
     add_custom_command(
         OUTPUT ${NACP_FILE}
-        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "2.0.2" ${NACP_FILE}
+        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "2.0.3" ${NACP_FILE}
         COMMENT "Generating ChrysalisNX.nacp"
     )
 

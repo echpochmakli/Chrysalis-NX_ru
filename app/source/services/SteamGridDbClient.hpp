@@ -18,6 +18,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cocoon {
@@ -149,6 +150,9 @@ public:
     void clearLocalCacheForKey(const std::string& key);
     void clearAllLocalCache();
 
+    void startAutoLibraryCache(std::vector<ArtTarget> targets);
+    void setArtPickerActive(bool active);
+
     void startFetchAll(std::vector<ArtTarget> targets);
     void cancelFetchAll();
     BulkFetchStatus bulkStatus() const;
@@ -169,8 +173,11 @@ public:
         fetchCandidates(req, isLogo ? ArtAssetType::Logo : ArtAssetType::Hero, 0);
     }
     void applyCandidateAsync(const ArtRequest& req, const std::string& imageUrl, ArtAssetType type);
+    void setWantedCandidateThumbs(const std::vector<std::pair<std::string, std::string>>& wanted);
     const nxui::Texture* getCandidateThumbTexture(const std::string& thumbUrl,
                                                   const std::string& fallbackUrl = "");
+    std::string candidateThumbError(const std::string& thumbUrl) const;
+    uint64_t candidateVersion() const { return m_candVersion.load(std::memory_order_relaxed); }
     uint64_t thumbVersion() const { return m_thumbVersion.load(std::memory_order_relaxed); }
     bool hasPendingThumbs() const;
     void clearCandidateThumbs();
@@ -296,17 +303,12 @@ private:
         bool hasAccent = false;
     };
 
-    struct ThumbJob {
-        uint64_t gen = 0;
-        std::string thumbUrl;
-        std::string fallbackUrl;
-    };
-
     struct ThumbGpuSlot {
         nxui::Texture tex;
         uint64_t lastUsed = 0;
         bool failed = false;
         int64_t failedAtSec = 0;
+        std::string errorText;
     };
 
     struct ThumbReady {
@@ -314,6 +316,7 @@ private:
         std::string url;
         img::DecodedImage img;
         bool failed = false;
+        std::string errorText;
     };
 
     void workerLoop();
@@ -321,7 +324,6 @@ private:
     void bulkWorkerLoop(int workerIndex);
     void candWorkerLoop();
     void gameSearchWorkerLoop();
-    void thumbWorkerLoop();
 
     void enqueueDiskSave(std::string cachePath, uint64_t sourceSize, const img::DecodedImage& im);
     void enqueueBgDiskCache(const ArtRequest& req, bool wantHero, bool wantLogo);
@@ -421,8 +423,17 @@ private:
     void clearKeyFromGpu(const std::string& key);
     void ensureCandThreadLocked();
     void ensureGameSearchThreadLocked();
-    void ensureThumbThreadLocked();
     void ensureBulkThreadsLocked();
+    bool hasNextWantedThumbLocked() const;
+    bool nextWantedThumbLocked(std::string& outThumbUrl, std::string& outFallbackUrl) const;
+    bool candCurlDownload(void* curlHandle, const std::string& url,
+                          const std::string& bearer,
+                          std::vector<uint8_t>& outBytes,
+                          long& outHttp, int& outRc,
+                          size_t maxBytes,
+                          const std::atomic<bool>* cancel,
+                          const std::atomic<uint64_t>* genAtom,
+                          uint64_t expectedGen) const;
 
     static std::string sanitizeKey(const std::string& key);
     static std::string cleanGameTitle(const std::string& title);
@@ -446,19 +457,36 @@ private:
     mutable std::unordered_map<std::string, int64_t> m_hostBackoffUntil;
     std::atomic<uint64_t> m_cacheGen{0};
 
-    // Persistent interactive artwork picker / apply worker
+    // Persistent single-worker Artwork Studio pipeline (Search, Apply & Preview Thumbs — HeliumNX design)
     std::thread m_candThread;
     std::condition_variable m_candCv;
     std::atomic<bool> m_candCancel{false};
     std::atomic<bool> m_candLoading{false};
     std::atomic<bool> m_candApplying{false};
     std::atomic<uint64_t> m_candGen{0};
+    std::atomic<uint64_t> m_candVersion{0};
     std::atomic<uint64_t> m_applyGen{0};
+    std::atomic<uint64_t> m_thumbGen{0};
+    std::atomic<uint64_t> m_thumbVersion{0};
+    std::atomic<bool> m_thumbDownloading{false};
+    std::atomic<bool> m_evictHeroesForThumbs{false};
+    std::atomic<bool> m_thumbLoggedFirstStart{false};
+    std::atomic<bool> m_thumbLoggedFirstDec{false};
+    std::atomic<bool> m_thumbLoggedFirstOk{false};
     mutable std::mutex m_candMutex;
     std::shared_ptr<std::atomic<bool>> m_candActiveCancel;
     std::deque<CandJob> m_candJobs;
     std::vector<SgdbCandidate> m_candidates;
     std::string m_candStatus;
+    std::vector<std::pair<std::string, std::string>> m_thumbWanted;
+    std::unordered_set<std::string> m_thumbCompletedUrls;
+    std::unordered_map<std::string, std::string> m_thumbFallbackUrls;
+    std::deque<ThumbReady> m_thumbReady;
+    std::string m_thumbLastError;
+    // UI-thread-only compact GPU thumbnail LRU cache
+    std::unordered_map<std::string, ThumbGpuSlot> m_thumbGpuCache;
+    uint64_t m_thumbLruCounter = 0;
+    static constexpr size_t kMaxThumbGpuSlots = 24;
 
     // Persistent interactive "Wrong Game?" search worker
     std::thread m_gameSearchThread;
@@ -471,25 +499,6 @@ private:
     std::optional<GameSearchJob> m_pendingGameSearch;
     std::vector<SgdbGameCandidate> m_gameSearchResults;
     std::string m_gameSearchStatus;
-
-    // Dedicated single-worker LIFO candidate thumbnail fetcher + compact GPU texture cache
-    std::thread m_thumbThread;
-    std::condition_variable m_thumbCv;
-    std::atomic<uint64_t> m_thumbGen{0};
-    std::atomic<uint64_t> m_thumbVersion{0};
-    std::atomic<int> m_thumbActiveWorkers{0};
-    std::atomic<bool> m_evictHeroesForThumbs{false};
-    mutable std::mutex m_thumbMutex;
-    std::shared_ptr<std::atomic<bool>> m_thumbBatchCancel;
-    std::deque<ThumbJob> m_thumbQueue;
-    std::unordered_set<std::string> m_thumbQueuedUrls;
-    std::unordered_map<std::string, std::string> m_thumbFallbackUrls;
-    std::deque<ThumbReady> m_thumbReady;
-    std::string m_thumbLastError;
-    bool m_thumbLoggedFirstOk = false;
-    std::unordered_map<std::string, ThumbGpuSlot> m_thumbGpuCache;
-    uint64_t m_thumbLruCounter = 0;
-    static constexpr size_t kMaxThumbGpuSlots = 24;
 
     // Persisted per-key SGDB game ID overrides + 24-hour negative lookup cache
     mutable std::mutex m_overrideMutex;
@@ -534,6 +543,20 @@ private:
     std::deque<BgDiskJob> m_bgDiskQueue;
     std::unordered_set<std::string> m_bgDiskSeenKeys;
     static constexpr size_t kMaxBgDiskQueue = 24;
+
+    // Full-library background auto-cache (runs on m_bulkThreads[0], paused ONLY while Artwork Studio is open)
+    std::atomic<bool> m_artPickerActive{false};
+    std::atomic<uint64_t> m_autoCacheGen{0};
+    std::atomic<bool> m_autoCacheActive{false};
+    std::atomic<int>  m_autoCacheDone{0};
+    std::atomic<int>  m_autoCacheTotal{0};
+    std::atomic<int>  m_autoCacheDownloaded{0};
+    uint64_t m_autoCacheBatchGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_autoCacheCancel;
+    std::vector<ArtTarget> m_autoCacheTargets;
+    size_t m_autoCacheIdx = 0;
+    int m_autoCacheRunDownloaded = 0;
+    int m_autoCacheRunBaked = 0;
 
     // Lazy per-key stat() path cache
     mutable std::mutex m_pathMutex;

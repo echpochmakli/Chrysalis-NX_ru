@@ -327,7 +327,7 @@ const char* layoutShortLabel(HomeLayoutMode m) {
         case HomeLayoutMode::HeroShelf:    return "Hero + Shelf";
         case HomeLayoutMode::FullGrid:     return "Full Grid";
         case HomeLayoutMode::CinemaCovers: return "Cinema Covers";
-        case HomeLayoutMode::DeckStage:    return "Top Rail (PSP)";
+        case HomeLayoutMode::DeckStage:    return "PlayStation (Top)";
         default:                           return "Hero + Shelf";
     }
 }
@@ -869,7 +869,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
 
         // Home & Navigation
         addCycle(SetId::HomeLayout, "Home & Navigation", "Home Layout Mode", layoutShortLabel(cfg.layoutMode),
-                 "Switch between Hero + Glass Shelf, Full Squircle Grid, Cinema Cover Flow (600x900), and Top Rail (PSP).",
+                 "Switch between Hero + Glass Shelf, Full Squircle Grid, Cinema Cover Flow (600x900), and PlayStation (Top).",
                  draw::icon::kGridView);
         addCycle(SetId::GridColumns, "Home & Navigation", "Full Grid Columns",
                  std::to_string(std::clamp(cfg.gridColumns, 4, 7)) + " Columns",

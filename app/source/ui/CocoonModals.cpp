@@ -13,6 +13,7 @@
 #include <fstream>
 #include <random>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cocoon {
@@ -22,6 +23,14 @@ namespace fs = std::filesystem;
 
 constexpr float kScreenW = 1280.f;
 constexpr float kScreenH = 720.f;
+
+nxui::Rect artStudioCardRect() {
+    return {52.f, 32.f, kScreenW - 104.f, kScreenH - 64.f};
+}
+
+nxui::Rect artGameSearchSheetRect() {
+    return {230.f, 94.f, kScreenW - 460.f, 532.f};
+}
 
 // Persistent auxiliary hit-rects / state owned strictly by modals in this TU
 int        s_artLocalTargetSlot = 0; // 0=Hero, 1=Logo, 2=Cover
@@ -768,9 +777,33 @@ void CocoonApp::handleArtPickerInput(const NavDirs& nav) {
         m_kbdText = seed;
     };
 
+    auto closeArtStudio = [&]() {
+        m_sgdb.clearCandidateThumbs();
+        m_artPickerOpen = false;
+        m_artGameSearchOpen = false;
+        m_audio.play(SoundId::Back);
+    };
+
+    auto reloadArtPreviews = [&]() {
+        m_sgdb.clearCandidateThumbs();
+        const auto cands = m_sgdb.candidateResults();
+        if (cands.empty()) {
+            const int ovId = m_sgdb.getGameOverrideId(m_artKey);
+            m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), ovId);
+            showToast("Retrying artwork search...", 1.8f);
+        } else {
+            showToast("Reloading artwork previews...", 1.8f);
+        }
+        m_audio.play(SoundId::Select);
+        triggerHapticTick(0.06f, 12);
+    };
+
     auto clearOverrideAndRefresh = [&]() {
         if (m_sgdb.getGameOverrideId(m_artKey) <= 0) return;
         m_sgdb.clearGameOverride(m_artKey);
+        m_artPickerCursor = 0;
+        m_artPickerScroll = 0;
+        m_sgdb.clearCandidateThumbs();
         m_sgdb.forceRefresh(m_artEntry);
         if (m_artPickerTab < 3) {
             m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), 0);
@@ -808,6 +841,11 @@ void CocoonApp::handleArtPickerInput(const NavDirs& nav) {
         bool touchPick = false;
         if (in.touchUp() && in.touchDuration() < 0.35f) {
             const float tx = in.touchX(), ty = in.touchY();
+            if (!artGameSearchSheetRect().contains(tx, ty)) {
+                m_artGameSearchOpen = false;
+                m_audio.play(SoundId::Back);
+                return;
+            }
             for (int i = 0; i < n; ++i) {
                 if (m_artGameRowRects[i].width > 0.f && m_artGameRowRects[i].contains(tx, ty)) {
                     m_artGameSearchCursor = i;
@@ -837,10 +875,7 @@ void CocoonApp::handleArtPickerInput(const NavDirs& nav) {
 
     // ── Main 4-Part Artwork Studio Input ─────────────────────────────────────
     if (in.isDown(nxui::Button::B)) {
-        m_sgdb.clearCandidateThumbs();
-        m_artPickerOpen = false;
-        m_artGameSearchOpen = false;
-        m_audio.play(SoundId::Back);
+        closeArtStudio();
         return;
     }
     if (in.isDown(nxui::Button::L)) {
@@ -867,17 +902,18 @@ void CocoonApp::handleArtPickerInput(const NavDirs& nav) {
             return;
         }
         if (m_artPickerTab == 1 || m_artPickerTab == 2) {
-            m_sgdb.clearCandidateThumbs();
-            m_audio.play(SoundId::Select);
-            triggerHapticTick(0.06f, 12);
-            showToast("Reloading artwork previews...", 1.8f);
+            reloadArtPreviews();
             return;
         }
     }
 
-    // Touch hit-tests on header controls (tabs, Wrong Game, Clear Override, Hero Crop, Local Slot)
+    // Touch hit-tests on backdrop dismiss + header controls (tabs, Wrong Game, Clear Override, Hero Crop, Reload, Local Slot)
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
+        if (!artStudioCardRect().contains(tx, ty)) {
+            closeArtStudio();
+            return;
+        }
         for (int t = 0; t < 4; ++t) {
             if (m_artTabRects[t].width > 0.f && m_artTabRects[t].contains(tx, ty)) {
                 switchTab(t);
@@ -900,10 +936,7 @@ void CocoonApp::handleArtPickerInput(const NavDirs& nav) {
         }
         if ((m_artPickerTab == 1 || m_artPickerTab == 2) &&
             s_artReloadBtnRect.width > 0.f && s_artReloadBtnRect.contains(tx, ty)) {
-            m_sgdb.clearCandidateThumbs();
-            m_audio.play(SoundId::Select);
-            triggerHapticTick(0.06f, 12);
-            showToast("Reloading artwork previews...", 1.8f);
+            reloadArtPreviews();
             return;
         }
         if (m_artPickerTab == 3) {
@@ -1030,7 +1063,7 @@ void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.74f));
 
-    const nxui::Rect card{52.f, 32.f, kScreenW - 104.f, kScreenH - 64.f};
+    const nxui::Rect card = artStudioCardRect();
     draw::drawShadow(ren, card, 28.f, 0.44f);
     ren.drawRoundedRect(card, pal.cardBg, 28.f);
     ren.drawRoundedRectOutline(card, pal.accentMint, 28.f, 1.8f);
@@ -1240,6 +1273,28 @@ void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
             if (curRow >= m_artPickerScroll + kVisRows) m_artPickerScroll = curRow - kVisRows + 1;
             m_artPickerScroll = std::clamp(m_artPickerScroll, 0, std::max(0, totalRows - kVisRows));
 
+            // HeliumNX-exact wanted preview list: visible rows -> 1 row below -> 1 row above
+            std::vector<std::pair<std::string, std::string>> wanted;
+            wanted.reserve(static_cast<size_t>((kVisRows + 2) * kCols));
+            auto pushWantedRow = [&](int row) {
+                if (row < 0 || row >= totalRows) return;
+                for (int c = 0; c < kCols; ++c) {
+                    const int idx = row * kCols + c;
+                    if (idx >= n) break;
+                    const std::string& thumb = !cands[idx].thumbUrl.empty() ? cands[idx].thumbUrl : cands[idx].url;
+                    if (!thumb.empty()) {
+                        wanted.emplace_back(thumb, cands[idx].url);
+                    }
+                }
+            };
+            const int visEnd = std::min(totalRows, m_artPickerScroll + kVisRows);
+            for (int r = m_artPickerScroll; r < visEnd; ++r) {
+                pushWantedRow(r);
+            }
+            pushWantedRow(m_artPickerScroll + kVisRows);
+            pushWantedRow(m_artPickerScroll - 1);
+            m_sgdb.setWantedCandidateThumbs(wanted);
+
             const float gapX = 16.f, gapY = 16.f;
             const float gridW = body.width - (totalRows > kVisRows ? 16.f : 0.f);
             const float cellW = (gridW - gapX * static_cast<float>(kCols - 1)) / static_cast<float>(kCols);
@@ -1258,24 +1313,48 @@ void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
                     ren.drawRoundedRect(rr, pal.isDark ? nxui::Color(0x161922FFu) : nxui::Color(0xE8ECF4FFu), 16.f);
                     const nxui::Rect previewRect{rr.x + 4.f, rr.y + 4.f, rr.width - 8.f, rr.height - 34.f};
                     const std::string& thumb = !cands[idx].thumbUrl.empty() ? cands[idx].thumbUrl : cands[idx].url;
-                    if (const auto* tex = m_sgdb.getCandidateThumbTexture(thumb, cands[idx].url); tex && tex->valid()) {
+                    const nxui::Texture* tex = m_sgdb.getCandidateThumbTexture(thumb, cands[idx].url);
+                    if (tex && tex->valid()) {
                         if (m_artPickerTab == 1) {
                             draw::drawTextureContain(ren, tex, previewRect.shrunk(8.f), false);
                         } else {
                             draw::drawTextureCoverRounded(ren, tex, previewRect, 12.f);
                         }
-                    } else if (m_sgdb.hasPendingThumbs()) {
-                        const float pulse = 0.42f + 0.36f * (0.5f + 0.5f * std::sin(m_time * 4.5f + static_cast<float>(vis) * 0.65f));
-                        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView,
-                                                {previewRect.center().x, previewRect.center().y - 12.f},
-                                                pal.accentMint.withAlpha(pulse), 30.f);
-                        const char* loadTxt = "Loading...";
-                        const nxui::Vec2 lsz = m_fonts.micro.measure(loadTxt);
-                        ren.drawText(loadTxt, {previewRect.center().x - lsz.x * 0.5f, previewRect.center().y + 10.f},
-                                     &m_fonts.micro, pal.textMuted.withAlpha(0.55f + 0.35f * pulse));
                     } else {
-                        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView,
-                                                {previewRect.center().x, previewRect.center().y - 4.f}, pal.textMuted, 30.f);
+                        const std::string err = m_sgdb.candidateThumbError(thumb);
+                        if (!err.empty()) {
+                            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kWarning,
+                                                    {previewRect.center().x, previewRect.center().y - 24.f},
+                                                    pal.badgeTrophy.withAlpha(0.82f), 28.f);
+                            const std::string errTxt = draw::ellipsize(err, m_fonts.small, previewRect.width - 20.f);
+                            const nxui::Vec2 esz = m_fonts.small.measure(errTxt);
+                            ren.drawText(errTxt,
+                                         {previewRect.center().x - esz.x * 0.5f, previewRect.center().y - 2.f},
+                                         &m_fonts.small, pal.textPrimary.withAlpha(0.88f));
+                            const char* retryHint = (m_artPickerTab == 0) ? "Auto-retry..." : "Press X to retry";
+                            const std::string hintTxt = draw::ellipsize(retryHint, m_fonts.micro, previewRect.width - 20.f);
+                            const nxui::Vec2 hsz = m_fonts.micro.measure(hintTxt);
+                            ren.drawText(hintTxt,
+                                         {previewRect.center().x - hsz.x * 0.5f, previewRect.center().y + 20.f},
+                                         &m_fonts.micro, pal.textMuted.withAlpha(0.85f));
+                        } else if (m_sgdb.hasPendingThumbs() || !thumb.empty()) {
+                            const float pulse = 0.42f + 0.36f * (0.5f + 0.5f * std::sin(m_time * 4.5f + static_cast<float>(vis) * 0.65f));
+                            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView,
+                                                    {previewRect.center().x, previewRect.center().y - 12.f},
+                                                    pal.accentMint.withAlpha(pulse), 30.f);
+                            const char* loadTxt = "Loading...";
+                            const nxui::Vec2 lsz = m_fonts.micro.measure(loadTxt);
+                            ren.drawText(loadTxt, {previewRect.center().x - lsz.x * 0.5f, previewRect.center().y + 10.f},
+                                         &m_fonts.micro, pal.textMuted.withAlpha(0.55f + 0.35f * pulse));
+                        } else {
+                            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kWarning,
+                                                    {previewRect.center().x, previewRect.center().y - 14.f},
+                                                    pal.textMuted.withAlpha(0.80f), 28.f);
+                            const char* noPreview = "No preview";
+                            const nxui::Vec2 nsz = m_fonts.micro.measure(noPreview);
+                            ren.drawText(noPreview, {previewRect.center().x - nsz.x * 0.5f, previewRect.center().y + 10.f},
+                                         &m_fonts.micro, pal.textMuted);
+                        }
                     }
 
                     // Bottom metadata pill tucked cleanly below previewRect (zero image overlap)
@@ -1328,7 +1407,7 @@ void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
     // ── Sub-overlay: "Wrong Game? Search SteamGridDB" results sheet ──────────
     if (m_artGameSearchOpen) {
         ren.drawRect(card, nxui::Color(0.f, 0.f, 0.f, 0.56f));
-        const nxui::Rect sheet{230.f, 94.f, kScreenW - 460.f, 532.f};
+        const nxui::Rect sheet = artGameSearchSheetRect();
         draw::drawShadow(ren, sheet, 24.f, 0.48f);
         ren.drawRoundedRect(sheet, pal.cardBg, 24.f);
         ren.drawRoundedRectOutline(sheet, pal.accentMint, 24.f, 2.0f);

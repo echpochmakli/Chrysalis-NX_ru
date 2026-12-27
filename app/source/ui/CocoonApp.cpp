@@ -229,6 +229,33 @@ void CocoonApp::rebuildVisibleList(bool preserveSelection, const std::string& ex
     m_visible = m_lib.buildView(m_activeFolder, m_cfg, m_searchQuery,
                                 playSecByTid.empty() ? nullptr : &playSecByTid);
 
+    // Always pin the currently playing/suspended game (or Full-RAM homebrew/Tico ROM)
+    // to the very first slot of the library regardless of sort mode (A-Z, Most Played,
+    // Favorites First, Custom, etc.) — except while actively reordering icons in Move Mode.
+    if (!m_movingIcon && m_searchQuery.empty() && m_daemon.hasSuspendedApp()) {
+        size_t runIdx = m_visible.size();
+        for (size_t i = 0; i < m_visible.size(); ++i) {
+            if (m_visible[i] && isEntrySuspended(*m_visible[i])) {
+                runIdx = i;
+                break;
+            }
+        }
+        if (runIdx < m_visible.size()) {
+            if (runIdx > 0) {
+                LibraryEntry* running = m_visible[runIdx];
+                m_visible.erase(m_visible.begin() + static_cast<std::ptrdiff_t>(runIdx));
+                m_visible.insert(m_visible.begin(), running);
+            }
+        } else if (m_activeFolder.empty()) {
+            for (const auto& up : m_lib.allItems()) {
+                if (up && isEntrySuspended(*up)) {
+                    m_visible.insert(m_visible.begin(), up.get());
+                    break;
+                }
+            }
+        }
+    }
+
     if (m_visible.empty()) {
         m_selectedIndex = 0;
         return;
@@ -415,10 +442,19 @@ bool CocoonApp::beginMoveSelectedIcon() {
         }
     }
 
+    m_movingIcon = true;
     m_cfg.sortMode = SortMode::Custom;
+    // Rebuild unpinned view while reordering so a temporarily pinned running game
+    // doesn't get baked into slot 0 of the user's saved custom order!
+    rebuildVisibleList(true, m_moveKey);
+    if (!selectedEntry() || selectedEntry()->key != m_moveKey) {
+        cancelMoveIcon(true);
+        showToast("Open its folder to reorder this running app", 2.0f);
+        m_audio.play(SoundId::Back);
+        return false;
+    }
     syncActiveCustomOrderFromVisible();
 
-    m_movingIcon = true;
     m_dockFocused = false;
     m_holdAActive = false;
     m_holdATimer = 0.f;
@@ -453,8 +489,10 @@ void CocoonApp::commitMoveIcon() {
     if (!m_movingIcon) return;
     syncActiveCustomOrderFromVisible();
     std::string movedName;
+    std::string movedKey;
     if (const LibraryEntry* sel = selectedEntry()) {
         movedName = LibraryManager::displayTitle(*sel, m_cfg);
+        movedKey = sel->key;
     }
     m_movingIcon = false;
     m_moveWaitARelease = false;
@@ -464,6 +502,7 @@ void CocoonApp::commitMoveIcon() {
     m_moveFolderId.clear();
     m_moveBackupOrder.clear();
     m_cfg.save();
+    rebuildVisibleList(true, movedKey);
     m_audio.play(SoundId::Select);
     showToast(movedName.empty() ? "Icon order saved" : ("Placed " + movedName), 1.8f);
 }
@@ -796,9 +835,11 @@ void CocoonApp::processDaemonNotifications() {
                 break;
             case M::ApplicationSuspended:
                 m_daemon.setSuspendedAppId(n.app_id);
+                rebuildVisibleList(false);
                 break;
             case M::ApplicationExited:
                 m_daemon.setSuspendedAppId(0);
+                rebuildVisibleList(true);
                 break;
             case M::AppRecordsChanged:
                 m_lib.startScan(m_cfg);

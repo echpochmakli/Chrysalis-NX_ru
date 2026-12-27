@@ -48,6 +48,7 @@ public:
     void setVolumes(bool sfxOn, float sfxVol, bool bgmOn, float bgmVol);
     void setMediaVolume(float vol);
     float mediaVolume() const { return m_mediaVol.load(std::memory_order_relaxed); }
+    static constexpr int kSfxPackCustomSd = 5;
     void setSfxPack(int pack);
     int sfxPack() const { return m_sfxPack; }
     void previewSfxPack(int pack);
@@ -90,7 +91,7 @@ private:
     std::string m_pendingSfxDir;
     std::string m_pendingBgmPath;
     std::string m_loadedSfxDir;
-    int m_sfxPack = 1;           // Default: PlazaWarm (matches Config::sfxPack)
+    int m_sfxPack = 1;           // Default: PlazaWarm (matches Config::sfxPack; 0..5)
     int m_loadedSfxPack = -1;
     int m_ambientBgmMode = 1;    // 0=Off, 1=Auto Fallback, 2=Always Cozy Ambient
     bool m_ambientIsNight = false;

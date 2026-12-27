@@ -218,13 +218,15 @@ void Config::load() {
 
             // v2.0 iiSU / Cocoon / OG Nintendo audio, aesthetic & QoL settings
             if (j.contains("sfx_pack") && j["sfx_pack"].is_number_integer())
-                sfxPack = std::clamp(j["sfx_pack"].get<int>(), 0, 4);
+                sfxPack = std::clamp(j["sfx_pack"].get<int>(), 0, 5);
             if (j.contains("ambient_bgm_mode") && j["ambient_bgm_mode"].is_number_integer())
                 ambientBgmMode = std::clamp(j["ambient_bgm_mode"].get<int>(), 0, 2);
             if (j.contains("accent_preset") && j["accent_preset"].is_number_integer())
                 accentPreset = std::clamp(j["accent_preset"].get<int>(), 0, 5);
             if (j.contains("grid_columns") && j["grid_columns"].is_number_integer())
                 gridColumns = std::clamp(j["grid_columns"].get<int>(), 4, 7);
+            if (j.contains("folder_placement") && j["folder_placement"].is_number_integer())
+                folderPlacement = std::clamp(j["folder_placement"].get<int>(), 0, 2);
             if (j.contains("show_category_pills") && j["show_category_pills"].is_boolean())
                 showCategoryPills = j["show_category_pills"].get<bool>();
             if (j.contains("tactile_haptics") && j["tactile_haptics"].is_boolean())
@@ -465,10 +467,11 @@ void Config::save() const {
     j["media_volume"]             = mediaVolume;
     j["custom_lock_wallpaper"]    = customLockWallpaper;
     j["return_anim_style"]        = returnAnimStyle;
-    j["sfx_pack"]                 = std::clamp(sfxPack, 0, 4);
+    j["sfx_pack"]                 = std::clamp(sfxPack, 0, 5);
     j["ambient_bgm_mode"]         = std::clamp(ambientBgmMode, 0, 2);
     j["accent_preset"]            = std::clamp(accentPreset, 0, 5);
     j["grid_columns"]             = std::clamp(gridColumns, 4, 7);
+    j["folder_placement"]         = std::clamp(folderPlacement, 0, 2);
     j["show_category_pills"]      = showCategoryPills;
     j["tactile_haptics"]          = tactileHaptics;
     j["zl_zr_page_skip"]          = zlZrPageSkip;
@@ -637,6 +640,7 @@ const char* Config::sfxPackName(int pack) {
         case 2: return "Pocket Crisp";
         case 3: return "Wii Minimal";
         case 4: return "Classic RomFS";
+        case 5: return "Custom / SD Sounds";
         default: return "Plaza Warm";
     }
 }
@@ -650,6 +654,15 @@ const char* Config::accentPresetName(int preset) {
         case 4: return "Sakura Peach";
         case 5: return "Adaptive Game Art";
         default: return "Adaptive Game Art";
+    }
+}
+
+const char* Config::folderPlacementName(int mode) {
+    switch (mode) {
+        case 0: return "Start";
+        case 1: return "End";
+        case 2: return "Hidden";
+        default: return "Start";
     }
 }
 

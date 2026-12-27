@@ -100,6 +100,8 @@ public:
     void initialize(const std::string& apiKey, bool autoFetch);
     void setOptions(const std::string& apiKey, bool autoFetch);
     void setHighQuality(bool hq) { m_highQuality.store(hq); }
+    void setCoverPreloadEnabled(bool enabled);
+    bool coverPreloadEnabled() const { return m_coverPreloadEnabled.load(std::memory_order_relaxed); }
     void setZeroKeyFallback(bool enabled);
     bool zeroKeyFallback() const { return m_zeroKeyFallback.load(); }
     bool hasAuthError() const { return m_authError.load(); }
@@ -113,7 +115,7 @@ public:
     void setFocused(const ArtRequest& req);
     void clearFocus();
     void setPreloadNeighbors(std::vector<ArtRequest> neighbors);
-    void setPreloadPaused(bool paused) { m_preloadPaused.store(paused); }
+    void setPreloadPaused(bool paused);
     PreloadProgress preloadProgress() const;
 
     void update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& ren);
@@ -167,7 +169,10 @@ public:
         fetchCandidates(req, isLogo ? ArtAssetType::Logo : ArtAssetType::Hero, 0);
     }
     void applyCandidateAsync(const ArtRequest& req, const std::string& imageUrl, ArtAssetType type);
-    const nxui::Texture* getCandidateThumbTexture(const std::string& thumbUrl);
+    const nxui::Texture* getCandidateThumbTexture(const std::string& thumbUrl,
+                                                  const std::string& fallbackUrl = "");
+    uint64_t thumbVersion() const { return m_thumbVersion.load(std::memory_order_relaxed); }
+    bool hasPendingThumbs() const;
     void clearCandidateThumbs();
 
     // Backward-compatible v1.x Picker signatures (delegating to v2.0 pipeline)
@@ -251,8 +256,15 @@ private:
     struct HttpResult {
         long status = 0;
         int retryAfterSec = 0;
+        int curlRc = 0;
         std::string body;
         bool ok() const { return status >= 200 && status < 300; }
+    };
+
+    struct BgDiskJob {
+        ArtRequest req;
+        bool wantHero = false;
+        bool wantLogo = false;
     };
 
     struct CandJob {
@@ -284,10 +296,17 @@ private:
         bool hasAccent = false;
     };
 
+    struct ThumbJob {
+        uint64_t gen = 0;
+        std::string thumbUrl;
+        std::string fallbackUrl;
+    };
+
     struct ThumbGpuSlot {
         nxui::Texture tex;
         uint64_t lastUsed = 0;
         bool failed = false;
+        int64_t failedAtSec = 0;
     };
 
     struct ThumbReady {
@@ -305,7 +324,14 @@ private:
     void thumbWorkerLoop();
 
     void enqueueDiskSave(std::string cachePath, uint64_t sourceSize, const img::DecodedImage& im);
+    void enqueueBgDiskCache(const ArtRequest& req, bool wantHero, bool wantLogo);
     void performSafeCacheClearOnSaveThread();
+    size_t effectiveRamNeighborCap() const;
+
+    bool isHostBackedOff(const std::string& host) const;
+    void recordHostError(const std::string& host) const;
+    void clearHostError(const std::string& host) const;
+    void clearAllHostBackoffs() const;
 
     void loadOverrides();
     void saveOverridesLocked() const;
@@ -336,11 +362,14 @@ private:
     HttpResult httpGetEx(const std::string& url, bool withAuth,
                          const std::string& apiKey,
                          const std::atomic<bool>* cancel = nullptr,
-                         bool isSgdbApi = false) const;
+                         bool isSgdbApi = false,
+                         bool bypassBackoff = false) const;
     bool downloadBytes(const std::string& url, std::vector<uint8_t>& outBytes,
                        long& outStatus,
                        const std::atomic<bool>* cancel = nullptr,
-                       size_t maxBytes = 10u * 1024u * 1024u) const;
+                       size_t maxBytes = 10u * 1024u * 1024u,
+                       bool bypassBackoff = false,
+                       int* outCurlRc = nullptr) const;
     std::string httpGet(const std::string& url, bool withAuth,
                         const std::string& apiKey,
                         const std::atomic<bool>* cancel = nullptr) const;
@@ -348,19 +377,25 @@ private:
                         const std::atomic<bool>* cancel = nullptr) const;
 
     std::vector<int> resolveSgdbGameIds(const ArtRequest& req, const std::string& apiKey,
-                                        const std::atomic<bool>* cancel, bool& outNetworkError);
+                                        const std::atomic<bool>* cancel, bool& outNetworkError,
+                                        bool bypassBackoff = false);
     std::vector<SgdbCandidate> querySgdbCandidatesForGame(int gameId, ArtAssetType type,
                                                           const std::string& apiKey, bool forPicker,
                                                           const std::atomic<bool>* cancel,
-                                                          bool& outNetworkError) const;
-    int resolveSteamAppId(const ArtRequest& req, const std::atomic<bool>* cancel);
+                                                          bool& outNetworkError,
+                                                          bool bypassBackoff = false) const;
+    int resolveSteamAppId(const ArtRequest& req, const std::atomic<bool>* cancel,
+                          bool bypassBackoff = false);
     bool fetchSlotFromSgdb(const ArtRequest& req, const std::vector<int>& gameIds,
                            ArtAssetType type, const std::string& apiKey,
                            img::DecodedImage& outImg, bool decodeImage,
-                           const std::atomic<bool>* cancel, bool& outHardMiss);
+                           const std::atomic<bool>* cancel, bool& outHardMiss,
+                           bool bypassBackoff = false);
     bool fetchSlotZeroKey(const ArtRequest& req, ArtAssetType type,
                           img::DecodedImage& outImg, bool decodeImage,
-                          const std::atomic<bool>* cancel);
+                          const std::atomic<bool>* cancel,
+                          bool bypassBackoff = false,
+                          bool* outNetErr = nullptr);
     bool fetchFromApi(const ArtRequest& req, bool forceNetwork,
                       bool wantHero, bool wantLogo, bool wantCover,
                       img::DecodedImage& outHero, img::DecodedImage& outLogo,
@@ -379,7 +414,7 @@ private:
     void clearKeyFromGpu(const std::string& key);
     void ensureCandThreadLocked();
     void ensureGameSearchThreadLocked();
-    void ensureThumbThreadLocked();
+    void ensureThumbThreadsLocked();
     void ensureBulkThreadsLocked();
 
     static std::string sanitizeKey(const std::string& key);
@@ -389,15 +424,18 @@ private:
     bool m_autoFetch = false;
     std::atomic<bool> m_highQuality{true};
     bool m_lastHighQuality = true;
+    std::atomic<bool> m_coverPreloadEnabled{false};
     std::atomic<bool> m_zeroKeyFallback{true};
     mutable std::atomic<bool> m_authError{false};
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_busy{false};
+    std::atomic<bool> m_focusedBusy{false};
 
-    // Network rate-limit & offline backoff state (thread-safe, zero Switch IPC!)
+    // Network rate-limit & per-host offline backoff state (thread-safe, zero Switch IPC!)
     mutable std::atomic<int64_t> m_sgdbRateLimitUntilSec{0};
-    mutable std::atomic<int> m_netConsecErrors{0};
-    mutable std::atomic<int64_t> m_netBackoffUntilSec{0};
+    mutable std::mutex m_hostBackoffMutex;
+    mutable std::unordered_map<std::string, int> m_hostConsecErrors;
+    mutable std::unordered_map<std::string, int64_t> m_hostBackoffUntil;
     std::atomic<uint64_t> m_cacheGen{0};
 
     // Persistent interactive artwork picker / apply worker
@@ -426,14 +464,18 @@ private:
     std::vector<SgdbGameCandidate> m_gameSearchResults;
     std::string m_gameSearchStatus;
 
-    // Persistent candidate thumbnail worker + bounded GPU texture cache
-    std::thread m_thumbThread;
+    // Persistent 3-worker parallel candidate thumbnail pool + bounded GPU texture cache
+    static constexpr int kThumbWorkers = 3;
+    std::array<std::thread, kThumbWorkers> m_thumbThreads;
     std::condition_variable m_thumbCv;
     std::atomic<uint64_t> m_thumbGen{0};
+    std::atomic<uint64_t> m_thumbVersion{0};
+    std::atomic<int> m_thumbActiveWorkers{0};
     mutable std::mutex m_thumbMutex;
-    std::shared_ptr<std::atomic<bool>> m_thumbActiveCancel;
-    std::deque<std::pair<uint64_t, std::string>> m_thumbQueue;
+    std::shared_ptr<std::atomic<bool>> m_thumbBatchCancel;
+    std::deque<ThumbJob> m_thumbQueue;
     std::unordered_set<std::string> m_thumbQueuedUrls;
+    std::unordered_map<std::string, std::string> m_thumbFallbackUrls;
     std::deque<ThumbReady> m_thumbReady;
     std::unordered_map<std::string, ThumbGpuSlot> m_thumbGpuCache;
     uint64_t m_thumbLruCounter = 0;
@@ -461,10 +503,11 @@ private:
     std::mutex m_saveMutex;
     std::condition_variable m_saveCv;
     std::deque<SaveJob> m_saveJobs;
+    size_t m_saveQueueBytes = 0;
     bool m_saveClearRequested = false;
     std::atomic<bool> m_pendingPostClearReload{false};
 
-    // Bounded 2-worker persistent bulk-fetch pool (non-blocking start/cancel!)
+    // Bounded 2-worker persistent bulk-fetch & background neighbor disk-cacher pool
     static constexpr int kBulkWorkers = 2;
     std::array<std::thread, kBulkWorkers> m_bulkThreads;
     std::condition_variable m_bulkCv;
@@ -477,6 +520,10 @@ private:
     std::shared_ptr<std::atomic<bool>> m_bulkBatchCancel;
     std::vector<ArtTarget> m_bulkTargets;
     BulkFetchStatus m_bulkStatus;
+    std::shared_ptr<std::atomic<bool>> m_bgDiskCancel;
+    std::deque<BgDiskJob> m_bgDiskQueue;
+    std::unordered_set<std::string> m_bgDiskSeenKeys;
+    static constexpr size_t kMaxBgDiskQueue = 24;
 
     // Lazy per-key stat() path cache
     mutable std::mutex m_pathMutex;
@@ -530,6 +577,7 @@ private:
     size_t m_ramBytes = 0;
     std::unordered_set<std::string> m_missingKeys;
     std::unordered_set<std::string> m_preloadSkipped;
+    std::unordered_set<std::string> m_preloadAttempted;
     std::unordered_set<std::string> m_apiTriedKeys;
     std::atomic<bool> m_preloadPaused{false};
     std::atomic<int>  m_preloadLoaded{0};

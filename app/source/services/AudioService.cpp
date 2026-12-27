@@ -179,46 +179,53 @@ void readSfxBytesList(const std::string& overrideDir,
                       int sfxPack,
                       const CancelPred& shouldCancel,
                       std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)>& out) {
-    const std::string customSfxDirs[4] = {
-        overrideDir,
-        Config::kSoundsDir,
-        "sdmc:/switch/CocoonNX/sounds",
-        "sdmc:/switch/SwitchU/sounds",
-    };
-    const int pack = std::clamp(sfxPack, 0, static_cast<int>(SfxPack::ClassicRomfs));
-    const SfxPack packEnum = static_cast<SfxPack>(pack);
+    const int pack = std::clamp(sfxPack, 0, AudioService::kSfxPackCustomSd);
+    const bool isProcedural = (pack >= 0 && pack <= static_cast<int>(SfxPack::WiiMinimal));
+    const bool isCustomSd   = (pack == AudioService::kSfxPackCustomSd);
+    std::array<std::string, 5> customSfxDirs{};
+    if (isCustomSd) {
+        customSfxDirs = {
+            overrideDir,
+            Config::kSoundsDir,
+            "sdmc:/switch/CocoonNX/sounds",
+            "sdmc:/switch/SwitchU/sounds",
+            "sdmc:/config/SwitchU/sounds",
+        };
+    }
     std::error_code ec;
     for (int i = 0; i < static_cast<int>(SoundId::Count); ++i) {
         if (shouldCancel()) return;
         out[i].clear();
         bool loaded = false;
 
-        // 1. Custom theme / SD card WAV overrides always take top priority when present
-        for (const std::string& dir : customSfxDirs) {
-            if (dir.empty()) continue;
-            fs::path c1 = fs::path(dir) / kSfxMap[i].primary;
-            fs::path c2 = fs::path(dir) / kSfxMap[i].altOverride;
-            ec.clear();
-            if (fs::is_regular_file(c1, ec) &&
-                readFilePosixCancellablePred(c1.string(), 4u * 1024u * 1024u, shouldCancel, out[i])) {
-                loaded = true;
-                break;
-            }
-            ec.clear();
-            if (fs::is_regular_file(c2, ec) &&
-                readFilePosixCancellablePred(c2.string(), 4u * 1024u * 1024u, shouldCancel, out[i])) {
-                loaded = true;
-                break;
-            }
-        }
-
-        // 2. Procedural Nintendo-style DSP sound pack (0=ChrysalisGlass, 1=PlazaWarm, 2=PocketCrisp, 3=WiiMinimal)
-        if (!loaded && !shouldCancel() && packEnum != SfxPack::ClassicRomfs) {
-            out[i] = synthesizeSfxWav(packEnum, static_cast<ProceduralSound>(i), 48000);
+        if (isProcedural) {
+            // 0=ChrysalisGlass, 1=PlazaWarm, 2=PocketCrisp, 3=WiiMinimal:
+            // Synthesize directly without SD/theme overrides so every procedural pack sounds distinct!
+            out[i] = synthesizeSfxWav(static_cast<SfxPack>(pack), static_cast<ProceduralSound>(i), 48000);
             if (!out[i].empty()) loaded = true;
+        } else if (isCustomSd) {
+            // 5=Custom / SD Sounds: load theme & SD card WAV overrides in priority order
+            for (const std::string& dir : customSfxDirs) {
+                if (dir.empty()) continue;
+                fs::path c1 = fs::path(dir) / kSfxMap[i].primary;
+                fs::path c2 = fs::path(dir) / kSfxMap[i].altOverride;
+                ec.clear();
+                if (fs::is_regular_file(c1, ec) &&
+                    readFilePosixCancellablePred(c1.string(), 4u * 1024u * 1024u, shouldCancel, out[i])) {
+                    loaded = true;
+                    break;
+                }
+                ec.clear();
+                if (fs::is_regular_file(c2, ec) &&
+                    readFilePosixCancellablePred(c2.string(), 4u * 1024u * 1024u, shouldCancel, out[i])) {
+                    loaded = true;
+                    break;
+                }
+            }
         }
+        // pack == 4 (ClassicRomfs) skips both procedural synth and SD overrides to load RomFS directly.
 
-        // 3. Classic RomFS sounds/*.wav fallback (for ClassicRomfs pack or if synth returned empty)
+        // Classic RomFS sounds/*.wav (primary for pack 4, fallback for missing SD sounds in pack 5 or empty synth)
         if (!loaded && !shouldCancel()) {
             const std::string def1 = assetPath(std::string("sounds/") + kSfxMap[i].primary);
             if (!readFilePosixCancellablePred(def1, 4u * 1024u * 1024u, shouldCancel, out[i])) {
@@ -608,7 +615,7 @@ void AudioService::reloadThemeAudio(const std::string& sfxDir, const std::string
 }
 
 void AudioService::setSfxPack(int pack) {
-    const int clamped = std::clamp(pack, 0, static_cast<int>(SfxPack::ClassicRomfs));
+    const int clamped = std::clamp(pack, 0, kSfxPackCustomSd);
     if (clamped == m_sfxPack) return;
     m_sfxPack = clamped;
     if (!m_ready) {
@@ -619,7 +626,7 @@ void AudioService::setSfxPack(int pack) {
 }
 
 void AudioService::previewSfxPack(int pack) {
-    const int clamped = std::clamp(pack, 0, static_cast<int>(SfxPack::ClassicRomfs));
+    const int clamped = std::clamp(pack, 0, kSfxPackCustomSd);
     const bool changed = (clamped != m_sfxPack) || (clamped != m_loadedSfxPack);
     m_sfxPack = clamped;
     if (!m_ready) {

@@ -244,6 +244,7 @@ bool CocoonApp::onCreate() {
     m_sgdb.setZeroKeyFallback(m_cfg.zeroKeyArtFallback);
     m_sgdb.initialize(m_cfg.sgdbApiKey, m_safeModeRecovery ? false : m_cfg.autoFetchSgdb);
     m_sgdb.setHighQuality(m_cfg.heroHighQuality);
+    m_sgdb.setCoverPreloadEnabled(m_cfg.layoutMode == HomeLayoutMode::CinemaCovers);
     m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
     m_social.initialize(m_cfg);
     m_updater.initialize(!m_safeModeRecovery && m_cfg.autoCheckUpdates);
@@ -380,10 +381,11 @@ bool CocoonApp::wantsActiveFrameRate() const {
         }
     }
 
-    // Hero artwork crossfade / opacity fade
+    // Hero artwork crossfade / opacity fade & Artwork Studio live thumbnail loading
     if (m_sgdb.heroFade() < 0.995f) return true;
     const float artOp = m_sgdb.artworkOpacity();
     if (artOp > 0.005f && artOp < 0.995f) return true;
+    if (m_artPickerOpen && (m_sgdb.candidateSearchLoading() || m_sgdb.hasPendingThumbs())) return true;
 
     // Live FFT spectrum visualizer whenever visible & audio is active
     // (HOME mini-FFT drops to Calm/Deep Idle after 25s untouched so battery stays great!)
@@ -2444,9 +2446,11 @@ void CocoonApp::onUpdate(float dt) {
                           || m_theme.palette().useLiquidGlass
                           || (m_cfg.adaptiveAccentGlow && m_cfg.accentPreset == 5)
                           || m_lockScreenOpen;
+    m_sgdb.setCoverPreloadEnabled(m_cfg.layoutMode == HomeLayoutMode::CinemaCovers);
     m_sgdb.setPreloadPaused(!heroVisible || m_heldDir != 0 || !m_lib.ready() ||
                             m_settingsOpen || m_socialOpen || m_musicOpen ||
-                            m_overlay != OverlayScreen::None);
+                            m_artPickerOpen || m_overlay != OverlayScreen::None);
+    constexpr size_t kMaxPreloadNeighbors = 36;
     if (heroVisible) {
         if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
             if (sel->key != m_lastArtKey) {
@@ -2458,15 +2462,15 @@ void CocoonApp::onUpdate(float dt) {
                 }
                 std::vector<ArtRequest> neighbors;
                 const int total = static_cast<int>(m_visible.size());
-                neighbors.reserve(static_cast<size_t>(std::min(total, 80)));
-                for (int dist = 1; dist < total && neighbors.size() < 80; ++dist) {
+                neighbors.reserve(std::min<size_t>(static_cast<size_t>(total), kMaxPreloadNeighbors));
+                for (int dist = 1; dist < total && neighbors.size() < kMaxPreloadNeighbors; ++dist) {
                     for (int dir : {1, -1}) {
                         const int ni = m_selectedIndex + dir * dist;
                         if (ni < 0 || ni >= total) continue;
                         const LibraryEntry* nb = m_visible[ni];
                         if (!nb || nb->kind == EntryKind::Folder || nb->key.empty()) continue;
                         neighbors.push_back(ArtRequest::fromEntry(*nb));
-                        if (neighbors.size() >= 80) break;
+                        if (neighbors.size() >= kMaxPreloadNeighbors) break;
                     }
                 }
                 m_sgdb.setPreloadNeighbors(std::move(neighbors));
@@ -2478,8 +2482,8 @@ void CocoonApp::onUpdate(float dt) {
         if (m_sgdb.preloadProgress().total == 0 && !m_visible.empty()) {
             std::vector<ArtRequest> allArt;
             const int total = static_cast<int>(m_visible.size());
-            allArt.reserve(static_cast<size_t>(std::min(total, 80)));
-            for (int i = 0; i < total && allArt.size() < 80; ++i) {
+            allArt.reserve(std::min<size_t>(static_cast<size_t>(total), kMaxPreloadNeighbors));
+            for (int i = 0; i < total && allArt.size() < kMaxPreloadNeighbors; ++i) {
                 const LibraryEntry* nb = m_visible[i];
                 if (!nb || nb->kind == EntryKind::Folder || nb->key.empty()) continue;
                 allArt.push_back(ArtRequest::fromEntry(*nb));
@@ -2493,12 +2497,17 @@ void CocoonApp::onUpdate(float dt) {
     }
     m_sgdb.update(dt, gpu, ren);
 
-    // Wake Deep Idle immediately whenever background art or extracted accent arrives!
+    // Wake Deep Idle immediately whenever background art, extracted accent, or Art Studio thumbs arrive!
     {
         const uint64_t accVer = m_sgdb.accentVersion();
+        const uint64_t tVer = m_sgdb.thumbVersion();
         const bool heroPendNow = m_sgdb.isFocusedArtPending();
         if (accVer != m_lastAccentVer || (m_lastHeroPending && !heroPendNow)) {
             m_lastAccentVer = accVer;
+            app().requestRedraw();
+        }
+        if (tVer != m_lastThumbVer) {
+            m_lastThumbVer = tVer;
             app().requestRedraw();
         }
         m_lastHeroPending = heroPendNow;
@@ -2893,14 +2902,10 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         openDetailsForSelected(DetailsTab::Info, false);
         return;
     }
-    // [L] -> Cycle iiSU Category Filter Pills when shown on root HOME (unless Discord alert active -> jump!)
+    // [L] -> Always open Discord Social Drawer (jump to alert if active; categories stay on D-Up / touch)
     if (in.isDown(nxui::Button::L)) {
         resetHoldState();
-        if (showCatBar && m_discordAlertTimer <= 0.f) {
-            cycleCategoryFilter(1);
-        } else {
-            openSocialDrawer(m_discordAlertTimer > 0.f);
-        }
+        openSocialDrawer(m_discordAlertTimer > 0.f);
         return;
     }
     // [ZL] / [ZR] -> Fast Page-Skip (5 tiles / 1 page) OR legacy Theme / Picnic when zlZrPageSkip is false
@@ -3925,9 +3930,15 @@ void CocoonApp::renderCategoryPillsBar(nxui::Renderer& ren, float y, int glassTa
         x += w + gap;
     }
 
-    // Compact [L] hint cap right after the last pill
-    if (x + 36.f < 920.f) {
-        draw::drawButtonChip(ren, x + 2.f, y + h * 0.5f, "L", pal, m_fonts);
+    // Subtle D-Up navigation hint (only the top-left Discord pill displays [L])
+    if (!m_categoryBarFocused && x + 48.f < 900.f) {
+        const char* hint = "D-Up";
+        const nxui::Vec2 hsz = m_fonts.micro.measure(hint);
+        const nxui::Rect hr{x + 2.f, y + 3.f, hsz.x + 14.f, h - 6.f};
+        const nxui::Color hbg = pal.isDark ? nxui::Color(0x161B2496u) : pal.surfacePill.withAlpha(0.72f);
+        ren.drawRoundedRect(hr, hbg, hr.height * 0.5f);
+        ren.drawText(hint, {hr.center().x - hsz.x * 0.5f, hr.center().y - hsz.y * 0.5f - 0.5f},
+                     &m_fonts.micro, pal.textMuted);
     }
 }
 
@@ -6031,7 +6042,7 @@ void CocoonApp::handleQuickDrawerInput(const NavDirs& nav, float dt) {
         if (row == 4) {
             cycleHomeLayout(delta);
         } else if (row == 5) {
-            m_cfg.sfxPack = (m_cfg.sfxPack + delta + 5) % 5;
+            m_cfg.sfxPack = (m_cfg.sfxPack + delta + 6) % 6;
             m_audio.previewSfxPack(m_cfg.sfxPack);
             m_cfg.save();
             triggerHapticTick(0.07f, 12);

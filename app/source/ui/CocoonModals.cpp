@@ -1217,14 +1217,24 @@ void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
 
                     ren.drawRoundedRect(rr, pal.isDark ? nxui::Color(0x161922FFu) : nxui::Color(0xE8ECF4FFu), 16.f);
                     const std::string& thumb = !cands[idx].thumbUrl.empty() ? cands[idx].thumbUrl : cands[idx].url;
-                    if (const auto* tex = m_sgdb.getCandidateThumbTexture(thumb); tex && tex->valid()) {
+                    if (const auto* tex = m_sgdb.getCandidateThumbTexture(thumb, cands[idx].url); tex && tex->valid()) {
                         if (m_artPickerTab == 1 || m_artPickerTab == 2) {
                             draw::drawTextureContain(ren, tex, rr.shrunk(10.f), false);
                         } else {
                             draw::drawTextureCoverRounded(ren, tex, rr.shrunk(3.f), 13.f);
                         }
+                    } else if (m_sgdb.hasPendingThumbs()) {
+                        const float pulse = 0.42f + 0.36f * (0.5f + 0.5f * std::sin(m_time * 4.5f + static_cast<float>(vis) * 0.65f));
+                        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView,
+                                                {rr.center().x, rr.center().y - 16.f},
+                                                pal.accentMint.withAlpha(pulse), 30.f);
+                        const char* loadTxt = "Loading...";
+                        const nxui::Vec2 lsz = m_fonts.micro.measure(loadTxt);
+                        ren.drawText(loadTxt, {rr.center().x - lsz.x * 0.5f, rr.center().y + 6.f},
+                                     &m_fonts.micro, pal.textMuted.withAlpha(0.55f + 0.35f * pulse));
                     } else {
-                        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView, rr.center(), pal.textMuted, 30.f);
+                        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView,
+                                                {rr.center().x, rr.center().y - 10.f}, pal.textMuted, 30.f);
                     }
 
                     // Bottom metadata pill (resolution + score + author/style)
@@ -1961,6 +1971,52 @@ void CocoonApp::renderCompanionModal(nxui::Renderer& ren) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 namespace {
+bool containsWordToken(const std::string& hay, const char* word) {
+    const size_t wlen = std::strlen(word);
+    if (wlen == 0 || hay.size() < wlen) return false;
+    size_t pos = 0;
+    while ((pos = hay.find(word, pos)) != std::string::npos) {
+        const bool leftOk = (pos == 0) || !std::isalpha(static_cast<unsigned char>(hay[pos - 1]));
+        const bool rightOk = (pos + wlen >= hay.size()) || !std::isalpha(static_cast<unsigned char>(hay[pos + wlen]));
+        if (leftOk && rightOk) return true;
+        pos += 1;
+    }
+    return false;
+}
+
+bool isExcludedPickUtility(const LibraryEntry& e) {
+    if (e.kind == EntryKind::HomebrewNro) return true;
+    if (e.kind == EntryKind::TicoRom) return false; // Playable retro ROMs are always eligible
+
+    static constexpr const char* kSubstrTokens[] = {
+        "hbmenu", "homebrew menu", "sphaira", "tinfoil", "awoo", "goldleaf",
+        "jksv", "chrysalis", "cocoon", "cardsnx", "switchu", "heliumnx",
+        "fizeau", "sys-clk", "edizon", "ftpd", "retroarch",
+        "aio-switch-updater", "nxdumptool", "checkpoint", "daybreak",
+        "tinwoo", "hekate", "chromium", "browsenx", "netsurf", "brewser",
+        "tinleaf", "lithium", "nx-shell", "nxshell", "moonlightnx", "chiaki",
+        "sysdvr", "nxmp", "switchfin", "youtube", "crunchyroll",
+        "dbinx", "ticonx",
+    };
+    static constexpr const char* kWordTokens[] = {
+        "dbi", "tico", "hulu", "moonlight", "breeze", "twitch",
+    };
+
+    auto matches = [&](const std::string& raw) -> bool {
+        if (raw.empty()) return false;
+        const std::string lo = toLowerAsciiModal(raw);
+        for (const char* tok : kSubstrTokens) {
+            if (lo.find(tok) != std::string::npos) return true;
+        }
+        for (const char* tok : kWordTokens) {
+            if (containsWordToken(lo, tok)) return true;
+        }
+        return false;
+    };
+
+    return matches(e.title) || matches(e.englishTitle);
+}
+
 void rebuildPickPoolAndSpin(Config& cfg,
                             LibraryManager& lib,
                             SystemInfo& sys,
@@ -2004,7 +2060,9 @@ void rebuildPickPoolAndSpin(Config& cfg,
 
     for (const auto& up : lib.allItems()) {
         if (!up || up->kind == EntryKind::Folder) continue;
+        if (up->kind == EntryKind::HomebrewNro) continue;
         if (cfg.isHidden(up->key)) continue;
+        if (isExcludedPickUtility(*up)) continue;
 
         const uint64_t psec = playSecFor(*up);
         const uint8_t st = cfg.getGameStatus(up->key);
@@ -2053,7 +2111,6 @@ void rebuildPickPoolAndSpin(Config& cfg,
         else if (psec < 5ULL * 3600ULL)    w *= 1.3f;
 
         if (fav) w *= 1.4f;
-        if (up->kind == EntryKind::HomebrewNro) w *= 0.45f;
         if (up->key == prevWinner) w *= 0.25f;
 
         outKeys.push_back(up->key);

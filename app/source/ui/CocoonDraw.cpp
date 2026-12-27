@@ -42,6 +42,19 @@ void drawTopSpecularHighlight(nxui::Renderer& ren, const nxui::Rect& r, float ra
                         th * 0.5f);
 }
 
+// Mode-aware top specular helper: very subtle on Frosted Glass (<= 0.14) and Light porcelain
+// cards (<= 0.35), and NEVER drawn on Dark Mode (avoids stray white horizontal lines on dark pills/tiles).
+void drawSurfaceTopSpecular(nxui::Renderer& ren, const nxui::Rect& r, float radius,
+                            const CocoonPalette& pal,
+                            float lightAlpha = 0.30f, float glassAlpha = 0.12f,
+                            float thickness = 1.6f) {
+    if (pal.useLiquidGlass) {
+        drawTopSpecularHighlight(ren, r, radius, std::min(glassAlpha, 0.14f), thickness);
+    } else if (!pal.isDark) {
+        drawTopSpecularHighlight(ren, r, radius, std::min(lightAlpha, 0.35f), thickness);
+    }
+}
+
 std::string toUpperAscii(const std::string& in) {
     std::string out = in;
     for (char& ch : out) {
@@ -325,16 +338,15 @@ void drawSurface(nxui::Renderer& ren, const nxui::Rect& r, float radius,
         gs.opacityMultiplier = 0.34f;
         ren.drawLiquidGlass(glassTarget, r, radius, pal.surfacePill, pal.glassOpacity, 0.15f);
         ren.drawRoundedRect(r, pal.surfacePill.withAlpha(pal.surfacePill.a * 0.52f), radius);
-        drawTopSpecularHighlight(ren, r, radius, 0.36f, 2.2f);
+        drawTopSpecularHighlight(ren, r, radius, 0.12f, 1.6f);
         ren.drawRoundedRectOutline(r, pal.surfacePillBorder, radius, 1.3f);
         return;
     }
 
     const nxui::Color bg = overrideBg ? *overrideBg : pal.surfacePill;
     ren.drawRoundedRect(r, bg, radius);
-    // Glossy Wii U / Cocoon porcelain top specular bevel
-    const float specAlpha = pal.useLiquidGlass ? 0.34f : (pal.isDark ? 0.15f : 0.78f);
-    drawTopSpecularHighlight(ren, r, radius, specAlpha, 2.2f);
+    // Subtle top specular bevel on Light porcelain / Frosted Glass only (never Dark Mode)
+    drawSurfaceTopSpecular(ren, r, radius, pal, 0.32f, 0.12f, 1.6f);
     if (!pal.isDark && r.width >= 24.f && r.height >= 20.f) {
         ren.drawRoundedRectOutline(r.shrunk(1.f), nxui::Color(1.f, 1.f, 1.f, 0.48f),
                                    std::max(0.f, radius - 1.f), 1.f);
@@ -568,8 +580,8 @@ void drawCocoonFolder(nxui::Renderer& ren, const nxui::Rect& r,
     const nxui::Color tabColor = entry.folderColorTop.lighter(1.12f);
     const nxui::Rect tabRect{r.x + 1.f, r.y, tabW, tabH + rad};
     ren.drawRoundedRect(tabRect, tabColor, rad * 0.65f);
-    drawTopSpecularHighlight(ren, {tabRect.x, tabRect.y, tabRect.width, tabH},
-                             rad * 0.65f, pal.isDark ? 0.22f : 0.36f, 1.8f);
+    drawSurfaceTopSpecular(ren, {tabRect.x, tabRect.y, tabRect.width, tabH},
+                           rad * 0.65f, pal, 0.26f, 0.12f, 1.5f);
 
     // Main folder body slightly lower than tab top
     const float bodyY = r.y + r.height * 0.11f;
@@ -580,8 +592,8 @@ void drawCocoonFolder(nxui::Renderer& ren, const nxui::Rect& r,
     ren.drawRoundedRect(body, entry.folderColorTop, rad);
     ren.drawRoundedRect({body.x, body.y + body.height * 0.48f, body.width, body.height * 0.52f},
                         entry.folderColorBot.withAlpha(0.55f), rad);
-    // Glossy Wii U / Cocoon top specular highlight strip + soft inner bevel
-    drawTopSpecularHighlight(ren, body, rad, pal.useLiquidGlass ? 0.48f : (pal.isDark ? 0.32f : 0.46f), 2.4f);
+    // Subtle top specular highlight on Light/Glass only + soft inner bevel
+    drawSurfaceTopSpecular(ren, body, rad, pal, 0.28f, 0.14f, 1.6f);
     ren.drawRoundedRectOutline(body.shrunk(1.f), nxui::Color(1.f, 1.f, 1.f, 0.38f),
                                std::max(4.f, rad - 1.f), 1.5f);
 
@@ -696,11 +708,11 @@ void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
     // Outer Cocoon bezel frame (porcelain white in Light, dark slate in Dark, frosted glass in Glass mode)
     if (pal.useLiquidGlass && glassTarget >= 0) {
         ren.drawLiquidGlass(glassTarget, r, rad, pal.tileFrame, 0.72f, 0.1f);
-        drawTopSpecularHighlight(ren, r, rad, 0.42f, 2.2f);
+        drawTopSpecularHighlight(ren, r, rad, 0.12f, 1.6f);
         ren.drawRoundedRectOutline(r, nxui::Color(1.f, 1.f, 1.f, 0.36f), rad, 1.3f);
     } else {
         ren.drawRoundedRect(r, pal.tileFrame, rad);
-        drawTopSpecularHighlight(ren, r, rad, pal.isDark ? 0.20f : 0.85f, 2.2f);
+        drawSurfaceTopSpecular(ren, r, rad, pal, 0.32f, 0.12f, 1.6f);
         ren.drawRoundedRectOutline(r, pal.surfacePillBorder, rad, 1.f);
     }
 
@@ -719,7 +731,6 @@ void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
         ren.drawRoundedRectOutline({inner.center().x - badgeR, inner.center().y - badgeR, badgeR * 2.f, badgeR * 2.f},
                                    pal.accentMint, badgeR, 2.2f);
         drawGlyphCentered(ren, fonts.icons, icon::kGift, inner.center(), pal.accentMint, badgeR * 1.15f);
-        drawTopSpecularHighlight(ren, inner, innerRad, pal.isDark ? 0.24f : 0.38f, 2.0f);
         return;
     }
 
@@ -741,8 +752,7 @@ void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
                      &fonts.heading, nxui::Color::white());
     }
 
-    // Delicate Wii U / Cocoon glass top specular gleam + hairline separation over icon artwork
-    drawTopSpecularHighlight(ren, inner, innerRad, pal.useLiquidGlass ? 0.40f : (pal.isDark ? 0.25f : 0.34f), 2.0f);
+    // Subtle hairline separation around icon artwork (never draw flat white bars over artwork)
     ren.drawRoundedRectOutline(inner,
                                pal.isDark ? nxui::Color(1.f, 1.f, 1.f, 0.16f) : nxui::Color(0.f, 0.f, 0.f, 0.08f),
                                innerRad, 1.f);
@@ -1005,12 +1015,6 @@ void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
         if (active) ir.y -= 2.5f;
 
         ren.drawCircle(ir.center(), ir.width * 0.5f, specs[i].bg);
-        if (i > 0) {
-            // Subtle Wii U / 3DS enamel top gloss on colored circular dock pods
-            ren.drawRoundedRect({ir.center().x - ir.width * 0.24f, ir.y + 3.f,
-                                 ir.width * 0.48f, 3.f},
-                                nxui::Color(1.f, 1.f, 1.f, 0.28f), 1.5f);
-        }
         drawGlyphCentered(ren, fonts.icons, specs[i].glyph, ir.center(), specs[i].fg,
                           active ? 24.f : 21.f);
         if (i == 7 && settingsBadge) {
@@ -1052,11 +1056,10 @@ void drawPlatformMicroBadge(nxui::Renderer& r, nxui::Font& font,
     const float rad = 6.f;
     const nxui::Rect badge{x, y, bw, bh};
 
-    // Crisp drop shadow + vibrant colored pill + delicate top gloss + hairline white rim
+    // Crisp drop shadow + vibrant colored pill + hairline white rim
     r.drawRoundedRect({badge.x, badge.y + 1.5f, badge.width, badge.height},
                       nxui::Color(0.f, 0.f, 0.f, 0.36f), rad);
     r.drawRoundedRect(badge, st.color, rad);
-    drawTopSpecularHighlight(r, badge, rad, 0.32f, 1.5f);
     r.drawRoundedRectOutline(badge, nxui::Color(1.f, 1.f, 1.f, 0.42f), rad, 1.f);
 
     if (font.valid()) {
@@ -1078,7 +1081,6 @@ void drawGameStatusBadge(nxui::Renderer& r, nxui::Font& font,
     r.drawRoundedRect({badge.x, badge.y + 1.5f, badge.width, badge.height},
                       nxui::Color(0.f, 0.f, 0.f, 0.32f), rad);
     r.drawRoundedRect(badge, m.bg, rad);
-    drawTopSpecularHighlight(r, badge, rad, 0.30f, 1.5f);
     r.drawRoundedRectOutline(badge, m.border, rad, 1.f);
 
     const float textW = m.textSz.x * m.scale;
@@ -1106,8 +1108,7 @@ void drawSectionCard(nxui::Renderer& r, nxui::Font& font,
 
     drawShadow(r, rect, rad, pal.isDark ? 0.24f : 0.11f);
     r.drawRoundedRect(rect, pal.cardBg, rad);
-    drawTopSpecularHighlight(r, rect, rad,
-                             pal.useLiquidGlass ? 0.34f : (pal.isDark ? 0.14f : 0.72f), 2.0f);
+    drawSurfaceTopSpecular(r, rect, rad, pal, 0.30f, 0.12f, 1.6f);
     if (!pal.isDark && rect.width >= 28.f && rect.height >= 24.f) {
         r.drawRoundedRectOutline(rect.shrunk(1.f), nxui::Color(1.f, 1.f, 1.f, 0.48f),
                                  std::max(0.f, rad - 1.f), 1.f);
@@ -1160,7 +1161,7 @@ void drawPillToggle(nxui::Renderer& r, const CocoonPalette& pal,
     const nxui::Color offBg = pal.isDark ? nxui::Color(0x393F4DFFu) : nxui::Color(0xCBD3E2FFu);
     const nxui::Color trackCol = nxui::Color::lerp(offBg, pal.accentMint, p);
     r.drawRoundedRect(track, trackCol, kRad);
-    drawTopSpecularHighlight(r, track, kRad, pal.isDark ? 0.16f : 0.28f, 1.5f);
+    drawSurfaceTopSpecular(r, track, kRad, pal, 0.24f, 0.12f, 1.4f);
 
     const nxui::Color rimCol = focused
         ? pal.accentMint.lighter(1.15f)
@@ -1224,7 +1225,7 @@ void drawSliderBar(nxui::Renderer& r, nxui::Font& font,
         const float fillW = std::clamp(trackW * val, trackH, trackW);
         const nxui::Rect fill{trackX, trackY, fillW, trackH};
         r.drawRoundedRect(fill, pal.accentMint, trackRad);
-        drawTopSpecularHighlight(r, fill, trackRad, 0.32f, 1.5f);
+        drawSurfaceTopSpecular(r, fill, trackRad, pal, 0.24f, 0.12f, 1.4f);
     }
 
     // Circular knob
@@ -1372,7 +1373,7 @@ void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
         }
     }
 
-    drawTopSpecularHighlight(r, barRect, barRad, pal.isDark ? 0.16f : 0.36f, 1.8f);
+    drawSurfaceTopSpecular(r, barRect, barRad, pal, 0.28f, 0.12f, 1.5f);
     r.drawRoundedRectOutline(barRect, pal.surfacePillBorder, barRad, 1.f);
 
     if (showLegend) {
@@ -1506,8 +1507,7 @@ void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
 
     drawShadow(r, rect, rad, pal.isDark ? 0.28f : 0.13f);
     r.drawRoundedRect(rect, pal.cardBg, rad);
-    drawTopSpecularHighlight(r, rect, rad,
-                             pal.useLiquidGlass ? 0.36f : (pal.isDark ? 0.15f : 0.78f), 2.2f);
+    drawSurfaceTopSpecular(r, rect, rad, pal, 0.32f, 0.12f, 1.6f);
     const nxui::Color rimCol = nxui::Color::lerp(pal.surfacePillBorder, pal.accentMint.withAlpha(0.36f), 0.45f);
     r.drawRoundedRectOutline(rect, rimCol, rad, 1.2f);
 
@@ -1580,7 +1580,7 @@ void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
         const float pw = std::min(rect.width - 40.f, hsz.x * sc + 30.f);
         const nxui::Rect pill{rect.center().x - pw * 0.5f, cy, pw, hintH};
         r.drawRoundedRect(pill, pal.accentMint.withAlpha(pal.isDark ? 0.22f : 0.15f), hintH * 0.5f);
-        drawTopSpecularHighlight(r, pill, hintH * 0.5f, pal.isDark ? 0.18f : 0.45f, 1.6f);
+        drawSurfaceTopSpecular(r, pill, hintH * 0.5f, pal, 0.28f, 0.12f, 1.5f);
         r.drawRoundedRectOutline(pill, pal.accentMint.withAlpha(0.76f), hintH * 0.5f, 1.2f);
         const nxui::Color txtCol = pal.isDark ? nxui::Color::white() : pal.accentMint.darker(0.72f);
         r.drawText(fitHint,
@@ -1629,7 +1629,7 @@ void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
     const nxui::Rect pill{x, y, totalW, kH};
     drawShadow(r, pill, kRad, pal.isDark ? 0.22f : 0.10f);
     r.drawRoundedRect(pill, pal.surfacePill, kRad);
-    drawTopSpecularHighlight(r, pill, kRad, pal.isDark ? 0.16f : 0.72f, 1.6f);
+    drawSurfaceTopSpecular(r, pill, kRad, pal, 0.30f, 0.12f, 1.5f);
     r.drawRoundedRectOutline(pill, pal.surfacePillBorder, kRad, 1.f);
 
     float cx = x + padL;
@@ -1735,7 +1735,7 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
 
     // Outer porcelain/glass frame
     r.drawRoundedRect(rect, pal.tileFrame, rad);
-    drawTopSpecularHighlight(r, rect, rad, pal.useLiquidGlass ? 0.42f : (pal.isDark ? 0.22f : 0.85f), 2.2f);
+    drawSurfaceTopSpecular(r, rect, rad, pal, 0.32f, 0.12f, 1.6f);
     r.drawRoundedRectOutline(rect, pal.surfacePillBorder, rad, 1.f);
 
     const float pad = std::max(3.5f, rect.width * 0.028f);
@@ -1769,7 +1769,6 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
             const float iconRad = std::min(16.f, iconSide * 0.18f);
             drawShadow(r, iconRect, iconRad, 0.32f);
             drawTextureCoverRounded(r, fallbackIcon, iconRect, iconRad);
-            drawTopSpecularHighlight(r, iconRect, iconRad, 0.34f, 1.8f);
             r.drawRoundedRectOutline(iconRect, nxui::Color(1.f, 1.f, 1.f, 0.32f), iconRad, 1.1f);
         } else if (font.valid() && !title.empty()) {
             std::string init;
@@ -1785,8 +1784,7 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
         }
     }
 
-    // Glossy top-edge glass sheen + hairline border over poster art
-    drawTopSpecularHighlight(r, inner, innerRad, pal.useLiquidGlass ? 0.40f : 0.32f, 2.2f);
+    // Subtle hairline border around poster art (never draw flat white bars over artwork)
     r.drawRoundedRectOutline(inner, nxui::Color(1.f, 1.f, 1.f, 0.18f), innerRad, 1.f);
 
     // Rounded bottom scrim matching innerRad (no sharp corners protruding past rounded frame)

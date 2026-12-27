@@ -68,6 +68,7 @@ enum class SetId : int {
     GridColumns,
     ShelfRows,
     SortMode,
+    FolderPlacement,
     CategoryPills,
     FolderPeekIcons,
     PlatformBadges,
@@ -881,6 +882,10 @@ static std::vector<SettingRow> buildTabSettingsRows(
         addCycle(SetId::SortMode, "Home & Navigation", "Sort Library", sortModeLabel(cfg.sortMode),
                  "Order games by Last Played, A-Z Alphabetical (with A-Z edge scrubber), Most Played, Favorites, or Custom Order.",
                  draw::icon::kSort);
+        addCycle(SetId::FolderPlacement, "Home & Navigation", "Folder Position",
+                 Config::folderPlacementName(cfg.folderPlacement),
+                 "Place folders at the start of HOME, move them to the end, or hide folders completely.",
+                 draw::icon::kFolder);
         addToggle(SetId::CategoryPills, "Home & Navigation", "Category Filter Pills", cfg.showCategoryPills,
                   "Show the iiSU quick-filter pill bar (All / Switch / Retro / Homebrew / Favorites / Playing / Backlog) on HOME.",
                   draw::icon::kFilter);
@@ -1121,7 +1126,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
         // Audio & Sound Packs
         addCycle(SetId::SfxPack, "Audio & Sound Packs", "SFX Sound Pack (Audition)",
                  Config::sfxPackName(cfg.sfxPack),
-                 "Switch procedural Nintendo-inspired UI sound packs (plays an instant preview chime!).",
+                 "Choose procedural retro-Nintendo SFX packs, Classic RomFS, or Custom / SD Sounds (uses your own WAVs in switch/ChrysalisNX/sounds/).",
                  draw::icon::kSparkle);
         addCycle(SetId::AmbientBgmMode, "Audio & Sound Packs", "Cozy Ambient BGM",
                  ambientBgmLabel(cfg.ambientBgmMode),
@@ -1690,6 +1695,15 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
+            return;
+        }
+        case SetId::FolderPlacement: {
+            m_cfg.folderPlacement = (m_cfg.folderPlacement + step + 3) % 3;
+            m_cfg.save();
+            rebuildVisibleList(true);
+            m_audio.play(SoundId::Tab);
+            triggerHapticTick();
+            showToast(std::string("Folder Position: ") + Config::folderPlacementName(m_cfg.folderPlacement), 1.8f);
             return;
         }
         case SetId::CategoryPills:
@@ -2277,7 +2291,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         }
         case SetId::SfxPack: {
-            m_cfg.sfxPack = (m_cfg.sfxPack + step + 5) % 5;
+            m_cfg.sfxPack = (m_cfg.sfxPack + step + 6) % 6;
             m_cfg.save();
             m_audio.previewSfxPack(m_cfg.sfxPack);
             triggerHapticTick(0.06f, 12);

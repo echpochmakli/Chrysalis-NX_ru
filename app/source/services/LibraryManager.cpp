@@ -2029,16 +2029,20 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
         f->folderItemCount = cnt;
     }
 
+    const int folderPlacement = std::clamp(cfg.folderPlacement, 0, 2);
+
     std::vector<LibraryEntry*> foldersOut;
     std::vector<LibraryEntry*> gamesOut;
 
     if (folderId.empty()) {
-        for (auto& f : m_folders) {
-            if (f->folderId == "hb" && !cfg.showHomebrewFolder) continue;
-            foldersOut.push_back(f.get());
-        }
-        for (auto& cf : m_customFolders) {
-            foldersOut.push_back(cf.get());
+        if (folderPlacement != 2) { // 2 = Hidden: omit all folders from root HOME view
+            for (auto& f : m_folders) {
+                if (f->folderId == "hb" && !cfg.showHomebrewFolder) continue;
+                foldersOut.push_back(f.get());
+            }
+            for (auto& cf : m_customFolders) {
+                foldersOut.push_back(cf.get());
+            }
         }
         for (auto& e : m_items) {
             if (cfg.isHidden(e->key)) continue;
@@ -2100,10 +2104,6 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
 
     // Apply Sort Mode (Custom Order lets users freely reorder Home folders + games & folder contents!)
     if (cfg.sortMode == SortMode::Custom) {
-        out.reserve(foldersOut.size() + gamesOut.size());
-        out.insert(out.end(), foldersOut.begin(), foldersOut.end());
-        out.insert(out.end(), gamesOut.begin(), gamesOut.end());
-
         const std::vector<std::string>* orderVec = nullptr;
         if (folderId.empty()) {
             if (!cfg.customOrder.empty()) orderVec = &cfg.customOrder;
@@ -2112,6 +2112,7 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
             if (it != cfg.customFolderOrders.end() && !it->second.empty())
                 orderVec = &it->second;
         }
+
         if (orderVec) {
             std::unordered_map<std::string, size_t> rank;
             rank.reserve(orderVec->size());
@@ -2123,14 +2124,39 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
                 auto it = rank.find(e->key);
                 return (it != rank.end()) ? it->second : kUnranked;
             };
-            std::stable_sort(out.begin(), out.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
+            auto cmpRank = [&](const LibraryEntry* a, const LibraryEntry* b) {
                 return getRank(a) < getRank(b);
-            });
+            };
+
+            if (folderId.empty() && folderPlacement == 1) {
+                // End placement: all non-folder games first (respecting custom order), then all folders at the end
+                std::stable_sort(gamesOut.begin(), gamesOut.end(), cmpRank);
+                std::stable_sort(foldersOut.begin(), foldersOut.end(), cmpRank);
+                out.reserve(gamesOut.size() + foldersOut.size());
+                out.insert(out.end(), gamesOut.begin(), gamesOut.end());
+                out.insert(out.end(), foldersOut.begin(), foldersOut.end());
+                return out;
+            }
+
+            out.reserve(foldersOut.size() + gamesOut.size());
+            out.insert(out.end(), foldersOut.begin(), foldersOut.end());
+            out.insert(out.end(), gamesOut.begin(), gamesOut.end());
+            std::stable_sort(out.begin(), out.end(), cmpRank);
+            return out;
+        }
+
+        out.reserve(foldersOut.size() + gamesOut.size());
+        if (folderId.empty() && folderPlacement == 1) {
+            out.insert(out.end(), gamesOut.begin(), gamesOut.end());
+            out.insert(out.end(), foldersOut.begin(), foldersOut.end());
+        } else {
+            out.insert(out.end(), foldersOut.begin(), foldersOut.end());
+            out.insert(out.end(), gamesOut.begin(), gamesOut.end());
         }
         return out;
     }
 
-    // Apply Sort Mode to game entries (folders stay neatly at the front!)
+    // Apply Sort Mode to game entries (folders placed per cfg.folderPlacement: Start / End / Hidden)
     if (cfg.sortMode == SortMode::Alphabetical) {
         std::stable_sort(gamesOut.begin(), gamesOut.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
             return toLowerStr(displayTitle(*a, cfg)) < toLowerStr(displayTitle(*b, cfg));
@@ -2156,8 +2182,13 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
     }
 
     out.reserve(foldersOut.size() + gamesOut.size());
-    out.insert(out.end(), foldersOut.begin(), foldersOut.end());
-    out.insert(out.end(), gamesOut.begin(), gamesOut.end());
+    if (folderId.empty() && folderPlacement == 1) {
+        out.insert(out.end(), gamesOut.begin(), gamesOut.end());
+        out.insert(out.end(), foldersOut.begin(), foldersOut.end());
+    } else {
+        out.insert(out.end(), foldersOut.begin(), foldersOut.end());
+        out.insert(out.end(), gamesOut.begin(), gamesOut.end());
+    }
     return out;
 }
 

@@ -552,6 +552,7 @@ private:
     // Hero artwork focus key tracker (crossfade + GPU slots owned safely by m_sgdb!)
     std::string             m_lastArtKey;
     uint64_t                m_lastAccentVer = ~0ULL;
+    uint64_t                m_lastThumbVer = 0;
     uint64_t                m_lastMostPlayedStatsRev = ~0ULL;
     bool                    m_lastHeroPending = false;
     bool                    m_lastThemeWallValid = false;

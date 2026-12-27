@@ -90,10 +90,11 @@ struct Config {
     int returnAnimStyle = 0;          // 0=Smooth Shrink, 1=Crossfade, 2=Off
 
     // v2.0 iiSU / Cocoon / OG Nintendo audio, aesthetic & QoL settings
-    int sfxPack = 1;                  // 0=Chrysalis Glass, 1=Plaza Warm, 2=Pocket Crisp, 3=Wii Minimal, 4=Classic RomFS
+    int sfxPack = 1;                  // 0=Chrysalis Glass, 1=Plaza Warm, 2=Pocket Crisp, 3=Wii Minimal, 4=Classic RomFS, 5=Custom / SD Sounds
     int ambientBgmMode = 1;           // 0=Off, 1=Auto Fallback, 2=Always Cozy Ambient
     int accentPreset = 5;             // 0=Cocoon Mint, 1=Wii U Sky, 2=iiSU Violet, 3=Famicom Coral, 4=Sakura Peach, 5=Adaptive Game Art
     int gridColumns = 5;              // Full Grid tile density (4..7 columns)
+    int folderPlacement = 0;          // 0=Start, 1=End, 2=Hidden (root HOME view)
     bool showCategoryPills = true;    // iiSU quick category filter pill bar on HOME
     bool tactileHaptics = true;       // Subtle Joy-Con HD Rumble micro-clicks on UI actions
     bool zlZrPageSkip = true;         // ZL/ZR fast page-skip on HOME shelf & grid
@@ -160,6 +161,7 @@ struct Config {
     static const char* gameStatusLabel(uint8_t status);
     static const char* sfxPackName(int pack);
     static const char* accentPresetName(int preset);
+    static const char* folderPlacementName(int mode);
 };
 
 } // namespace cocoon

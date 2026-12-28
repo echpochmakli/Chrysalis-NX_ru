@@ -106,6 +106,7 @@ public:
     bool start(const CompanionCallbacks& callbacks = {});
 
     // Stop the server and cleanly join the worker thread (<= ~100ms).
+    void requestStop() { m_stop.store(true, std::memory_order_release); }
     void stop();
     void shutdown() { stop(); }
 

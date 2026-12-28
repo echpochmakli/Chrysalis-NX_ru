@@ -35,6 +35,7 @@ public:
     ~AlbumManager() { shutdown(); }
 
     void startScan();
+    void requestStop();
     void shutdown();
 
     void pumpUploads(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxPerFrame = 2);

@@ -50,6 +50,7 @@ public:
 
     void initialize(const Config& cfg);
     void updateConfig(const Config& cfg);
+    void requestStop();
     void shutdown();
 
     void refreshNow();

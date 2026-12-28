@@ -307,13 +307,26 @@ void SpotifyService::initialize() {
     loadDisk();
     m_stop.store(false);
     if (!m_thread.joinable()) {
-        m_thread = std::thread(&SpotifyService::workerLoop, this);
+        m_thread = std::thread([this]() {
+            while (!m_stop.load()) {
+                try {
+                    workerLoop();
+                    break;
+                } catch (...) {
+                    svcSleepThread(50'000'000ULL);
+                }
+            }
+        });
     }
 }
 
-void SpotifyService::shutdown() {
+void SpotifyService::requestStop() {
     m_stop.store(true);
     m_cv.notify_all();
+}
+
+void SpotifyService::shutdown() {
+    requestStop();
     if (m_thread.joinable()) m_thread.join();
     closeLoginServer();
     std::lock_guard<std::mutex> lk(m_mutex);
@@ -808,7 +821,7 @@ long SpotifyService::httpRequest(void* curlHandle, const char* method, const std
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.1.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.1.1");
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 4L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -838,7 +851,9 @@ long SpotifyService::httpRequest(void* curlHandle, const char* method, const std
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     auto resetCb = [&outBody]() { outBody.clear(); };
-    CURLcode rc = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, resetCb);
+    CURLcode rc = switchu::tls::perform(
+        curl, url, switchu::tls::kHomeCerts, resetCb,
+        [this]() { return m_stop.load(std::memory_order_relaxed); });
     if (rc != CURLE_OK && isTlsFailure(rc) && !m_stop.load()) {
         outBody.clear();
         curl_easy_setopt(curl, CURLOPT_CAINFO, static_cast<const char*>(nullptr));

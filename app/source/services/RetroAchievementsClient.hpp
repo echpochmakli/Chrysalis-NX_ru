@@ -54,6 +54,7 @@ public:
     ~RetroAchievementsClient() { shutdown(); }
 
     void initialize(const std::string& username, const std::string& apiKey);
+    void requestStop();
     void shutdown();
 
     void refreshUserSummary();

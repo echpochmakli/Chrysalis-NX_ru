@@ -97,6 +97,7 @@ public:
     ~YtMusicService() { shutdown(); }
 
     void initialize();
+    void requestStop();
     void shutdown();
     void update(); // Main-thread lightweight tick (handles Repeat & auto-next when a track ends)
 

@@ -30,6 +30,19 @@ void ensureDirsOnce() {
 
 // Configuration load/save helpers for Chrysalis-NX
 
+void computeBufferSig(const std::string& data, bool trailingNewline, uint64_t& outSize, uint64_t& outHash) {
+    outSize = static_cast<uint64_t>(data.size()) + (trailingNewline ? 1ULL : 0ULL);
+    outHash = 14695981039346656037ULL;
+    for (unsigned char c : data) {
+        outHash ^= c;
+        outHash *= 1099511628211ULL;
+    }
+    if (trailingNewline) {
+        outHash ^= static_cast<uint8_t>('\n');
+        outHash *= 1099511628211ULL;
+    }
+}
+
 bool computeFileSig(const char* path, uint64_t& outSize, uint64_t& outHash) {
     outSize = 0;
     outHash = 14695981039346656037ULL;
@@ -101,6 +114,7 @@ struct AsyncConfigWriter {
         worker = std::thread([this]() {
             moveToWorkerCores();
             while (true) {
+                try {
                 std::string payload;
                 {
                     std::unique_lock<std::mutex> lk(mu);
@@ -126,6 +140,11 @@ struct AsyncConfigWriter {
                     writing = false;
                 }
                 doneCv.notify_all();
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    writing = false;
+                    doneCv.notify_all();
+                }
             }
         });
     }
@@ -606,12 +625,27 @@ void Config::save() const {
 
 void Config::saveSync() const {
     ensureDirsOnce();
-    std::string serialized = serializeConfigJson(*this);
-    if (!serialized.empty()) {
-        cfgWriter().enqueue(std::move(serialized));
-    }
+    // Drain any already-queued async write first so m_diskSize/m_diskHash reflect disk.
     uint64_t sz = 0, h = 0;
     bool has = false;
+    cfgWriter().flush(sz, h, has);
+    if (has) {
+        m_diskSize = sz;
+        m_diskHash = h;
+    }
+
+    std::string serialized = serializeConfigJson(*this);
+    if (serialized.empty()) return;
+
+    // Skip redundant SD write + fsdevCommitDevice("sdmc") (~500ms) when config is unchanged.
+    uint64_t memSz = 0, memHash = 0;
+    computeBufferSig(serialized, true, memSz, memHash);
+    if (m_diskSize != 0 && m_diskSize == memSz && m_diskHash == memHash) {
+        return;
+    }
+
+    cfgWriter().enqueue(std::move(serialized));
+    has = false;
     cfgWriter().flush(sz, h, has);
     if (has) {
         m_diskSize = sz;

@@ -411,6 +411,29 @@ uint64_t makeIconSourceSig(const std::string& path, uint64_t fileSize, int64_t m
     return h ? h : 1ULL;
 }
 
+std::string sanitizeArtKeyLib(const std::string& key) {
+    std::string out;
+    out.reserve(key.size());
+    for (unsigned char c : key) {
+        if (std::isalnum(c) || c == '_' || c == '-') out.push_back(static_cast<char>(c));
+        else out.push_back('_');
+    }
+    if (out.size() > 64) out = out.substr(out.size() - 64);
+    return out;
+}
+
+std::string findCustomArtIconByKey(const std::string& key) {
+    if (key.empty()) return {};
+    const std::string dir = std::string(Config::kCustomArtDir) + "/" + sanitizeArtKeyLib(key);
+    return firstExisting({
+        dir + "/icon.img",
+        dir + "/icon.png",
+        dir + "/icon.jpg",
+        dir + "/icon.jpeg",
+        dir + "/icon.webp",
+    });
+}
+
 std::string findSwitchCustomIcon(uint64_t titleId) {
     if (titleId == 0) return {};
     char tidHex[20]{};
@@ -420,9 +443,11 @@ std::string findSwitchCustomIcon(uint64_t titleId) {
     const std::string cxDir = std::string("sdmc:/config/CardsNX/steamgriddb/") + tidHex;
     const std::string cnDir = std::string(Config::kSgdbCacheDir) + "/" + tidHex;
     return firstExisting({
+        caDir + "/icon.img",
         caDir + "/icon.png",
         caDir + "/icon.jpg",
-        caDir + "/icon.img",
+        caDir + "/icon.jpeg",
+        caDir + "/icon.webp",
         cnDir + "/icon.img",
         suDir + "/gridsquare.img",
         suDir + "/icon.img",
@@ -1007,17 +1032,28 @@ void LibraryManager::startScan(const Config& cfg) {
     }
 
     if (m_scanThread.joinable()) m_scanThread.join();
-    m_scanThread = std::thread(&LibraryManager::scanWorker, this, cfg.showHomebrewFolder);
+    const bool incHb = cfg.showHomebrewFolder;
+    m_scanThread = std::thread([this, incHb]() {
+        try {
+            scanWorker(incHb);
+        } catch (...) {
+            m_ready.store(true);
+        }
+    });
 
     if (!m_iconThread.joinable()) {
         m_iconThread = std::thread(&LibraryManager::iconWorkerLoop, this);
     }
 }
 
-void LibraryManager::shutdown() {
+void LibraryManager::requestStop() {
     m_stop.store(true);
     m_iconCv.notify_all();
     m_softInfoCv.notify_all();
+}
+
+void LibraryManager::shutdown() {
+    requestStop();
     if (m_scanThread.joinable()) m_scanThread.join();
     if (m_iconThread.joinable()) m_iconThread.join();
     if (m_softInfoThread.joinable()) m_softInfoThread.join();
@@ -1462,6 +1498,7 @@ void LibraryManager::iconWorkerLoop() {
     moveToWorkerCores();
     std::unique_ptr<NsApplicationControlData> lazyIconBuf;
     while (!m_stop.load()) {
+        try {
         IconJob job;
         {
             std::unique_lock<std::mutex> lk(m_mutex);
@@ -1476,9 +1513,12 @@ void LibraryManager::iconWorkerLoop() {
         uint64_t srcSig = 0;
         const uint64_t cacheId = (job.titleId != 0) ? job.titleId : extraIconCacheId(job.key);
 
-        // P1 FIX: Resolve custom Switch icon overrides BEFORE probing .raw disk cache so
-        // SwitchU/CardsNX/Chrysalis custom icons and post-update game icons are NEVER shadowed!
-        std::string resolvedPath = job.filePath;
+        // Resolve Artwork Studio custom Tile Cover overrides FIRST (works for Switch,
+        // Homebrew .nro, and Tico ROMs!), then fall back to SwitchU/CardsNX/control_cache!
+        std::string resolvedPath = findCustomArtIconByKey(job.key);
+        if (resolvedPath.empty()) {
+            resolvedPath = job.filePath;
+        }
         if (resolvedPath.empty() && job.titleId != 0) {
             resolvedPath = findSwitchCustomIcon(job.titleId);
         }
@@ -1550,6 +1590,12 @@ void LibraryManager::iconWorkerLoop() {
             if (shouldSaveCache && !m_stop.load()) {
                 saveIconRawCache(cacheId, srcSig, toSave);
             }
+        }
+        } catch (const std::bad_alloc&) {
+            lazyIconBuf.reset();
+            svcSleepThread(50'000'000ULL);
+        } catch (...) {
+            svcSleepThread(20'000'000ULL);
         }
     }
 }
@@ -1762,10 +1808,13 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
         }
     }
     if (!batch.empty()) {
-        // P1 FIX: Evictable LRU icon VRAM pool (~192 live icons max so 450+ title libraries
-        // NEVER exhaust the 64 MiB GPU image budget). Evict BEFORE beginning the upload batch!
-        constexpr size_t kMaxLiveIconTextures = 192;
-        constexpr size_t kMinProtectedVisibleIcons = 48;
+        // Evictable LRU icon VRAM pool (right-sized for heap budget so icons never
+        // crowd out heroes, fonts, or CPU worker decodes). Evict BEFORE beginning the upload batch!
+        const uint64_t gpuBudget = gpu.imageMemoryBudget();
+        const size_t kMaxLiveIconTextures = (gpuBudget >= 50ull * 1024ull * 1024ull) ? 96u
+                                          : (gpuBudget >= 36ull * 1024ull * 1024ull) ? 64u
+                                                                                     : 48u;
+        constexpr size_t kMinProtectedVisibleIcons = 32;
 
         std::unordered_set<std::string> incomingKeys;
         incomingKeys.reserve(batch.size() * 2 + 1);
@@ -1791,7 +1840,7 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
             needEvict = (liveIcons.size() + incomingNew) - kMaxLiveIconTextures;
         }
 #ifdef NXUI_BACKEND_DEKO3D
-        const uint64_t availBytes = gpu.imageMemoryAvailable();
+        const uint64_t availBytes = gpu.imageMemoryAvailableEffective();
         if (availBytes < 4u * 1024u * 1024u && liveIcons.size() > kMinProtectedVisibleIcons) {
             needEvict = std::max<size_t>(needEvict, std::min<size_t>(8, liveIcons.size() - kMinProtectedVisibleIcons));
         }
@@ -1852,8 +1901,12 @@ void LibraryManager::requestIcon(LibraryEntry& entry) {
     const bool canLazySwitchIcon = (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0);
     const bool canLazyNroIcon    = (entry.kind == EntryKind::HomebrewNro && !entry.nroPath.empty());
     if (entry.customIconPath.empty() && entry.rawIcon.empty() && !canLazySwitchIcon && !canLazyNroIcon) {
-        entry.iconFailed = true;
-        return;
+        const std::string customArt = findCustomArtIconByKey(entry.key);
+        if (customArt.empty()) {
+            entry.iconFailed = true;
+            return;
+        }
+        entry.customIconPath = customArt;
     }
     // C3 FIX: Move rawIcon bytes into IconJob instead of copying (~20 MiB RAM saved)!
     std::vector<uint8_t> movedRaw = std::move(entry.rawIcon);
@@ -1864,6 +1917,70 @@ void LibraryManager::requestIcon(LibraryEntry& entry) {
                               canLazyNroIcon ? entry.nroPath : std::string{}, std::move(movedRaw)});
     }
     m_iconCv.notify_one();
+}
+
+void LibraryManager::reloadIconForKey(const std::string& key) {
+    auto it = m_byKey.find(key);
+    if (it == m_byKey.end() || !it->second) return;
+    auto* entry = it->second;
+    const uint64_t cacheId = (entry->titleId != 0) ? entry->titleId : extraIconCacheId(entry->key);
+    if (cacheId != 0) {
+        std::error_code ec;
+        fs::remove(iconRawCachePath(cacheId), ec);
+    }
+    const std::string overrideIcon = findCustomArtIconByKey(entry->key);
+    if (!overrideIcon.empty()) {
+        entry->customIconPath = overrideIcon;
+    } else if (entry->kind != EntryKind::TicoRom) {
+        entry->customIconPath.clear();
+    }
+    entry->iconTex.reset();
+    entry->iconRequested = false;
+    entry->iconFailed = false;
+    requestIcon(*entry);
+}
+
+bool LibraryManager::hasCustomIconForKey(const std::string& key, uint64_t titleId) const {
+    if (!findCustomArtIconByKey(key).empty()) return true;
+    if (titleId != 0) {
+        char tidHex[20]{};
+        std::snprintf(tidHex, sizeof(tidHex), "%016lX", static_cast<unsigned long>(titleId));
+        const std::string caDir = std::string(Config::kCustomArtDir) + "/" + tidHex;
+        const std::string cnDir = std::string(Config::kSgdbCacheDir) + "/" + tidHex;
+        if (!firstExisting({
+                caDir + "/icon.img", caDir + "/icon.png", caDir + "/icon.jpg",
+                caDir + "/icon.jpeg", caDir + "/icon.webp", cnDir + "/icon.img",
+            }).empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LibraryManager::clearCustomIconForKey(const std::string& key, uint64_t titleId) {
+    bool removedAny = false;
+    std::error_code ec;
+    auto clearDir = [&](const std::string& dir) {
+        for (const char* ext : {".img", ".png", ".jpg", ".jpeg", ".webp"}) {
+            if (fs::remove(dir + "/icon" + ext, ec)) removedAny = true;
+            ec.clear();
+        }
+    };
+    if (!key.empty()) {
+        clearDir(std::string(Config::kCustomArtDir) + "/" + sanitizeArtKeyLib(key));
+        clearDir(std::string(Config::kSgdbCacheDir) + "/" + sanitizeArtKeyLib(key));
+    }
+    if (titleId != 0) {
+        char tidHex[20]{};
+        std::snprintf(tidHex, sizeof(tidHex), "%016lX", static_cast<unsigned long>(titleId));
+        clearDir(std::string(Config::kCustomArtDir) + "/" + tidHex);
+        clearDir(std::string(Config::kSgdbCacheDir) + "/" + tidHex);
+    }
+    if (removedAny) {
+        switchu::commitSdCard("art_studio_icon_reset");
+    }
+    reloadIconForKey(key);
+    return removedAny;
 }
 
 void LibraryManager::enrichEntryMetadata(const std::string& key) {
@@ -2319,6 +2436,7 @@ SoftwareStorageInfo LibraryManager::querySoftwareInfo(const LibraryEntry& entry)
 void LibraryManager::softInfoWorkerLoop() {
     moveToWorkerCores();
     while (!m_stop.load()) {
+        try {
         SoftInfoJob job;
         {
             std::unique_lock<std::mutex> lk(m_softInfoMutex);
@@ -2347,6 +2465,9 @@ void LibraryManager::softInfoWorkerLoop() {
                 }
                 m_softInfoCache[job.key] = std::move(info);
             }
+        }
+        } catch (...) {
+            svcSleepThread(50'000'000ULL);
         }
     }
 }

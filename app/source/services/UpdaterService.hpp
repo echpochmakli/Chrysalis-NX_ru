@@ -51,6 +51,7 @@ public:
     ~UpdaterService() { shutdown(); }
 
     void initialize(bool autoCheckOnBoot);
+    void requestStop();
     void shutdown();
 
     void checkNow(bool manual = true);

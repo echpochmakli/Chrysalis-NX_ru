@@ -154,13 +154,15 @@ public:
     // and Hero/Logo swaps NEVER stall the UI thread with gpu.waitIdle().
     void deferFreeImageMemory(dk::UniqueMemBlock&& block, uint32_t size);
     void pumpRetiredImageMemory(bool forceAll = false);
+    uint64_t retiredImageMemoryBytes() const { return m_retiredMemBytes; }
+    static size_t freeHeapBytes();
 
     // Dynamic image cache budget scales cleanly with available process heap
-    // (QLaunch runs with 96–288 MiB heap; standalone NRO with 208 MiB) while
-    // retaining comfortable headroom for CPU decodes, audio, and fixed pools.
-    static constexpr uint64_t kDefaultImageBudget = 64u * 1024u * 1024u;
-    static constexpr uint64_t kMinImageBudget     = 24u * 1024u * 1024u;
-    static constexpr uint64_t kMaxImageBudget     = 96u * 1024u * 1024u;
+    // (QLaunch runs with 64–288 MiB heap; standalone NRO with 208 MiB) while
+    // retaining generous headroom for CPU decodes, Discord, audio, and fixed pools.
+    static constexpr uint64_t kDefaultImageBudget = 44u * 1024u * 1024u;
+    static constexpr uint64_t kMinImageBudget     = 20u * 1024u * 1024u;
+    static constexpr uint64_t kMaxImageBudget     = 64u * 1024u * 1024u;
     // Process free-memory cushion before accepting a new image alloc.
     // Default 2 MiB keeps SwitchU lush; raise temporarily (e.g. Frame Tap
     // viewer light path) so concurrent sysmodules keep remount headroom.
@@ -181,6 +183,12 @@ public:
     uint64_t imageMemoryAvailable() const {
         return m_imageMemUsed < m_imageBudget
             ? m_imageBudget - m_imageMemUsed : 0;
+    }
+    uint64_t imageMemoryAvailableEffective() const {
+        const uint64_t live = (m_retiredMemBytes <= m_imageMemUsed)
+                                  ? (m_imageMemUsed - m_retiredMemBytes)
+                                  : 0;
+        return live < m_imageBudget ? (m_imageBudget - live) : 0;
     }
     uint64_t allocationHeadroom() const { return m_allocationHeadroom; }
     void setAllocationHeadroom(uint64_t bytes) { m_allocationHeadroom = bytes; }
@@ -225,6 +233,9 @@ public:
     uint64_t imageMemoryBudget() const { return UINT64_MAX; }
     void     setImageMemoryBudget(uint64_t) {}
     uint64_t imageMemoryAvailable() const { return UINT64_MAX; }
+    uint64_t imageMemoryAvailableEffective() const { return UINT64_MAX; }
+    uint64_t retiredImageMemoryBytes() const { return 0; }
+    static size_t freeHeapBytes() { return 256u * 1024u * 1024u; }
     static constexpr uint64_t kDefaultAllocationHeadroom = 2ull * 1024ull * 1024ull;
     static constexpr uint64_t kFrameTapLightAllocationHeadroom = 16ull * 1024ull * 1024ull;
     static constexpr uint64_t kFrameTapLightUiReserve = 6ull * 1024ull * 1024ull;
@@ -294,8 +305,10 @@ private:
 
     uint64_t m_imageBudget  = kDefaultImageBudget;
     uint64_t m_imageMemUsed = 0;
+    uint64_t m_retiredMemBytes = 0;
     uint64_t m_poolMemUsed  = 0;
     uint64_t m_allocationHeadroom = kDefaultAllocationHeadroom;
+    uint64_t m_cpuHeapReserve = 24ull * 1024ull * 1024ull;
     static inline LogSink s_logSink = nullptr;
 
     static constexpr uint32_t kImageChunkSize = 2u * 1024u * 1024u;

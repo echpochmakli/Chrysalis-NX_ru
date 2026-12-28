@@ -252,13 +252,26 @@ void UpdaterService::initialize(bool autoCheckOnBoot) {
     m_wantCheck.store(false);
     m_wantManual.store(false);
     m_wantInstall.store(false);
-    m_worker = std::thread(&UpdaterService::workerLoop, this);
+    m_worker = std::thread([this]() {
+        while (!m_stop.load()) {
+            try {
+                workerLoop();
+                break;
+            } catch (...) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+    });
 }
 
-void UpdaterService::shutdown() {
+void UpdaterService::requestStop() {
     m_stop.store(true);
     m_cancel.store(true);
     m_cv.notify_all();
+}
+
+void UpdaterService::shutdown() {
+    requestStop();
     if (m_worker.joinable()) m_worker.join();
 }
 
@@ -353,7 +366,9 @@ bool UpdaterService::httpGetJson(const std::string& url, std::string& outBody, l
             return (p && static_cast<const std::atomic<bool>*>(p)->load(std::memory_order_relaxed)) ? 1 : 0;
         });
 
-    CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&]() { outBody.clear(); });
+    CURLcode res = switchu::tls::perform(
+        curl, url, switchu::tls::kHomeCerts, [&]() { outBody.clear(); },
+        [this]() { return m_stop.load(std::memory_order_relaxed); });
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &outCode);
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);
@@ -403,8 +418,18 @@ bool UpdaterService::resolveRedirect(const std::string& url, const char* acceptH
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<UpdaterService*>(this));
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+        +[](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+            auto* self = static_cast<const UpdaterService*>(p);
+            return (self && (self->m_stop.load(std::memory_order_relaxed) ||
+                             self->m_cancel.load(std::memory_order_relaxed))) ? 1 : 0;
+        });
 
-    CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts);
+    CURLcode res = switchu::tls::perform(
+        curl, url, switchu::tls::kHomeCerts, nullptr,
+        [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
     long code = 0;
     char* redir = nullptr;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
@@ -480,7 +505,9 @@ bool UpdaterService::downloadFile(const std::string& url, const std::string& dst
         }
     };
 
-    CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, resetFile);
+    CURLcode res = switchu::tls::perform(
+        curl, url, switchu::tls::kHomeCerts, resetFile,
+        [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(curl);

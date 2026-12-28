@@ -33,11 +33,12 @@ nxui::Rect artGameSearchSheetRect() {
 }
 
 // Persistent auxiliary hit-rects / state owned strictly by modals in this TU
-int        s_artLocalTargetSlot = 0; // 0=Hero, 1=Logo, 2=Cover
+int        s_artLocalTargetSlot = 0; // 0=Hero, 1=Logo, 2=Tile Cover, 3=Box Art
 nxui::Rect s_artCropBtnRect{};
 nxui::Rect s_artReloadBtnRect{};
+nxui::Rect s_artResetIconBtnRect{};
 nxui::Rect s_artClearOverrideRect{};
-nxui::Rect s_artLocalSlotRects[3]{};
+nxui::Rect s_artLocalSlotRects[4]{};
 nxui::Rect s_companionCloseRect{};
 nxui::Rect s_hbFilterRect{};
 float      s_pickDecel = 14.f;
@@ -101,7 +102,8 @@ bool copyFileAtomicModal(const std::string& src, const std::string& dst) {
 ArtAssetType tabToAssetType(int tab) {
     switch (tab) {
         case 1: return ArtAssetType::Logo;
-        case 2: return ArtAssetType::Cover;
+        case 2: return ArtAssetType::Icon;
+        case 3: return ArtAssetType::Cover;
         default: return ArtAssetType::Hero;
     }
 }
@@ -109,7 +111,8 @@ ArtAssetType tabToAssetType(int tab) {
 const char* assetTypeName(ArtAssetType t) {
     switch (t) {
         case ArtAssetType::Logo:  return "Logo";
-        case ArtAssetType::Cover: return "Cover";
+        case ArtAssetType::Icon:  return "Tile Cover";
+        case ArtAssetType::Cover: return "Box Art";
         default:                  return "Hero";
     }
 }
@@ -716,7 +719,7 @@ void ChrysalisApp::openArtStudioModal(const LibraryEntry& entry, int initialTab)
 
 void ChrysalisApp::openArtStudioModal(const ArtRequest& req, int initialTab) {
     m_artPickerOpen = true;
-    m_artPickerTab = std::clamp(initialTab, 0, 3);
+    m_artPickerTab = std::clamp(initialTab, 0, 4);
     m_artPickerIsLogo = (m_artPickerTab == 1);
     m_artPickerCursor = 0;
     m_artPickerScroll = 0;
@@ -735,7 +738,7 @@ void ChrysalisApp::openArtStudioModal(const ArtRequest& req, int initialTab) {
 
     m_artLocalFiles = scanLocalArtFiles();
     m_sgdb.clearCandidateThumbs();
-    if (m_artPickerTab < 3) {
+    if (m_artPickerTab < 4) {
         const int ovId = m_sgdb.getGameOverrideId(m_artKey);
         m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), ovId);
     }
@@ -746,7 +749,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
     auto& in = app().input();
 
     auto switchTab = [&](int nextTab) {
-        nextTab = std::clamp(nextTab, 0, 3);
+        nextTab = std::clamp(nextTab, 0, 4);
         if (nextTab == m_artPickerTab) return;
         m_artPickerTab = nextTab;
         m_artPickerIsLogo = (m_artPickerTab == 1);
@@ -754,7 +757,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         m_artPickerScroll = 0;
         m_artLocalCursor = 0;
         m_sgdb.clearCandidateThumbs();
-        if (m_artPickerTab < 3) {
+        if (m_artPickerTab < 4) {
             const int ovId = m_sgdb.getGameOverrideId(m_artKey);
             m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), ovId);
         } else {
@@ -805,7 +808,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         m_artPickerScroll = 0;
         m_sgdb.clearCandidateThumbs();
         m_sgdb.forceRefresh(m_artEntry);
-        if (m_artPickerTab < 3) {
+        if (m_artPickerTab < 4) {
             m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), 0);
         }
         m_audio.play(SoundId::ToggleOff);
@@ -863,7 +866,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             m_artPickerScroll = 0;
             m_sgdb.clearCandidateThumbs();
             m_sgdb.forceRefresh(m_artEntry);
-            if (m_artPickerTab < 3) {
+            if (m_artPickerTab < 4) {
                 m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), chosen.id);
             }
             m_audio.play(SoundId::Select);
@@ -873,17 +876,17 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         return;
     }
 
-    // ── Main 4-Part Artwork Studio Input ─────────────────────────────────────
+    // ── Main 5-Part Artwork Studio Input ─────────────────────────────────────
     if (in.isDown(nxui::Button::B)) {
         closeArtStudio();
         return;
     }
     if (in.isDown(nxui::Button::L)) {
-        switchTab((m_artPickerTab + 3) % 4);
+        switchTab((m_artPickerTab + 4) % 5);
         return;
     }
     if (in.isDown(nxui::Button::R)) {
-        switchTab((m_artPickerTab + 1) % 4);
+        switchTab((m_artPickerTab + 1) % 5);
         return;
     }
     if (in.isDown(nxui::Button::Y)) {
@@ -901,20 +904,27 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             openHeroCropEditor(m_artKey, m_artTitle);
             return;
         }
-        if (m_artPickerTab == 1 || m_artPickerTab == 2) {
+        if (m_artPickerTab == 2 && m_lib.hasCustomIconForKey(m_artKey, m_artEntry.titleId)) {
+            m_lib.clearCustomIconForKey(m_artKey, m_artEntry.titleId);
+            m_audio.play(SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            showToast("Restored original game icon!", 2.2f);
+            return;
+        }
+        if (m_artPickerTab == 1 || m_artPickerTab == 2 || m_artPickerTab == 3) {
             reloadArtPreviews();
             return;
         }
     }
 
-    // Touch hit-tests on backdrop dismiss + header controls (tabs, Wrong Game, Clear Override, Hero Crop, Reload, Local Slot)
+    // Touch hit-tests on backdrop dismiss + header controls (tabs, Wrong Game, Clear Override, Hero Crop, Reset Icon, Reload, Local Slot)
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
         if (!artStudioCardRect().contains(tx, ty)) {
             closeArtStudio();
             return;
         }
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < 5; ++t) {
             if (m_artTabRects[t].width > 0.f && m_artTabRects[t].contains(tx, ty)) {
                 switchTab(t);
                 return;
@@ -934,13 +944,20 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             openHeroCropEditor(m_artKey, m_artTitle);
             return;
         }
-        if ((m_artPickerTab == 1 || m_artPickerTab == 2) &&
+        if (m_artPickerTab == 2 && s_artResetIconBtnRect.width > 0.f && s_artResetIconBtnRect.contains(tx, ty)) {
+            m_lib.clearCustomIconForKey(m_artKey, m_artEntry.titleId);
+            m_audio.play(SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            showToast("Restored original game icon!", 2.2f);
+            return;
+        }
+        if ((m_artPickerTab == 1 || m_artPickerTab == 2 || m_artPickerTab == 3) &&
             s_artReloadBtnRect.width > 0.f && s_artReloadBtnRect.contains(tx, ty)) {
             reloadArtPreviews();
             return;
         }
-        if (m_artPickerTab == 3) {
-            for (int s = 0; s < 3; ++s) {
+        if (m_artPickerTab == 4) {
+            for (int s = 0; s < 4; ++s) {
                 if (s_artLocalSlotRects[s].width > 0.f && s_artLocalSlotRects[s].contains(tx, ty)) {
                     s_artLocalTargetSlot = s;
                     m_audio.play(SoundId::Tab);
@@ -950,15 +967,15 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         }
     }
 
-    // ── Tab 3: Local SD Custom Artwork Picker ────────────────────────────────
-    if (m_artPickerTab == 3) {
+    // ── Tab 4: Local SD Custom Artwork Picker ────────────────────────────────
+    if (m_artPickerTab == 4) {
         if (nav.left) {
-            s_artLocalTargetSlot = (s_artLocalTargetSlot + 2) % 3;
+            s_artLocalTargetSlot = (s_artLocalTargetSlot + 3) % 4;
             m_audio.play(SoundId::Tab);
             return;
         }
         if (nav.right || in.isDown(nxui::Button::X)) {
-            s_artLocalTargetSlot = (s_artLocalTargetSlot + 1) % 3;
+            s_artLocalTargetSlot = (s_artLocalTargetSlot + 1) % 4;
             m_audio.play(SoundId::Tab);
             return;
         }
@@ -988,7 +1005,8 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             std::string ext = toLowerAsciiModal(fs::path(srcPath).extension().string());
             if (ext.empty() || ext == ".img") ext = ".png";
             const char* slotPrefix = (s_artLocalTargetSlot == 1) ? "logo"
-                                   : (s_artLocalTargetSlot == 2) ? "cover" : "hero";
+                                   : (s_artLocalTargetSlot == 2) ? "icon"
+                                   : (s_artLocalTargetSlot == 3) ? "cover" : "hero";
             const std::string dstDir = std::string(Config::kCustomArtDir) + "/" + sanitizeKeyModal(m_artKey);
             const std::string dstPath = dstDir + "/" + slotPrefix + ext;
 
@@ -999,11 +1017,15 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
                     if (cand != dstPath) fs::remove(cand, ec);
                 }
                 switchu::commitSdCard("art_studio_local");
-                m_sgdb.clearLocalCacheForKey(m_artKey);
-                m_lastArtKey.clear();
-                m_sgdb.setFocused(m_artEntry);
                 if (s_artLocalTargetSlot == 2) {
-                    m_sgdb.requestCover(m_artEntry);
+                    m_lib.reloadIconForKey(m_artKey);
+                } else {
+                    m_sgdb.clearLocalCacheForKey(m_artKey);
+                    m_lastArtKey.clear();
+                    m_sgdb.setFocused(m_artEntry);
+                    if (s_artLocalTargetSlot == 3) {
+                        m_sgdb.requestCover(m_artEntry);
+                    }
                 }
                 m_sgdb.clearCandidateThumbs();
                 m_artPickerOpen = false;
@@ -1019,12 +1041,12 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         return;
     }
 
-    // ── Tabs 0..2: SGDB / Zero-Key Candidates Grid (Hero / Logo / Cover) ────
+    // ── Tabs 0..3: SGDB / Zero-Key Candidates Grid (Hero / Logo / Tile Cover / Box Art)
     auto cands = m_sgdb.candidateResults();
     const int n = std::min(24, static_cast<int>(cands.size()));
     if (n == 0) return;
 
-    const int kCols = (m_artPickerTab == 2) ? 4 : 3;
+    const int kCols = (m_artPickerTab == 2 || m_artPickerTab == 3) ? 4 : 3;
     constexpr int kVisRows = 2;
     m_artPickerCursor = std::clamp(m_artPickerCursor, 0, n - 1);
 
@@ -1086,30 +1108,34 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                  {m_artWrongGameBtnRect.x + 36.f, m_artWrongGameBtnRect.center().y - 8.f},
                  &m_fonts.small, pal.textPrimary);
 
-    // 4-Part Tab Bar (Hero / Logo / Cover / Local SD) + Hero Crop Shortcut
-    static constexpr const char* kTabNames[4] = {"Hero", "Logo", "Cover", "Local SD"};
-    static constexpr uint32_t kTabGlyphs[4] = {
-        draw::icon::kHeroView, draw::icon::kSparkle, draw::icon::kApps, draw::icon::kSdStorage
+    // 5-Part Tab Bar (Hero / Logo / Tile Cover / Box Art / Local SD) + Context Shortcut
+    static constexpr const char* kTabNames[5] = {"Hero", "Logo", "Tile Cover", "Box Art", "Local SD"};
+    static constexpr float kTabWidths[5] = {112.f, 112.f, 142.f, 126.f, 130.f};
+    static constexpr uint32_t kTabGlyphs[5] = {
+        draw::icon::kHeroView, draw::icon::kSparkle, draw::icon::kPalette, draw::icon::kApps, draw::icon::kSdStorage
     };
     float tx = card.x + 24.f;
     const float tabY = card.y + 62.f;
-    for (int t = 0; t < 4; ++t) {
-        const float tw = 132.f;
+    for (int t = 0; t < 5; ++t) {
+        const float tw = kTabWidths[t];
         const nxui::Rect tr{tx, tabY, tw, 36.f};
         m_artTabRects[t] = tr;
         const bool act = (t == m_artPickerTab);
         ren.drawRoundedRect(tr, act ? pal.accentMint : pal.cardSubtle, 18.f);
         if (!act) ren.drawRoundedRectOutline(tr, pal.cardDivider, 18.f, 1.f);
         draw::drawGlyphCentered(ren, m_fonts.icons, kTabGlyphs[t],
-                                {tr.x + 22.f, tr.center().y},
-                                act ? nxui::Color::white() : pal.textSecondary, 18.f);
-        ren.drawText(kTabNames[t], {tr.x + 40.f, tr.center().y - 8.f},
+                                {tr.x + 20.f, tr.center().y},
+                                act ? nxui::Color::white() : pal.textSecondary, 17.f);
+        ren.drawText(kTabNames[t], {tr.x + 36.f, tr.center().y - 8.f},
                      &m_fonts.small, act ? nxui::Color::white() : pal.textPrimary);
-        tx += tw + 10.f;
+        tx += tw + 8.f;
     }
 
     s_artCropBtnRect = {};
     s_artReloadBtnRect = {};
+    s_artResetIconBtnRect = {};
+    const bool hasCustomTileIcon = (m_artPickerTab == 2) &&
+                                   m_lib.hasCustomIconForKey(m_artKey, m_artEntry.titleId);
     if (m_artPickerTab == 0) {
         s_artCropBtnRect = {card.right() - 210.f, tabY, 184.f, 36.f};
         ren.drawRoundedRect(s_artCropBtnRect, pal.badgeTime.withAlpha(0.18f), 18.f);
@@ -1119,7 +1145,17 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                                 pal.badgeTime, 18.f);
         ren.drawText("X  Crop / Zoom", {s_artCropBtnRect.x + 38.f, s_artCropBtnRect.center().y - 8.f},
                      &m_fonts.small, pal.textPrimary);
-    } else if (m_artPickerTab == 1 || m_artPickerTab == 2) {
+    } else if (hasCustomTileIcon) {
+        s_artResetIconBtnRect = {card.right() - 210.f, tabY, 184.f, 36.f};
+        const nxui::Color coral(0xF25C68FFu);
+        ren.drawRoundedRect(s_artResetIconBtnRect, coral.withAlpha(0.16f), 18.f);
+        ren.drawRoundedRectOutline(s_artResetIconBtnRect, coral.withAlpha(0.82f), 18.f, 1.3f);
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRefresh,
+                                {s_artResetIconBtnRect.x + 20.f, s_artResetIconBtnRect.center().y},
+                                coral, 18.f);
+        ren.drawText("X  Reset Icon", {s_artResetIconBtnRect.x + 38.f, s_artResetIconBtnRect.center().y - 8.f},
+                     &m_fonts.small, pal.textPrimary);
+    } else if (m_artPickerTab == 1 || m_artPickerTab == 2 || m_artPickerTab == 3) {
         s_artReloadBtnRect = {card.right() - 224.f, tabY, 198.f, 36.f};
         ren.drawRoundedRect(s_artReloadBtnRect, pal.accentMint.withAlpha(0.16f), 18.f);
         ren.drawRoundedRectOutline(s_artReloadBtnRect, pal.accentMint.withAlpha(0.75f), 18.f, 1.3f);
@@ -1145,14 +1181,14 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         std::string ovTxt = "Matched: " + (ovName.empty() ? ("SGDB #" + std::to_string(ovId)) : ovName) +
                             "  •  ZL Reset";
         nxui::Vec2 osz = m_fonts.micro.measure(ovTxt);
-        const float maxOvW = (m_artPickerTab < 3) ? (card.width * 0.46f) : (card.width - 48.f);
+        const float maxOvW = (m_artPickerTab < 4) ? (card.width * 0.46f) : (card.width - 48.f);
         s_artClearOverrideRect = {card.x + 24.f, statusY, std::min(maxOvW, osz.x + 28.f), 26.f};
         ren.drawRoundedRect(s_artClearOverrideRect, pal.accentMint.withAlpha(0.18f), 13.f);
         ren.drawRoundedRectOutline(s_artClearOverrideRect, pal.accentMint, 13.f, 1.f);
         ren.drawText(draw::ellipsize(ovTxt, m_fonts.micro, s_artClearOverrideRect.width - 20.f),
                      {s_artClearOverrideRect.x + 12.f, s_artClearOverrideRect.y + 5.f},
                      &m_fonts.micro, pal.accentMint);
-        if (m_artPickerTab < 3) {
+        if (m_artPickerTab < 4) {
             std::string st = m_sgdb.candidateStatus();
             if (!st.empty()) {
                 const float stX = s_artClearOverrideRect.right() + 14.f;
@@ -1163,8 +1199,11 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                 }
             }
         }
-    } else if (m_artPickerTab < 3) {
+    } else if (m_artPickerTab < 4) {
         std::string st = m_sgdb.candidateStatus();
+        if (m_artPickerTab == 2 && !st.empty()) {
+            st += "   •   Replaces the square HOME tile icon on all layouts";
+        }
         if (m_cfg.sgdbApiKey.empty() && m_cfg.zeroKeyArtFallback) {
             if (!st.empty()) st += "   •   ";
             st += "Zero-Key Fallback Active (add free SGDB key in Settings for full catalog)";
@@ -1185,13 +1224,13 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
 
     const nxui::Rect body{card.x + 24.f, card.y + 148.f, card.width - 48.f, card.height - 190.f};
 
-    if (m_artPickerTab == 3) {
-        // ── Tab 3: Local SD File Browser ─────────────────────────────────────
+    if (m_artPickerTab == 4) {
+        // ── Tab 4: Local SD File Browser ─────────────────────────────────────
         ren.drawText("Apply selected image as:", {body.x + 4.f, body.y + 6.f}, &m_fonts.small, pal.textSecondary);
-        static constexpr const char* kSlotNames[3] = {"Hero Backdrop", "Clear Logo", "Portrait Cover"};
+        static constexpr const char* kSlotNames[4] = {"Hero Backdrop", "Clear Logo", "Tile Cover", "Box Art"};
         float sx = body.x + 196.f;
-        for (int s = 0; s < 3; ++s) {
-            const nxui::Rect sr{sx, body.y, 148.f, 30.f};
+        for (int s = 0; s < 4; ++s) {
+            const nxui::Rect sr{sx, body.y, 138.f, 30.f};
             s_artLocalSlotRects[s] = sr;
             const bool act = (s == s_artLocalTargetSlot);
             ren.drawRoundedRect(sr, act ? pal.accentMint : pal.cardSubtle, 15.f);
@@ -1199,7 +1238,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
             nxui::Vec2 sz = m_fonts.micro.measure(kSlotNames[s]);
             ren.drawText(kSlotNames[s], {sr.center().x - sz.x * 0.5f, sr.center().y - sz.y * 0.5f - 0.5f},
                          &m_fonts.micro, act ? nxui::Color::white() : pal.textPrimary);
-            sx += 158.f;
+            sx += 148.f;
         }
 
         const int n = static_cast<int>(m_artLocalFiles.size());
@@ -1264,7 +1303,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                                              : "Try pressing Y (Wrong Game? Search) with a shorter title, or pick a local image in the Local SD tab.",
                                      loading ? nullptr : "Y  Search Another Title");
         } else {
-            const int kCols = (m_artPickerTab == 2) ? 4 : 3;
+            const int kCols = (m_artPickerTab == 2 || m_artPickerTab == 3) ? 4 : 3;
             constexpr int kVisRows = 2;
             const int totalRows = (n + kCols - 1) / kCols;
             m_artPickerCursor = std::clamp(m_artPickerCursor, 0, n - 1);
@@ -1340,6 +1379,13 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                     if (tex && tex->valid()) {
                         if (m_artPickerTab == 1) {
                             draw::drawTextureContain(ren, tex, previewRect.shrunk(8.f), false);
+                        } else if (m_artPickerTab == 2) {
+                            // Preview replacement Tile Covers as crisp centered square Switch tiles!
+                            const float sq = std::min(previewRect.width - 10.f, previewRect.height - 6.f);
+                            const nxui::Rect sqRect{previewRect.center().x - sq * 0.5f,
+                                                    previewRect.center().y - sq * 0.5f, sq, sq};
+                            draw::drawShadow(ren, sqRect, 14.f, 0.25f);
+                            draw::drawTextureCoverRounded(ren, tex, sqRect, 14.f);
                         } else {
                             draw::drawTextureCoverRounded(ren, tex, previewRect, 12.f);
                         }
@@ -1419,11 +1465,13 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         }
     }
 
-    const std::string foot = (m_artPickerTab == 3)
+    const std::string foot = (m_artPickerTab == 4)
         ? "Up/Down: Choose File   •   Left/Right/X: Target Slot   •   A/Tap: Apply   •   L/R: Tabs   •   B: Close"
         : (m_artPickerTab == 0)
             ? "D-Pad: Browse   •   A/Tap: Apply   •   X: Crop Hero   •   Y: Wrong Game?   •   L/R: Tabs   •   B: Close"
-            : "D-Pad: Browse   •   A/Tap: Apply   •   X: Reload Previews   •   Y: Wrong Game?   •   L/R: Tabs   •   B: Close";
+            : hasCustomTileIcon
+                ? "D-Pad: Browse   •   A/Tap: Apply Tile Cover   •   X: Reset Icon   •   Y: Wrong Game?   •   L/R: Tabs   •   B: Close"
+                : "D-Pad: Browse   •   A/Tap: Apply   •   X: Reload Previews   •   Y: Wrong Game?   •   L/R: Tabs   •   B: Close";
     ren.drawText(draw::ellipsize(foot, m_fonts.micro, card.width - 52.f),
                  {card.x + 26.f, card.bottom() - 28.f}, &m_fonts.micro, pal.textMuted);
 

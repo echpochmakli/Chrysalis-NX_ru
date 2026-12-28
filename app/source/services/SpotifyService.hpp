@@ -124,6 +124,7 @@ public:
     ~SpotifyService() { shutdown(); }
 
     void initialize();
+    void requestStop();
     void shutdown();
 
     void setWatching(bool on);

@@ -69,7 +69,9 @@ inline void preferRoot(const std::string& url, const char* file) {
 // curl_easy_perform, with the roots for a host the console's store refuses.
 // `again` empties what a failed try wrote, before the next one.
 inline CURLcode perform(CURL* c, const std::string& url, const std::string& certDir,
-                        const std::function<void()>& again = nullptr) {
+                        const std::function<void()>& again = nullptr,
+                        const std::function<bool()>& shouldAbort = nullptr) {
+    if (shouldAbort && shouldAbort()) return CURLE_ABORTED_BY_CALLBACK;
     const std::string host = hostOf(url);
     std::string known;
     {
@@ -97,6 +99,10 @@ inline CURLcode perform(CURL* c, const std::string& url, const std::string& cert
     if (!known.empty()) use(known);
     CURLcode rc = curl_easy_perform(c);
     if (rc == CURLE_OK || !certRefused(rc)) return rc;
+    if (shouldAbort && shouldAbort()) {
+        use({});
+        return CURLE_ABORTED_BY_CALLBACK;
+    }
     bool tryRoots = false;
     {
         std::lock_guard<std::mutex> lk(hostsMutex());
@@ -106,6 +112,14 @@ inline CURLcode perform(CURL* c, const std::string& url, const std::string& cert
         h.tried = true;
     }
     if (!known.empty()) { // the console's store, then
+        if (shouldAbort && shouldAbort()) {
+            if (tryRoots) {
+                std::lock_guard<std::mutex> lk(hostsMutex());
+                hosts()[host].tried = false;
+            }
+            use({});
+            return CURLE_ABORTED_BY_CALLBACK;
+        }
         use({});
         if (again) again();
         rc = curl_easy_perform(c);
@@ -113,6 +127,12 @@ inline CURLcode perform(CURL* c, const std::string& url, const std::string& cert
     }
     if (tryRoots) {
         for (const char* file : kRootFiles) {
+            if (shouldAbort && shouldAbort()) {
+                std::lock_guard<std::mutex> lk(hostsMutex());
+                hosts()[host].tried = false;
+                use({});
+                return CURLE_ABORTED_BY_CALLBACK;
+            }
             if (known == file || resolveFile(file).empty()) continue;
             use(file);
             if (again) again();

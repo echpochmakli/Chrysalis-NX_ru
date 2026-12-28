@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <new>
 
 namespace fs = std::filesystem;
 
@@ -230,9 +231,13 @@ void AlbumManager::startScan() {
     }
 }
 
-void AlbumManager::shutdown() {
+void AlbumManager::requestStop() {
     m_stop.store(true);
     m_decodeCv.notify_all();
+}
+
+void AlbumManager::shutdown() {
+    requestStop();
     if (m_scanThread.joinable()) m_scanThread.join();
     if (m_decodeThread.joinable()) m_decodeThread.join();
     {
@@ -340,6 +345,7 @@ void AlbumManager::workerLoop() {
 
     while (!m_stop.load()) {
         DecodeJob job;
+        try {
         {
             std::unique_lock<std::mutex> lk(m_mutex);
             if (m_jobs.empty() && !capsaBuf.empty()) {
@@ -388,6 +394,20 @@ void AlbumManager::workerLoop() {
                 m_inFlight.erase(job.key);
                 m_failedKeys[job.key] = true; // Never re-attempt broken/unsupported local media at 60 FPS!
             }
+        }
+        } catch (const std::bad_alloc&) {
+            std::vector<uint8_t>().swap(capsaBuf);
+            if (!job.key.empty()) {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_inFlight.erase(job.key);
+            }
+            svcSleepThread(50'000'000ULL);
+        } catch (...) {
+            if (!job.key.empty()) {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_inFlight.erase(job.key);
+            }
+            svcSleepThread(20'000'000ULL);
         }
     }
 }

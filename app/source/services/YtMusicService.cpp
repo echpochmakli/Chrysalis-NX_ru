@@ -1,4 +1,5 @@
 #include "services/YtMusicService.hpp"
+#include "core/BackgroundThread.hpp"
 #include "core/DisplayFit.hpp"
 #include "core/WorkerAffinity.hpp"
 #include "discord/types.h" // CleanDiscordText so fancy YT titles never show tofu boxes!
@@ -126,7 +127,14 @@ void YtMusicService::initialize() {
     // Give InnerTube JSON parser + libcurl/mbedTLS a 512 KiB stack (devkitA64 std::thread default is only 128 KiB!)
     Result wrc = threadCreate(&m_workerNx, [](void* arg) {
         auto* self = static_cast<YtMusicService*>(arg);
-        self->workerLoop();
+        while (!self->m_stop.load()) {
+            try {
+                self->workerLoop();
+                break;
+            } catch (...) {
+                svcSleepThread(50'000'000ULL);
+            }
+        }
         self->m_workerDone.store(true);
     }, this, nullptr, 512 * 1024, 0x31, -2);
     if (R_SUCCEEDED(wrc)) {
@@ -148,18 +156,29 @@ void YtMusicService::initialize() {
 #endif
     m_dlDone.store(false);
     m_dlThread = std::thread([this]() {
-        downloadWorkerLoop();
+        while (!m_stop.load()) {
+            try {
+                downloadWorkerLoop();
+                break;
+            } catch (...) {
+                svcSleepThread(50'000'000ULL);
+            }
+        }
         m_dlDone.store(true);
     });
 }
 
-void YtMusicService::shutdown() {
-    if (!m_started.exchange(false)) return;
+void YtMusicService::requestStop() {
     m_stop.store(true);
     m_oauthCancel.store(true);
     m_jobCv.notify_all();
     m_dlCv.notify_all();
     switube::YtAudioPlayer::getInstance().setCompletionCallback(nullptr);
+}
+
+void YtMusicService::shutdown() {
+    if (!m_started.exchange(false)) return;
+    requestStop();
     switube::YtAudioPlayer::getInstance().stop();
 
     auto joinBounded = [](std::thread& th, const std::atomic<bool>& doneFlag, int maxMs) {
@@ -171,7 +190,7 @@ void YtMusicService::shutdown() {
             th.join();
         } else {
             chrysalis::display::setLingeringNetworkThreads(true);
-            th.detach();
+            abandonThread(th); // libnx has no pthread_detach (detach() throws!)
         }
     };
     joinBounded(m_oauthThread, m_oauthDone, 350);
@@ -371,7 +390,9 @@ void YtMusicService::startOAuthQrLogin() {
     m_oauthCancel.store(false);
     m_oauthDone.store(false);
     m_oauthThread = std::thread([this, cid, csec]() {
-        oauthPollLoop(cid, csec);
+        try {
+            oauthPollLoop(cid, csec);
+        } catch (...) {}
         m_oauthDone.store(true);
     });
 }

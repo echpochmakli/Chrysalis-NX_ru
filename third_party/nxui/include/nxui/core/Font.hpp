@@ -68,8 +68,8 @@ private:
     Renderer*  m_ren = nullptr;
     std::uint64_t m_revision = 0;
 
-    static constexpr std::size_t kMaxCacheEntries = 224;
-    static constexpr std::size_t kMaxCacheBytes = 6u * 1024u * 1024u;
+    static constexpr std::size_t kMaxCacheEntries = 160;
+    static constexpr std::size_t kMaxCacheBytes = 3u * 1024u * 1024u;
     static constexpr std::size_t kGpuHeadroom = 768u * 1024u;
 
     struct CacheEntry {

@@ -73,6 +73,7 @@ public:
 
     void initialize(nxui::GpuDevice& gpu, nxui::Renderer& ren,
                     const std::string& preferredUidHex = "");
+    void requestStop();
     void shutdown();
 
     void update(float dt, bool use24Hour, bool wantThermal = false);

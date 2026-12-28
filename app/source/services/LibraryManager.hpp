@@ -107,6 +107,7 @@ public:
     ~LibraryManager() { shutdown(); }
 
     void startScan(const Config& cfg);
+    void requestStop();
     void shutdown();
 
     bool update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIconUploads = 4);
@@ -142,6 +143,9 @@ public:
     int totalTicoCount() const { return m_ticoCount; }
 
     void requestIcon(LibraryEntry& entry);
+    void reloadIconForKey(const std::string& key);
+    bool clearCustomIconForKey(const std::string& key, uint64_t titleId);
+    bool hasCustomIconForKey(const std::string& key, uint64_t titleId) const;
 
     std::string launchEntry(const LibraryEntry& entry, bool& outShouldExit);
 

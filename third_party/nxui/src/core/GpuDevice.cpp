@@ -7,6 +7,7 @@
 #include <cstdarg>
 #ifdef NXUI_BACKEND_DEKO3D
 #include <malloc.h>
+#include <unistd.h>
 #endif
 
 #ifdef NXUI_BACKEND_DEKO3D
@@ -57,21 +58,26 @@ bool GpuDevice::initialize() {
 
     uint32_t stagingBytes = kUploadStagingBytes; // 4 MiB on 176+ MiB heaps
     if (heapBytes >= 240u * 1024u * 1024u) {
-        m_imageBudget = 80ull * 1024ull * 1024ull;
-        stagingBytes  = 4u * 1024u * 1024u;
+        m_imageBudget    = 56ull * 1024ull * 1024ull;
+        m_cpuHeapReserve = 28ull * 1024ull * 1024ull;
+        stagingBytes     = 4u * 1024u * 1024u;
     } else if (heapBytes >= 176u * 1024u * 1024u) {
-        m_imageBudget = 64ull * 1024ull * 1024ull;
-        stagingBytes  = 4u * 1024u * 1024u;
+        m_imageBudget    = 44ull * 1024ull * 1024ull;
+        m_cpuHeapReserve = 22ull * 1024ull * 1024ull;
+        stagingBytes     = 4u * 1024u * 1024u;
     } else if (heapBytes >= 120u * 1024u * 1024u) {
-        m_imageBudget = 44ull * 1024ull * 1024ull;
-        stagingBytes  = 2u * 1024u * 1024u;
+        m_imageBudget    = 32ull * 1024ull * 1024ull;
+        m_cpuHeapReserve = 14ull * 1024ull * 1024ull;
+        stagingBytes     = 2u * 1024u * 1024u;
     } else if (heapBytes > 0) {
         // Switch 1 tight 64-96 MiB Applet Pool (heavy game suspended + sysmodules):
         // 1 MiB per staging slot saves 6 MiB immediately; strip uploads handle full 1280x720!
-        m_imageBudget = 28ull * 1024ull * 1024ull;
-        stagingBytes  = 1u * 1024u * 1024u;
+        m_imageBudget    = 22ull * 1024ull * 1024ull;
+        m_cpuHeapReserve = 8ull * 1024ull * 1024ull;
+        stagingBytes     = 1u * 1024u * 1024u;
     } else {
-        m_imageBudget = kDefaultImageBudget;
+        m_imageBudget    = kDefaultImageBudget;
+        m_cpuHeapReserve = 20ull * 1024ull * 1024ull;
     }
 
     m_dev   = dk::DeviceMaker{}.setCbDebug(dkDebugCallback).create();
@@ -228,6 +234,19 @@ bool GpuDevice::createOffscreenTargets() {
     return true;
 }
 
+size_t GpuDevice::freeHeapBytes() {
+    size_t unclaimed = 0;
+    if (fake_heap_end > fake_heap_start) {
+        char* curBrk = static_cast<char*>(::sbrk(0));
+        if (curBrk && curBrk != reinterpret_cast<char*>(-1) &&
+            curBrk >= fake_heap_start && curBrk <= fake_heap_end) {
+            unclaimed = static_cast<size_t>(fake_heap_end - curBrk);
+        }
+    }
+    const struct mallinfo mi = ::mallinfo();
+    return unclaimed + static_cast<size_t>(mi.fordblks);
+}
+
 bool GpuDevice::hasSafeProcessHeadroom(uint32_t bytes) const {
     if (bytes == 0 || bytes > UINT32_MAX - (kGpuAlign * 2u))
         return false;
@@ -239,6 +258,14 @@ bool GpuDevice::hasSafeProcessHeadroom(uint32_t bytes) const {
         const u64 headroom = m_allocationHeadroom;
         const u64 freeMemory = total - used;
         if (freeMemory < static_cast<u64>(aligned) + headroom)
+            return false;
+    }
+    // Check TRUE remaining space inside newlib's fixed fake_heap arena so GPU
+    // dkMemBlock allocations can NEVER starve CPU worker threads (SteamGridDB,
+    // AlbumManager, Discord, audio) into std::bad_alloc!
+    if (fake_heap_end > fake_heap_start) {
+        const size_t freeHeap = freeHeapBytes();
+        if (freeHeap < static_cast<size_t>(aligned) + static_cast<size_t>(m_cpuHeapReserve))
             return false;
     }
     // Probe memalign BEFORE calling into deko3d (exact allocator used by
@@ -568,6 +595,7 @@ void GpuDevice::deferFreeImageMemory(dk::UniqueMemBlock&& block, uint32_t size) 
         return;
     }
     const uint32_t aligned = (size > 0) ? ((size + kGpuAlign - 1) & ~(kGpuAlign - 1)) : 0u;
+    m_retiredMemBytes += aligned;
     m_retiredMemBlocks.push_back(RetiredMemBlock{std::move(block), aligned, m_frameCount + 4});
 }
 
@@ -580,6 +608,7 @@ void GpuDevice::pumpRetiredImageMemory(bool forceAll) {
         if (forceAll || item.readyFrame <= m_frameCount) {
             if (item.size > 0) {
                 m_imageMemUsed = (item.size <= m_imageMemUsed) ? (m_imageMemUsed - item.size) : 0;
+                m_retiredMemBytes = (item.size <= m_retiredMemBytes) ? (m_retiredMemBytes - item.size) : 0;
             }
             item.block = {};
         } else {
@@ -588,6 +617,7 @@ void GpuDevice::pumpRetiredImageMemory(bool forceAll) {
         }
     }
     m_retiredMemBlocks.resize(write);
+    if (m_retiredMemBlocks.empty()) m_retiredMemBytes = 0;
 }
 
 void GpuDevice::freeImageMemory(uint32_t size) {
@@ -894,6 +924,7 @@ void GpuDevice::shutdown() {
     m_queue        = {};
     m_imageChunks.clear();
     m_imageMemUsed = 0;
+    m_retiredMemBytes = 0;
     m_poolMemUsed  = 0;
     m_frameCount   = 0;
     m_fbPool      = {};

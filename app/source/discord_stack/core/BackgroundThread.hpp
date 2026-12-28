@@ -30,7 +30,9 @@ inline void runInBackground(std::function<void()> fn) {
     auto job = std::make_unique<Job>();
     Job* raw = job.get();
     job->thread = std::thread([raw, fn = std::move(fn)] {
-        fn();
+        try {
+            fn();
+        } catch (...) {}
         raw->done = true;
     });
     jobs.push_back(std::move(job));

@@ -55,6 +55,7 @@ public:
     ~HbUpdaterService() { shutdown(); }
 
     void initialize();
+    void requestStop();
     void shutdown();
 
     // Queue an async check of installed /switch/**/*.nro against HB App Store repo.json.

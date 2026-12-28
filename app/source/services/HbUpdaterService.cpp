@@ -490,13 +490,27 @@ void HbUpdaterService::initialize() {
     m_cancel.store(false);
     m_busy.store(false);
     m_progress.store(0.f);
-    m_worker = std::thread(&HbUpdaterService::workerLoop, this);
+    m_worker = std::thread([this]() {
+        while (!m_stop.load()) {
+            try {
+                workerLoop();
+                break;
+            } catch (...) {
+                m_busy.store(false);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+    });
 }
 
-void HbUpdaterService::shutdown() {
+void HbUpdaterService::requestStop() {
     m_stop.store(true);
     m_cancel.store(true);
     m_cv.notify_all();
+}
+
+void HbUpdaterService::shutdown() {
+    requestStop();
     if (m_worker.joinable()) m_worker.join();
     m_busy.store(false);
 }
@@ -663,7 +677,9 @@ bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, st
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &prog);
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlXferCb);
 
-        CURLcode rc = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&]() { outJson.clear(); });
+        CURLcode rc = switchu::tls::perform(
+            curl, url, switchu::tls::kHomeCerts, [&]() { outJson.clear(); },
+            [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_cleanup(curl);
@@ -958,7 +974,9 @@ bool HbUpdaterService::downloadZip(const std::string& pkgName, const std::string
             }
         };
 
-        CURLcode rc = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, resetFile);
+        CURLcode rc = switchu::tls::perform(
+            curl, url, switchu::tls::kHomeCerts, resetFile,
+            [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_cleanup(curl);

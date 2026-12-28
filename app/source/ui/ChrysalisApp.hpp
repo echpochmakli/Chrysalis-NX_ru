@@ -462,7 +462,7 @@ private:
     std::vector<std::string> m_artLocalFiles;
     int                     m_artLocalCursor = 0;
     nxui::Rect              m_artPickerRects[12]{};
-    nxui::Rect              m_artTabRects[4]{};
+    nxui::Rect              m_artTabRects[5]{};
     nxui::Rect              m_artWrongGameBtnRect{};
     nxui::Rect              m_artGameRowRects[8]{};
 

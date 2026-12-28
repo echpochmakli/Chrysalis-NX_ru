@@ -115,9 +115,13 @@ void SystemInfo::initialize(nxui::GpuDevice& gpu, nxui::Renderer& ren,
     scanRecentPlayEventsAsync();
 }
 
-void SystemInfo::shutdown() {
+void SystemInfo::requestStop() {
     m_stop.store(true);
     m_pdmCv.notify_all();
+}
+
+void SystemInfo::shutdown() {
+    requestStop();
     if (m_pdmThread.joinable()) m_pdmThread.join();
     m_profileAvatar = nullptr;
     m_accounts.clear();
@@ -414,6 +418,7 @@ void SystemInfo::scanRecentPlayEventsAsync() {
                 // Pass flag=true on [10.0.0+] so titles logged with PdmPlayLogPolicy_Unknown3 (3)
                 // aren't filtered out by Horizon OS! Runs solely on background m_pdmThread.
                 Result rc = pdmqryQueryPlayStatisticsByApplicationId(tid, true, &st);
+                if (m_stop.load()) return gs;
                 if (R_FAILED(rc) || (st.playtime == 0 && st.total_launches == 0)) {
                     PdmPlayStatistics st2{};
                     if (R_SUCCEEDED(pdmqryQueryPlayStatisticsByApplicationId(tid, false, &st2)) &&
@@ -422,15 +427,17 @@ void SystemInfo::scanRecentPlayEventsAsync() {
                         rc = 0;
                     }
                 }
+                if (m_stop.load()) return gs;
                 // Full account-level fallback: sum lifetime playtime/launches across all console accounts
                 // when the system-wide query returns zero/filtered stats.
                 if (R_FAILED(rc) || (st.playtime == 0 && st.total_launches == 0)) {
                     PdmPlayStatistics sumAcc{};
                     bool anyAccOk = false;
                     for (const AccountUid& uid : accUids) {
-                        if (m_stop.load()) break;
+                        if (m_stop.load()) return gs;
                         PdmPlayStatistics st3{};
                         Result arc = pdmqryQueryPlayStatisticsByApplicationIdAndUserAccountId(tid, uid, true, &st3);
+                        if (m_stop.load()) return gs;
                         if (R_FAILED(arc) || (st3.playtime == 0 && st3.total_launches == 0)) {
                             PdmPlayStatistics st4{};
                             if (R_SUCCEEDED(pdmqryQueryPlayStatisticsByApplicationIdAndUserAccountId(tid, uid, false, &st4)) &&

@@ -101,6 +101,7 @@ extern "C" {
     extern char* fake_heap_end;
 
     static size_t g_chrysalisHeapSize = 0;
+    static Thread* g_mainThread = nullptr;
 
     void __libnx_initheap(void) {
         static constexpr size_t kLadder[] = {
@@ -156,6 +157,7 @@ extern "C" {
     static bool g_okSock = false;
 
     void __appInit(void) {
+        g_mainThread = threadGetSelf();
         if (R_FAILED(smInitialize())) diagAbortWithResult(MAKERESULT(Module_Libnx, 500));
         if (R_FAILED(fsInitialize())) diagAbortWithResult(MAKERESULT(Module_Libnx, 501));
         if (R_FAILED(appletInitialize())) diagAbortWithResult(MAKERESULT(Module_Libnx, 502));
@@ -238,6 +240,14 @@ extern "C" {
     }
 
     void __appExit(void) {
+        // NEVER tear down NWindow / VI / services from a non-main thread (e.g. if a
+        // third-party library ever calls abort()/_exit() on a background thread):
+        // calling __nx_win_exit() off the render thread destroys NWindow mid-present
+        // and triggers 2359-0001 (DkResult_Fail) in dkQueuePresentImage!
+        if (g_mainThread && threadGetSelf() != g_mainThread) {
+            svcExitProcess();
+            return;
+        }
         const bool lingering = chrysalis::display::hasLingeringNetworkThreads();
         __nx_win_exit();
         if (g_okSock && !lingering) socketExit();
@@ -262,6 +272,12 @@ extern "C" {
     size_t __nx_heap_size = 0xD000000; // 208 MiB — safe in both Applet Mode and Title Takeover
 #endif
 }
+
+namespace chrysalis {
+size_t chrysalisFreeHeapBytes() {
+    return nxui::GpuDevice::freeHeapBytes();
+}
+} // namespace chrysalis
 
 int main(int argc, char** argv) {
     (void)argc;

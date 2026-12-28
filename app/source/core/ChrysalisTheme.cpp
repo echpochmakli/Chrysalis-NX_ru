@@ -315,13 +315,15 @@ void ChrysalisTheme::apply(VisualMode mode, const std::string& packId,
         m_loadedWallpaperPath = wantWall;
         if (!wantWall.empty()) {
             m_wallThread = std::thread([this, wantWall, gen]() {
-                auto decoded = img::decodeFile(wantWall, 1280);
-                if (m_wallGen.load() != gen || !decoded.valid()) return;
-                std::lock_guard<std::mutex> lk(m_wallMutex);
-                if (m_wallGen.load() != gen) return;
-                m_wallDecoded = std::move(decoded);
-                m_wallReadyGen = gen;
-                m_wallReady = true;
+                try {
+                    auto decoded = img::decodeFile(wantWall, 1280);
+                    if (m_wallGen.load() != gen || !decoded.valid()) return;
+                    std::lock_guard<std::mutex> lk(m_wallMutex);
+                    if (m_wallGen.load() != gen) return;
+                    m_wallDecoded = std::move(decoded);
+                    m_wallReadyGen = gen;
+                    m_wallReady = true;
+                } catch (...) {}
             });
         }
     }

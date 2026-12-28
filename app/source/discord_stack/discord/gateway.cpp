@@ -59,6 +59,7 @@ public:
             if (rc == Z_BUF_ERROR && zs_.avail_in == 0) break;
         } while (zs_.avail_in > 0 || zs_.avail_out == 0);
         buf_.clear();
+        if (buf_.capacity() > 262144) std::string().swap(buf_);
         return true;
     }
 

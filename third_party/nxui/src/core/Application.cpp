@@ -8,6 +8,8 @@
 #include <switch.h>
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <new>
 
 namespace nxui {
 
@@ -399,6 +401,7 @@ void Application::run() {
         dispatchInput();
 
         if (m_activity) {
+            try {
             m_activity->onUpdate(dt);
             if (m_sleeping || !m_running) {
                 m_deepIdle = false;
@@ -543,6 +546,15 @@ void Application::run() {
                 svcSleepThread(100000000LL); // 100 ms
                 lastPresentTick = armGetSystemTick();
                 presentStartTick = lastPresentTick;
+            }
+            } catch (const std::bad_alloc&) {
+                m_gpu.waitIdle();
+#ifdef NXUI_BACKEND_DEKO3D
+                m_gpu.pumpRetiredImageMemory(true);
+#endif
+                svcSleepThread(16'000'000LL);
+            } catch (const std::exception&) {
+                svcSleepThread(16'000'000LL);
             }
         }
     }

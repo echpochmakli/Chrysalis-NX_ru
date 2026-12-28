@@ -41,6 +41,7 @@ public:
     bool ensureReadyNow();
     bool isReady() const { return m_ready; }
 
+    void requestStop();
     void shutdown();
     void update(); // Completes async open & auto-advances BGM playlist
 

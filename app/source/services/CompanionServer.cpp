@@ -911,7 +911,16 @@ bool CompanionServer::start(const CompanionCallbacks& callbacks) {
 
     m_stop.store(false, std::memory_order_release);
     m_running.store(true, std::memory_order_release);
-    m_worker = std::thread(&CompanionServer::serverLoop, this);
+    m_worker = std::thread([this]() {
+        while (!m_stop.load(std::memory_order_acquire)) {
+            try {
+                serverLoop();
+                break;
+            } catch (...) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+    });
     return true;
 }
 

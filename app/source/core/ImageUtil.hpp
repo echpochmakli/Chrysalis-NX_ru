@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <new>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -136,20 +137,25 @@ inline DecodedImage decodeFile(const std::string& path, int maxSide = 0) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return {};
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 8 || st.st_size > 24 * 1024 * 1024) {
+    if (::fstat(fd, &st) != 0 || st.st_size <= 8 || st.st_size > 16 * 1024 * 1024) {
         ::close(fd);
         return {};
     }
-    std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
-    size_t got = 0;
-    while (got < buf.size()) {
-        const size_t chunk = std::min<size_t>(262144u, buf.size() - got);
-        const ssize_t r = ::read(fd, buf.data() + got, chunk);
-        if (r <= 0) { ::close(fd); return {}; }
-        got += static_cast<size_t>(r);
+    try {
+        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+        size_t got = 0;
+        while (got < buf.size()) {
+            const size_t chunk = std::min<size_t>(262144u, buf.size() - got);
+            const ssize_t r = ::read(fd, buf.data() + got, chunk);
+            if (r <= 0) { ::close(fd); return {}; }
+            got += static_cast<size_t>(r);
+        }
+        ::close(fd);
+        return decodeMemory(buf.data(), buf.size(), maxSide);
+    } catch (const std::bad_alloc&) {
+        ::close(fd);
+        return {};
     }
-    ::close(fd);
-    return decodeMemory(buf.data(), buf.size(), maxSide);
 }
 
 // ── v2.0 Additive Image Baking & Analysis Helpers ────────────────────────────
@@ -167,36 +173,59 @@ inline bool isSupportedImageMagic(const uint8_t* data, size_t size) {
     return isPngHeader(data, size) || isJpegHeader(data, size) || isWebpHeader(data, size);
 }
 
-// Decode full-resolution RGBA8 without scaling yet (honors sizeAllowed + BigDecode).
-inline DecodedImage decodeMemoryRaw(const uint8_t* bytes, size_t size) {
+// Decode full-resolution RGBA8 (honors sizeAllowed + BigDecode).
+// When maxW/maxH > 0 and source exceeds them, downscales DIRECTLY from the
+// stbi/WebP buffer before freeing it so a 4K image never occupies 2x33 MiB at once!
+inline DecodedImage shrinkToFitPremul(const uint8_t* src, int sw, int sh, int maxW, int maxH);
+
+inline DecodedImage decodeMemoryRaw(const uint8_t* bytes, size_t size, int maxW = 0, int maxH = 0) {
     DecodedImage out;
     if (!bytes || size < 8) return out;
+    try {
+        if (isWebpHeader(bytes, size)) {
+            int w = 0, h = 0;
+            if (!WebPGetInfo(bytes, size, &w, &h)) return out;
+            if (!nxui::image::sizeAllowed(w, h, "webp")) return out;
+            nxui::image::BigDecode guard(w, h);
+            uint8_t* rgba = WebPDecodeRGBA(bytes, size, &w, &h);
+            if (!rgba) return out;
+            try {
+                if ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH)) {
+                    out = shrinkToFitPremul(rgba, w, h, maxW, maxH);
+                } else {
+                    out.width = w;
+                    out.height = h;
+                    out.rgba.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                }
+            } catch (const std::bad_alloc&) {
+                out = {};
+            }
+            WebPFree(rgba);
+            return out;
+        }
 
-    if (isWebpHeader(bytes, size)) {
         int w = 0, h = 0;
-        if (!WebPGetInfo(bytes, size, &w, &h)) return out;
-        if (!nxui::image::sizeAllowed(w, h, "webp")) return out;
+        if (!nxui::image::checkSize(bytes, size, w, h)) return out;
         nxui::image::BigDecode guard(w, h);
-        uint8_t* rgba = WebPDecodeRGBA(bytes, size, &w, &h);
+        int ch = 0;
+        uint8_t* rgba = stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &ch, 4);
         if (!rgba) return out;
-        out.width = w;
-        out.height = h;
-        out.rgba.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-        WebPFree(rgba);
+        try {
+            if ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH)) {
+                out = shrinkToFitPremul(rgba, w, h, maxW, maxH);
+            } else {
+                out.width = w;
+                out.height = h;
+                out.rgba.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+            }
+        } catch (const std::bad_alloc&) {
+            out = {};
+        }
+        stbi_image_free(rgba);
         return out;
+    } catch (const std::bad_alloc&) {
+        return {};
     }
-
-    int w = 0, h = 0;
-    if (!nxui::image::checkSize(bytes, size, w, h)) return out;
-    nxui::image::BigDecode guard(w, h);
-    int ch = 0;
-    uint8_t* rgba = stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &ch, 4);
-    if (!rgba) return out;
-    out.width = w;
-    out.height = h;
-    out.rgba.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-    stbi_image_free(rgba);
-    return out;
 }
 
 // Premultiplied-alpha downscale to fit within (maxW, maxH).

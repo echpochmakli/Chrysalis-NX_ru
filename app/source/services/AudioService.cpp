@@ -374,13 +374,18 @@ bool AudioService::initialize() {
     return ensureReadyNow();
 }
 
-void AudioService::shutdown() {
+void AudioService::requestStop() {
     m_openCancel.store(true);
-    if (m_openThread.joinable()) m_openThread.join();
-
     m_sfxStop.store(true);
     m_sfxGen.fetch_add(1);
     m_sfxCv.notify_all();
+    m_bgmLoadCancel.store(true);
+}
+
+void AudioService::shutdown() {
+    requestStop();
+    if (m_openThread.joinable()) m_openThread.join();
+
     if (m_sfxWorker.joinable()) m_sfxWorker.join();
     {
         std::lock_guard<std::mutex> lk(m_sfxMutex);
@@ -510,7 +515,16 @@ void AudioService::requestSfxReloadAsync(const std::string& overrideDir, int pac
         m_sfxReadyPending = false;
         if (!m_sfxWorker.joinable()) {
             m_sfxStop.store(false);
-            m_sfxWorker = std::thread(&AudioService::sfxWorkerLoop, this);
+            m_sfxWorker = std::thread([this]() {
+                while (!m_sfxStop.load()) {
+                    try {
+                        sfxWorkerLoop();
+                        break;
+                    } catch (...) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                }
+            });
         }
     }
     m_sfxCv.notify_one();
@@ -575,20 +589,22 @@ void AudioService::playCurrentTrack(bool fadeIn) {
     std::string loadPath = path;
     m_bgmLoader = std::thread([this, loadPath]() {
         moveToWorkerCores();
-        constexpr size_t kMaxRamTrackBytes = 12u * 1024u * 1024u;
-        std::vector<uint8_t> bytes;
-        if (loadPath == kAmbientDayKey) {
-            if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(false, 24000);
-        } else if (loadPath == kAmbientNightKey) {
-            if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(true, 24000);
-        } else {
-            readFilePosixCancellable(loadPath, kMaxRamTrackBytes, m_bgmLoadCancel, bytes);
-        }
-        if (!m_bgmLoadCancel.load()) {
-            std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
-            m_bgmPendingBytes = std::move(bytes);
-            m_bgmReadyPending = true;
-        }
+        try {
+            constexpr size_t kMaxRamTrackBytes = 12u * 1024u * 1024u;
+            std::vector<uint8_t> bytes;
+            if (loadPath == kAmbientDayKey) {
+                if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(false, 24000);
+            } else if (loadPath == kAmbientNightKey) {
+                if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(true, 24000);
+            } else {
+                readFilePosixCancellable(loadPath, kMaxRamTrackBytes, m_bgmLoadCancel, bytes);
+            }
+            if (!m_bgmLoadCancel.load()) {
+                std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+                m_bgmPendingBytes = std::move(bytes);
+                m_bgmReadyPending = true;
+            }
+        } catch (...) {}
         m_bgmLoading.store(false);
     });
 }

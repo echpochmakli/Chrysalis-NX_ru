@@ -26,7 +26,8 @@ namespace chrysalis {
 enum class ArtAssetType : int {
     Hero  = 0, // 1920x620 / 16:9 widescreen hero backdrop
     Logo  = 1, // Transparent PNG clear logo
-    Cover = 2, // 600x900 portrait boxart / grid cover
+    Cover = 2, // 600x900 portrait boxart / grid cover (CinemaCovers)
+    Icon  = 3, // 512x512 / 1024x1024 square replacement cover (HOME tile icon)
 };
 
 struct PreloadProgress {
@@ -107,6 +108,7 @@ public:
     bool zeroKeyFallback() const { return m_zeroKeyFallback.load(); }
     bool hasAuthError() const { return m_authError.load(); }
     static std::string autoImportApiKey();
+    void requestStop();
     void shutdown();
 
     // Artwork pipeline:
@@ -181,6 +183,8 @@ public:
     uint64_t thumbVersion() const { return m_thumbVersion.load(std::memory_order_relaxed); }
     bool hasPendingThumbs() const;
     void clearCandidateThumbs();
+    // Drain keys whose replacement Tile Cover (ArtAssetType::Icon) just finished saving to SD
+    std::vector<std::string> takeAppliedIconKeys();
 
     // Backward-compatible v1.x Picker signatures (delegating to v2.0 pipeline)
     void startCandidateSearch(const std::string& gameTitle, bool isLogo);
@@ -192,6 +196,10 @@ public:
     bool isApplyingCandidate() const { return m_candApplying.load(); }
 
     bool isBusy() const { return m_busy.load(); }
+
+    // Release idle CPU RAM hero/logo cache before console sleep so wake-time
+    // Discord READY & graphics resumes always have plenty of contiguous heap.
+    void trimForSleep();
 
     static void logDiag(const char* fmt, ...);
 
@@ -485,6 +493,7 @@ private:
     std::unordered_map<std::string, std::string> m_thumbFallbackUrls;
     std::deque<ThumbReady> m_thumbReady;
     std::string m_thumbLastError;
+    std::vector<std::string> m_appliedIconKeys;
     // UI-thread-only compact GPU thumbnail LRU cache (12 slots on <120 MiB Switch 1 heaps, 24 otherwise)
     std::unordered_map<std::string, ThumbGpuSlot> m_thumbGpuCache;
     uint64_t m_thumbLruCounter = 0;
@@ -579,8 +588,10 @@ private:
     int m_prefetchRingLimit = 4;
     float m_prefetchWidenTimer = 0.f;
 
-    // 8-slot GPU LRU for Hero + Logo + Cover
-    static constexpr int kGpuSlots = 8;
+    void trimRamCacheForPressure(size_t targetEntries, size_t targetBytes);
+
+    // 6-slot GPU LRU for Hero + Logo + Cover (slim footprint, still instant scroll)
+    static constexpr int kGpuSlots = 6;
 
     // Worker coordination (all protected by m_mutex)
     std::optional<DecodeJob> m_pendingFocusedJob;
@@ -603,11 +614,11 @@ private:
     std::deque<CoverReady> m_completedCovers;
     std::unordered_map<std::string, CoverGpuSlot> m_coverGpuCache;
     uint64_t m_coverLruCounter = 0;
-    static constexpr size_t kMaxCoverGpuSlots = 24;
+    static constexpr size_t kMaxCoverGpuSlots = 16;
 
-    // Dynamically-scaled Non-Evicting CPU Decoded RAM Cache
-    size_t m_maxRamEntries = 80;
-    size_t m_maxRamBytes   = 68u * 1024u * 1024u;
+    // Dynamically-scaled CPU Decoded RAM Cache (bounded to leave >=28 MiB free heap)
+    size_t m_maxRamEntries = 32;
+    size_t m_maxRamBytes   = 36u * 1024u * 1024u;
     std::list<DecodedEntry> m_ramLru;
     std::unordered_map<std::string, std::list<DecodedEntry>::iterator> m_ramMap;
     size_t m_ramBytes = 0;

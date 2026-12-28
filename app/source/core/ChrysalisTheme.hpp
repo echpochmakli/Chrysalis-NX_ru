@@ -63,6 +63,7 @@ struct ThemePackInfo {
 class ChrysalisTheme {
 public:
     ~ChrysalisTheme();
+    void requestStop() { m_wallGen.fetch_add(1); }
 
     void scanPacks();
     const std::vector<ThemePackInfo>& packs() const { return m_packs; }

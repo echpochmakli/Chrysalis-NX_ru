@@ -174,15 +174,28 @@ void RetroAchievementsClient::initialize(const std::string& username, const std:
     m_stop.store(false);
     m_wantSummary.store(!username.empty() && !apiKey.empty());
     if (!m_worker.joinable()) {
-        m_worker = std::thread(&RetroAchievementsClient::workerLoop, this);
+        m_worker = std::thread([this]() {
+            while (!m_stop.load()) {
+                try {
+                    workerLoop();
+                    break;
+                } catch (...) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+        });
     } else {
         m_cv.notify_one();
     }
 }
 
-void RetroAchievementsClient::shutdown() {
+void RetroAchievementsClient::requestStop() {
     m_stop.store(true);
     m_cv.notify_all();
+}
+
+void RetroAchievementsClient::shutdown() {
+    requestStop();
     if (m_worker.joinable()) m_worker.join();
     {
         std::lock_guard<std::mutex> lk(m_mutex);
@@ -408,7 +421,9 @@ std::string RetroAchievementsClient::httpGet(const std::string& url) const {
         +[](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
             return (p && static_cast<const std::atomic<bool>*>(p)->load(std::memory_order_relaxed)) ? 1 : 0;
         });
-    CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&]() { response.clear(); });
+    CURLcode res = switchu::tls::perform(
+        curl, url, switchu::tls::kHomeCerts, [&]() { response.clear(); },
+        [this]() { return m_stop.load(std::memory_order_relaxed); });
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(curl);
@@ -454,7 +469,9 @@ bool RetroAchievementsClient::downloadBadge(const std::string& badgeName, bool u
         +[](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
             return (p && static_cast<const std::atomic<bool>*>(p)->load(std::memory_order_relaxed)) ? 1 : 0;
         });
-    CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&]() { bytes.clear(); });
+    CURLcode res = switchu::tls::perform(
+        curl, url, switchu::tls::kHomeCerts, [&]() { bytes.clear(); },
+        [this]() { return m_stop.load(std::memory_order_relaxed); });
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(curl);

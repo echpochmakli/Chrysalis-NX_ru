@@ -289,46 +289,108 @@ bool ChrysalisApp::onCreate() {
 }
 
 void ChrysalisApp::onDestroy() {
-    closeSnapshotsVideo();
-    clearReturnCaptureTex();
-    if (m_hapticTimer > 0.f || m_ctrlRumbleTimer > 0.f) {
-        m_hapticTimer = 0.f;
-        m_ctrlRumbleTimer = 0.f;
-        sendTactileVibPulse(0.f);
-    }
-    m_lockWallGen.fetch_add(1);
-    if (m_lockWallThread.joinable()) m_lockWallThread.join();
-    m_lockWallpaperTex.reset();
+    const auto tTotal0 = std::chrono::steady_clock::now();
+    auto measure = [](auto&& fn) -> long long {
+        const auto a = std::chrono::steady_clock::now();
+        fn();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - a)
+            .count();
+    };
 
+    // Signal EVERY background worker across all services in parallel BEFORE
+    // waiting on any join so scans, PDM, art, music, and network tasks wind
+    // down simultaneously instead of sequentially.
+    m_lockWallGen.fetch_add(1);
     m_utilStop.store(true);
-    if (m_utilThread.joinable()) m_utilThread.join();
-    if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
+    m_theme.requestStop();
+    m_companion.requestStop();
+    m_hbUpdater.requestStop();
+    m_discord.beginShutdown();
+    m_ytMusic.requestStop();
+    m_spotify.requestStop();
+    m_sgdb.requestStop();
+    m_ra.requestStop();
+    m_social.requestStop();
+    m_updater.requestStop();
+    m_album.requestStop();
+    m_lib.requestStop();
+    m_sys.requestStop();
+    m_audio.requestStop();
 
     if (DaemonBridge::isQLaunchBuild()) {
         m_daemon.notifyMenuClosing();
     }
 
-    m_companion.shutdown();
-    m_hbUpdater.shutdown();
-    m_mtp.stop();
-    syncExternalConfigAfterMtp(false);
-    m_discord.beginShutdown();
-    m_ytMusic.shutdown();
-    m_spotify.shutdown();
-    m_spotifyCoverTex = nxui::Texture{};
-    m_cfg.saveSync();
-    Config::shutdownWriter();
-    m_sgdb.shutdown();
-    m_ra.shutdown();
-    m_social.shutdown();
-    m_updater.shutdown();
-    m_discord.shutdown();
-    // C5 fix: tell main() whether any Discord network thread is still lingering
-    chrysalis::display::setLingeringNetworkThreads(m_discord.lingering());
-    m_album.shutdown();
-    m_lib.shutdown();
-    m_sys.shutdown();
-    m_audio.shutdown();
+    const long long msVid = measure([&] {
+        closeSnapshotsVideo();
+        clearReturnCaptureTex();
+        if (m_hapticTimer > 0.f || m_ctrlRumbleTimer > 0.f) {
+            m_hapticTimer = 0.f;
+            m_ctrlRumbleTimer = 0.f;
+            sendTactileVibPulse(0.f);
+        }
+    });
+    const long long msWall = measure([&] {
+        if (m_lockWallThread.joinable()) m_lockWallThread.join();
+        m_lockWallpaperTex.reset();
+    });
+    const long long msUtil = measure([&] {
+        if (m_utilThread.joinable()) m_utilThread.join();
+        if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
+    });
+
+    const long long msComp = measure([&] { m_companion.shutdown(); });
+    const long long msHb   = measure([&] { m_hbUpdater.shutdown(); });
+    const long long msMtp  = measure([&] {
+        const bool wasMtpActive = m_mtp.isActive();
+        m_mtp.stop();
+        if (wasMtpActive) {
+            syncExternalConfigAfterMtp(false);
+        }
+    });
+    const long long msYt   = measure([&] { m_ytMusic.shutdown(); });
+    const long long msSpot = measure([&] {
+        m_spotify.shutdown();
+        m_spotifyCoverTex = nxui::Texture{};
+    });
+    const long long msCfg  = measure([&] {
+        m_cfg.saveSync();
+        Config::shutdownWriter();
+    });
+    const long long msSgdb = measure([&] { m_sgdb.shutdown(); });
+    const long long msRa   = measure([&] { m_ra.shutdown(); });
+    const long long msSoc  = measure([&] { m_social.shutdown(); });
+    const long long msUpd  = measure([&] { m_updater.shutdown(); });
+    const long long msDisc = measure([&] {
+        m_discord.shutdown();
+        // C5 fix: tell main() whether any Discord network thread is still lingering
+        chrysalis::display::setLingeringNetworkThreads(m_discord.lingering());
+    });
+    const long long msAlb  = measure([&] { m_album.shutdown(); });
+    const long long msLib  = measure([&] { m_lib.shutdown(); });
+    const long long msSys  = measure([&] { m_sys.shutdown(); });
+    const long long msAud  = measure([&] { m_audio.shutdown(); });
+
+    const long long msTotal = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - tTotal0)
+                                  .count();
+    {
+        constexpr const char* kExitLogPath = "sdmc:/switch/ChrysalisNX/exit_timing.log";
+        std::error_code ec;
+        const bool truncate = (std::filesystem::file_size(kExitLogPath, ec) > 65536u && !ec);
+        if (std::FILE* lf = std::fopen(kExitLogPath, truncate ? "w" : "a")) {
+            std::fprintf(lf,
+                         "[exit] total=%lldms susp=%d vid=%lld wall=%lld util=%lld comp=%lld hb=%lld "
+                         "mtp=%lld yt=%lld spot=%lld cfg=%lld sgdb=%lld ra=%lld soc=%lld upd=%lld "
+                         "disc=%lld alb=%lld lib=%lld sys=%lld aud=%lld linger=%d\n",
+                         msTotal, m_daemon.hasSuspendedApp() ? 1 : 0,
+                         msVid, msWall, msUtil, msComp, msHb, msMtp, msYt, msSpot,
+                         msCfg, msSgdb, msRa, msSoc, msUpd, msDisc, msAlb, msLib, msSys, msAud,
+                         chrysalis::display::hasLingeringNetworkThreads() ? 1 : 0);
+            std::fclose(lf);
+        }
+    }
 }
 
 const LibraryEntry* ChrysalisApp::selectedEntry() const {
@@ -1496,6 +1558,22 @@ void ChrysalisApp::enterSleepState() {
     m_audio.pauseForSleep();
     m_discord.sleep();
     m_spotify.setSleeping(true);
+    // Shed idle RAM/VRAM caches before sleep so wake-time Discord READY reconnect
+    // and GPU resume always have plenty of unfragmented heap headroom.
+    m_sgdb.trimForSleep();
+    m_album.trimTextures();
+    auto trimSleepFont = [](nxui::Font& f) { f.trimCache(64, 1536u * 1024u); };
+    trimSleepFont(m_fonts.title);
+    trimSleepFont(m_fonts.heading);
+    trimSleepFont(m_fonts.body);
+    trimSleepFont(m_fonts.small);
+    trimSleepFont(m_fonts.micro);
+    trimSleepFont(m_fonts.icons);
+    trimSleepFont(m_fonts.swGlyphs);
+#ifdef NXUI_BACKEND_DEKO3D
+    app().gpu().waitIdle();
+    app().gpu().pumpRetiredImageMemory(true);
+#endif
     m_cfg.saveSync();
 }
 
@@ -2279,7 +2357,11 @@ void ChrysalisApp::onUpdate(float dt) {
             }
         }
     }
-    if (!m_albumScanStarted && m_time >= 1.5f && m_lib.ready()) {
+    // Defer the uninterruptible background caps:a album scan so quick game
+    // resumes/launches don't wait 1-3.6s on exit; opening Snapshots or Details
+    // still kicks off m_album.startScan() immediately on demand.
+    const float albumDelay = m_daemon.hasSuspendedApp() ? 15.0f : 6.0f;
+    if (!m_albumScanStarted && m_time >= albumDelay && m_lib.ready()) {
         m_albumScanStarted = true;
         m_album.startScan();
     }
@@ -2311,8 +2393,8 @@ void ChrysalisApp::onUpdate(float dt) {
 
     if (m_heldDir == 0) {
         auto maintainFont = [](nxui::Font& f) {
-            if (f.maintenanceRequested() || f.cacheEntryCount() > 210)
-                f.trimCache(184, 5u * 1024u * 1024u);
+            if (f.maintenanceRequested() || f.cacheEntryCount() > 148)
+                f.trimCache(128, 2560u * 1024u);
         };
         maintainFont(m_fonts.title);
         maintainFont(m_fonts.heading);
@@ -2584,6 +2666,10 @@ void ChrysalisApp::onUpdate(float dt) {
         m_neighborsSeeded = false;
     }
     m_sgdb.update(dt, gpu, ren);
+    for (const auto& iconKey : m_sgdb.takeAppliedIconKeys()) {
+        m_lib.reloadIconForKey(iconKey);
+        showToast("Applied new Tile Cover!", 2.2f);
+    }
 
     // Wake Deep Idle immediately whenever background art, extracted accent, or Art Studio thumbs arrive!
     {

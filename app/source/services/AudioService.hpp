@@ -74,7 +74,9 @@ private:
     void requestSfxReloadAsync(const std::string& overrideDir, int pack, bool playPreview);
     void sfxWorkerLoop();
     void applyLoadedSfxChunks(std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)>& sfxBytes);
-    void buildPlaylist(const std::string& themeBgmPath);
+    void requestPlaylistScanAsync(const std::string& themeBgmPath);
+    void ensureBgmWorkerStartedLocked();
+    void bgmWorkerLoop();
     bool shouldUseAmbientBgm() const;
     void playCurrentTrack(bool fadeIn);
     void tapPostMixPcm(const int16_t* stereoPcm, size_t frames);
@@ -134,19 +136,33 @@ private:
     std::string m_sfxReadyDir;
     std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> m_sfxPendingBytes;
 
-    // Async BGM file reader / ambient loop synthesizer so 1.5-12 MiB loads NEVER stall the 60 FPS UI thread!
+    // Persistent CV-driven BGM file reader / ambient synthesizer / playlist scanner (H-03, M-15)
     std::thread m_bgmLoader;
     std::mutex m_bgmLoadMutex;
+    std::condition_variable m_bgmLoadCv;
+    std::atomic<bool> m_bgmWorkerStop{false};
     std::atomic<bool> m_bgmLoading{false};
     std::atomic<bool> m_bgmLoadCancel{false};
+    std::atomic<uint64_t> m_bgmGen{0};
+    bool m_bgmJobPending = false;
+    bool m_bgmJobFadeIn = true;
+    std::string m_bgmJobPath;
+    uint64_t m_bgmJobGen = 0;
+    bool m_bgmScanPending = false;
+    std::string m_bgmScanThemePath;
+    uint64_t m_bgmScanGen = 0;
+    bool m_bgmScanReady = false;
+    std::vector<std::string> m_bgmScannedPlaylist;
     bool m_bgmReadyPending = false;
     bool m_bgmPendingFadeIn = true;
     std::string m_bgmPendingPath;
     std::vector<uint8_t> m_bgmPendingBytes;
+    int m_consecutiveBgmFailures = 0;
+    bool m_playlistFailedAll = false;
 
-    // Lock-free 4-slot 1024-sample mono ring tapped from Mix_SetPostMix (audout thread: 0 allocs, 0 locks)
+    // Lock-free 8-slot 1024-sample mono ring tapped from Mix_SetPostMix (audout thread: 0 allocs, 0 locks)
     static constexpr uint32_t kFftSize = 1024;
-    static constexpr uint32_t kFftSlots = 4;
+    static constexpr uint32_t kFftSlots = 8;
     float m_cbAccum[kFftSize]{};
     uint32_t m_cbPos = 0;
     float m_fftSlots[kFftSlots][kFftSize]{};

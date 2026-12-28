@@ -2,6 +2,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -59,7 +60,7 @@ public:
     void cancelDownload();
 
     UpdateSnapshot snapshot() const;
-    uint64_t revision() const { return m_revision.load(std::memory_order_relaxed); }
+    uint64_t revision() const { return m_state ? m_state->revision.load(std::memory_order_acquire) : 0ULL; }
     bool isBusy() const;
     bool isInstalling() const;
     bool hasUpdateAvailable() const;
@@ -69,27 +70,39 @@ public:
     static int compareVersions(const std::string& a, const std::string& b);
 
 private:
-    void workerLoop();
-    void runCheck(bool manual);
-    void runDownloadAndInstall();
+    struct State {
+        mutable std::mutex      mutex;
+        std::condition_variable cv;
+        std::atomic<bool>       stop{false};
+        std::atomic<bool>       cancel{false};
+        std::atomic<bool>       wantCheck{false};
+        std::atomic<bool>       wantManual{false};
+        std::atomic<bool>       wantInstall{false};
+        std::atomic<bool>       done{false};
+        std::atomic<bool>       inCriticalSdCommit{false};
+        std::atomic<uint64_t>   revision{0};
+        bool                    autoCheckOnBoot = false;
+        std::string             assetSha256;
+        UpdateSnapshot          snap;
+    };
 
-    bool httpGetJson(const std::string& url, std::string& outBody, long& outCode, std::string& outErr) const;
-    bool resolveRedirect(const std::string& url, const char* acceptHdr, std::string& outFinalUrl, std::string& outErr) const;
-    bool downloadFile(const std::string& url, const std::string& dstPath, uint64_t expectedSize, std::string& outErr);
-    bool extractAndInstallZip(const std::string& zipPath, std::string& outErr);
+    static void workerLoop(std::shared_ptr<State> st);
+    static void runCheck(const std::shared_ptr<State>& st, void* curlHandle, bool manual);
+    static void runDownloadAndInstall(const std::shared_ptr<State>& st, void* curlHandle);
 
-    mutable std::mutex      m_mutex;
-    std::condition_variable m_cv;
-    std::thread             m_worker;
-    std::atomic<bool>       m_stop{false};
-    std::atomic<bool>       m_cancel{false};
-    std::atomic<bool>       m_wantCheck{false};
-    std::atomic<bool>       m_wantManual{false};
-    std::atomic<bool>       m_wantInstall{false};
-    std::atomic<uint64_t>   m_revision{0};
-    bool                    m_autoCheckOnBoot = false;
+    static bool httpGetJson(const std::shared_ptr<State>& st, void* curlHandle,
+                            const std::string& url, std::string& outBody, long& outCode, std::string& outErr);
+    static bool resolveRedirect(const std::shared_ptr<State>& st, void* curlHandle,
+                                const std::string& url, const char* acceptHdr,
+                                std::string& outFinalUrl, std::string& outErr);
+    static bool downloadFile(const std::shared_ptr<State>& st, void* curlHandle,
+                             const std::string& url, const std::string& dstPath,
+                             uint64_t expectedSize, std::string& outErr);
+    static bool extractAndInstallZip(const std::shared_ptr<State>& st,
+                                     const std::string& zipPath, std::string& outErr);
 
-    UpdateSnapshot          m_snap;
+    std::shared_ptr<State> m_state = std::make_shared<State>();
+    std::thread            m_worker;
 };
 
 } // namespace chrysalis

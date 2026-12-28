@@ -28,6 +28,8 @@ public:
     ~MtpService() { stop(); }
 
     bool start();
+    // Non-blocking stop signal for parallel exit fan-out (M-01).
+    void requestStop();
     void stop();
     bool toggle();
 

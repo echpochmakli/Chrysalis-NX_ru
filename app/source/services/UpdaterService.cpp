@@ -1,6 +1,9 @@
 #include "services/UpdaterService.hpp"
+#include "core/ClockWrap.hpp"
 #include "core/Config.hpp"
+#include "core/DisplayFit.hpp"
 #include "core/WorkerAffinity.hpp"
+#include "discord_stack/core/BackgroundThread.hpp"
 #include "services/DaemonBridge.hpp"
 #include "switchu/sd_commit.hpp"
 #include "switchu/tls_roots.hpp"
@@ -8,6 +11,7 @@
 #include <curl/curl.h>
 #include <minizip/unzip.h>
 #include <nlohmann/json.hpp>
+#include <switch.h>
 #include <sys/statvfs.h>
 
 #include <algorithm>
@@ -16,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -28,14 +33,22 @@ namespace {
 #define CHRYSALIS_VERSION "1.1.0"
 #endif
 
-constexpr const char* kZipPartPath  = "sdmc:/switch/ChrysalisNX/cache/update.zip.part";
-constexpr const char* kZipFinalPath = "sdmc:/switch/ChrysalisNX/cache/update.zip";
+constexpr const char* kZipPartPath       = "sdmc:/switch/ChrysalisNX/cache/update.zip.part";
+constexpr const char* kZipFinalPath      = "sdmc:/switch/ChrysalisNX/cache/update.zip";
+constexpr const char* kCheckCachePath    = "sdmc:/switch/ChrysalisNX/cache/updater_check.json";
+constexpr uint64_t    kAutoCheckTtlSec   = 6ULL * 3600ULL; // 6-hour auto-check disk cache (M-03)
+constexpr int         kShutdownBudgetMs  = 300;
 
 struct SemVer {
     int major = 0;
     int minor = 0;
     int patch = 0;
 };
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
 
 std::string stripLeadingV(const std::string& raw) {
     size_t i = 0;
@@ -78,6 +91,133 @@ std::string parseStr(const nlohmann::json& j, const char* key) {
     return {};
 }
 
+bool startsWithCI(const std::string& s, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool endsWithCI(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[s.size() - n + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isHttpsUrl(const std::string& url) {
+    return startsWithCI(url, "https://");
+}
+
+bool isNetworkConnected() {
+    const bool already = serviceIsActive(nifmGetServiceSession_GeneralService());
+    bool openedHere = false;
+    if (!already) {
+        if (R_FAILED(nifmInitialize(NifmServiceType_User))) return true; // Fail open if nifm busy
+        openedHere = true;
+    }
+    NifmInternetConnectionType type{};
+    u32 strength = 0;
+    NifmInternetConnectionStatus status = NifmInternetConnectionStatus_ConnectingUnknown1;
+    const Result rc = nifmGetInternetConnectionStatus(&type, &strength, &status);
+    if (openedHere) nifmExit();
+    if (R_FAILED(rc)) return false;
+    return status == NifmInternetConnectionStatus_Connected;
+}
+
+bool writeTextAtomicSafe(const std::string& path, const std::string& content, const char* commitReason) {
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(), ec);
+    const std::string tmpPath = path + ".tmp";
+    const std::string bakPath = path + ".bak";
+    FILE* f = std::fopen(tmpPath.c_str(), "wb");
+    if (!f) return false;
+    const bool writeOk = content.empty() || (std::fwrite(content.data(), 1, content.size(), f) == content.size());
+    const bool flushOk = (std::fflush(f) == 0);
+    const bool closeOk = (std::fclose(f) == 0);
+    if (!writeOk || !flushOk || !closeOk) {
+        fs::remove(tmpPath, ec);
+        return false;
+    }
+
+    ec.clear();
+    const bool hadExisting = fs::is_regular_file(path, ec) && !ec;
+    if (hadExisting) {
+        ec.clear();
+        fs::remove(bakPath, ec);
+        ec.clear();
+        fs::rename(path, bakPath, ec);
+        if (ec) {
+            std::error_code rmEc;
+            fs::remove(tmpPath, rmEc);
+            return false;
+        }
+    }
+
+    ec.clear();
+    fs::rename(tmpPath, path, ec);
+    if (ec) {
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        if (hadExisting) {
+            std::error_code rbEc;
+            fs::rename(bakPath, path, rbEc);
+        }
+        return false;
+    }
+
+    if (commitReason != nullptr) {
+        if (!switchu::commitSdCard(commitReason)) {
+            std::error_code rbEc;
+            fs::remove(path, rbEc);
+            if (hadExisting) {
+                rbEc.clear();
+                fs::rename(bakPath, path, rbEc);
+            }
+            switchu::commitSdCard("updater_cache_rollback");
+            return false;
+        }
+    }
+    if (hadExisting) {
+        ec.clear();
+        fs::remove(bakPath, ec);
+    }
+    return true;
+}
+
+bool readFileText(const std::string& path, std::string& out, size_t maxBytes) {
+    out.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char buf[4096];
+    while (true) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n > 0) {
+            if (out.size() + n > maxBytes) {
+                std::fclose(f);
+                out.clear();
+                return false;
+            }
+            out.append(buf, n);
+        }
+        if (n < sizeof(buf)) {
+            const bool err = (std::ferror(f) != 0);
+            std::fclose(f);
+            return !err;
+        }
+    }
+}
+
 std::string summarizeReleaseNotes(const std::string& raw) {
     std::string out;
     out.reserve(240);
@@ -104,6 +244,49 @@ std::string summarizeReleaseNotes(const std::string& raw) {
     }
     while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
     return out;
+}
+
+std::string parseSha256Hex64(const std::string& raw) {
+    std::string s = toLowerAscii(raw);
+    if (s.rfind("sha256:", 0) == 0) s.erase(0, 7);
+    if (s.size() != 64) return {};
+    for (char c : s) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) return {};
+    }
+    return s;
+}
+
+bool verifyFileSha256(const std::string& path, const std::string& expectedHexLower) {
+    if (expectedHexLower.size() != 64) return true;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+
+    Sha256Context ctx{};
+    sha256ContextCreate(&ctx);
+    std::vector<uint8_t> buf(64 * 1024);
+    bool readErr = false;
+    while (true) {
+        const size_t n = std::fread(buf.data(), 1, buf.size(), f);
+        if (n > 0) sha256ContextUpdate(&ctx, buf.data(), n);
+        if (n < buf.size()) {
+            if (std::ferror(f)) readErr = true;
+            break;
+        }
+    }
+    std::fclose(f);
+    if (readErr) return false;
+
+    uint8_t digest[SHA256_HASH_SIZE]{};
+    sha256ContextGetHash(&ctx, digest);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string actual;
+    actual.reserve(64);
+    for (size_t i = 0; i < SHA256_HASH_SIZE; ++i) {
+        actual.push_back(kHex[(digest[i] >> 4) & 0xF]);
+        actual.push_back(kHex[digest[i] & 0xF]);
+    }
+    return actual == expectedHexLower;
 }
 
 size_t writeToString(void* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -139,7 +322,6 @@ size_t writeToFile(void* ptr, size_t size, size_t nmemb, void* userdata) {
 }
 
 struct ProgressCtx {
-    UpdaterService* self = nullptr;
     std::atomic<bool>* stop = nullptr;
     std::atomic<bool>* cancel = nullptr;
     std::mutex* mutex = nullptr;
@@ -162,7 +344,7 @@ int xferProgressCb(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off
         std::lock_guard<std::mutex> lk(*p->mutex);
         p->snap->downloadedBytes = nowB;
         if (totB > 0) p->snap->totalBytes = totB;
-        p->snap->revision = p->rev->fetch_add(1, std::memory_order_relaxed) + 1;
+        p->snap->revision = p->rev->fetch_add(1, std::memory_order_release) + 1;
     }
     return 0;
 }
@@ -180,47 +362,83 @@ bool isSafeZipPath(const std::string& p) {
     if (p.find('\\') != std::string::npos) return false;
     if (p.find("..") != std::string::npos) return false;
     if (p.find(':') != std::string::npos) return false;
+    for (unsigned char c : p) {
+        if (c < 0x20) return false;
+    }
     return true;
 }
 
-bool startsWith(const std::string& s, const char* prefix) {
-    const size_t n = std::strlen(prefix);
-    return s.size() >= n && s.compare(0, n, prefix) == 0;
-}
+// Strict case-insensitive ALLOWLIST of exact Chrysalis-NX release payload paths (C-04, H-19, M-05).
+// Guarantees user configs/credentials (config.json, spotify.json, yt_auth.json, yt_cookie.txt,
+// browser.json, discord.json, discord_lists.json, backups/prev_qlaunch_exefs.nsp, music/, themes/,
+// sounds/, cache/, wallpapers/, custom_art/) can NEVER be overwritten regardless of FAT32 casing.
+bool isAllowedInstallPath(const std::string& p, bool allowQLaunchOverwrite) {
+    const std::string low = toLowerAscii(p);
 
-bool isAllowedInstallPath(const std::string& p, bool qlaunchActive) {
-    if (startsWith(p, "atmosphere/contents/0100000000001000/")) {
-        return qlaunchActive;
+    // C-04: Standalone NRO builds MUST NEVER overwrite atmosphere/contents/0100000000001000/exefs.nsp
+    // (prevents clobbering third-party QLaunch menus like SwitchU/CardsNX/uLaunch with zero backup).
+    if (low == "atmosphere/contents/0100000000001000/exefs.nsp") {
+        return allowQLaunchOverwrite;
     }
-    if (startsWith(p, "switch/ChrysalisManager/")) {
+
+    if (low == "switch/chrysalismanager/chrysalismanager.nro") {
         return true;
     }
-    if (startsWith(p, "switch/ChrysalisNX/")) {
-        const std::string rel = p.substr(std::strlen("switch/ChrysalisNX/"));
+
+    if (startsWithCI(low, "switch/chrysalisnx/")) {
+        const std::string rel = low.substr(std::strlen("switch/chrysalisnx/"));
         if (rel.empty()) return false;
-        // Strictly preserve all user configs, credentials, themes, music, custom SFX, cache & backup!
-        if (rel == "config.json" || rel == "config.override.json" ||
-            rel == "sgdb_overrides.json" || rel == "sgdb_neg.json" ||
-            rel == "yt_auth.json" || rel == "yt_playlists.json" || rel == "yt_recent.json" ||
-            rel == "discord.json" || rel == "discord_accounts.json" || rel == "discord_hosts.txt" ||
-            rel == "backups/prev_qlaunch_exefs.nsp") {
-            return false;
-        }
-        if (startsWith(rel, "music/") || startsWith(rel, "themes/") ||
-            startsWith(rel, "sounds/") || startsWith(rel, "cache/") ||
-            startsWith(rel, "wallpapers/") || startsWith(rel, "custom_art/") ||
-            startsWith(rel, "backups/")) {
-            return false;
-        }
-        return true;
+        if (rel == "chrysalisnx.nro") return true;
+        if (rel == "license") return true;
+        if (rel == "third_party_notices.md") return true;
+        // H-19: Explicitly allow ChrysalisManager's daemon backup binary (never prev_qlaunch_exefs.nsp).
+        if (rel == "backups/chrysalis_exefs.nsp") return true;
+        if (startsWithCI(rel, "bin/")) return true;
+        if (startsWithCI(rel, "assets/")) return true;
     }
     return false;
 }
 
-bool isQLaunchInstalledOnSd() {
-    if (DaemonBridge::isQLaunchBuild()) return true;
-    std::error_code ec;
-    return fs::is_regular_file("sdmc:/atmosphere/contents/0100000000001000/exefs.nsp", ec) && !ec;
+bool verifyExtractedBinaryMagic(const std::string& relPath, const std::string& diskPath, std::string& outErr) {
+    const std::string low = toLowerAscii(relPath);
+    const bool checkPfs0 = endsWithCI(low, "exefs.nsp");
+    const bool checkNso0 = (low == "switch/chrysalisnx/bin/menu/main" ||
+                            endsWithCI(low, "/main"));
+    const bool checkMeta = endsWithCI(low, ".npdm");
+    const bool checkNro0 = endsWithCI(low, ".nro");
+    if (!checkPfs0 && !checkNso0 && !checkMeta && !checkNro0) return true;
+
+    FILE* f = std::fopen(diskPath.c_str(), "rb");
+    if (!f) {
+        outErr = "Failed to verify extracted binary: " + fs::path(relPath).filename().string();
+        return false;
+    }
+    uint8_t hdr[0x20]{};
+    const size_t got = std::fread(hdr, 1, sizeof(hdr), f);
+    std::fclose(f);
+
+    if (checkPfs0) {
+        if (got < 4 || std::memcmp(hdr, "PFS0", 4) != 0) {
+            outErr = "Corrupt exefs.nsp (missing PFS0 magic)";
+            return false;
+        }
+    } else if (checkNso0) {
+        if (got < 4 || std::memcmp(hdr, "NSO0", 4) != 0) {
+            outErr = "Corrupt NSO binary (missing NSO0 magic)";
+            return false;
+        }
+    } else if (checkMeta) {
+        if (got < 4 || std::memcmp(hdr, "META", 4) != 0) {
+            outErr = "Corrupt main.npdm (missing META magic)";
+            return false;
+        }
+    } else if (checkNro0) {
+        if (got < 0x14 || std::memcmp(hdr + 0x10, "NRO0", 4) != 0) {
+            outErr = "Corrupt NRO binary (missing NRO0 magic)";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -240,106 +458,173 @@ int UpdaterService::compareVersions(const std::string& a, const std::string& b) 
 
 void UpdaterService::initialize(bool autoCheckOnBoot) {
     shutdown();
+    m_state = std::make_shared<State>();
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap = UpdateSnapshot{};
-        m_snap.currentVersion = currentVersion();
-        m_autoCheckOnBoot = autoCheckOnBoot;
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        std::lock_guard<std::mutex> lk(m_state->mutex);
+        m_state->snap = UpdateSnapshot{};
+        m_state->snap.currentVersion = currentVersion();
+        m_state->autoCheckOnBoot = autoCheckOnBoot;
+        m_state->snap.revision = m_state->revision.fetch_add(1, std::memory_order_release) + 1;
     }
-    m_stop.store(false);
-    m_cancel.store(false);
-    m_wantCheck.store(false);
-    m_wantManual.store(false);
-    m_wantInstall.store(false);
-    m_worker = std::thread([this]() {
-        while (!m_stop.load()) {
+    auto st = m_state;
+    m_worker = std::thread([st]() {
+        while (!st->stop.load(std::memory_order_acquire)) {
             try {
-                workerLoop();
+                workerLoop(st);
                 break;
             } catch (...) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
+        st->done.store(true, std::memory_order_release);
     });
 }
 
 void UpdaterService::requestStop() {
-    m_stop.store(true);
-    m_cancel.store(true);
-    m_cv.notify_all();
+    auto st = m_state;
+    if (!st) return;
+    // Lock CV mutex around stop/cancel flag writes to eliminate lost wakeups (C-05).
+    {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->stop.store(true, std::memory_order_release);
+        st->cancel.store(true, std::memory_order_release);
+    }
+    st->cv.notify_all();
 }
 
 void UpdaterService::shutdown() {
+    auto st = m_state;
     requestStop();
-    if (m_worker.joinable()) m_worker.join();
+    if (!m_worker.joinable()) return;
+
+    // Never abandon while Pass 3 SD promotion/commit is active!
+    if (st && st->inCriticalSdCommit.load(std::memory_order_acquire)) {
+        m_worker.join();
+        return;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kShutdownBudgetMs);
+    while (st && !st->done.load(std::memory_order_acquire)) {
+        if (st->inCriticalSdCommit.load(std::memory_order_acquire)) {
+            m_worker.join();
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    if (!st || st->done.load(std::memory_order_acquire) ||
+        st->inCriticalSdCommit.load(std::memory_order_acquire)) {
+        m_worker.join();
+    } else {
+        // Stuck in libcurl synchronous DNS; worker holds its own shared_ptr<State> so abandoning is UAF-free (C-05).
+        chrysalis::display::setLingeringNetworkThreads(true);
+        abandonThread(m_worker);
+    }
 }
 
 void UpdaterService::checkNow(bool manual) {
-    if (isBusy()) return;
-    m_wantManual.store(manual);
-    m_wantCheck.store(true);
-    m_cv.notify_one();
+    auto st = m_state;
+    if (!st) return;
+    {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        if (st->snap.state == UpdateState::Checking ||
+            st->snap.state == UpdateState::Downloading ||
+            st->snap.state == UpdateState::Installing) {
+            return;
+        }
+        st->wantManual.store(manual, std::memory_order_release);
+        st->wantCheck.store(true, std::memory_order_release);
+    }
+    st->cv.notify_one();
 }
 
 void UpdaterService::startInstall() {
+    auto st = m_state;
+    if (!st) return;
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        if (m_snap.state == UpdateState::Downloading ||
-            m_snap.state == UpdateState::Installing ||
-            m_snap.state == UpdateState::Checking) {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        if (st->snap.state == UpdateState::Downloading ||
+            st->snap.state == UpdateState::Installing ||
+            st->snap.state == UpdateState::Checking) {
             return;
         }
-        if (m_snap.assetApiUrl.empty() && m_snap.assetBrowserUrl.empty()) {
+        if (st->snap.assetApiUrl.empty() && st->snap.assetBrowserUrl.empty()) {
             return;
         }
+        st->cancel.store(false, std::memory_order_release);
+        st->wantInstall.store(true, std::memory_order_release);
     }
-    m_cancel.store(false);
-    m_wantInstall.store(true);
-    m_cv.notify_one();
+    st->cv.notify_one();
 }
 
 void UpdaterService::cancelDownload() {
-    m_cancel.store(true);
+    auto st = m_state;
+    if (!st) return;
+    std::lock_guard<std::mutex> lk(st->mutex);
+    st->cancel.store(true, std::memory_order_release);
 }
 
 UpdateSnapshot UpdaterService::snapshot() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_snap;
+    auto st = m_state;
+    if (!st) return {};
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->snap;
 }
 
 bool UpdaterService::isBusy() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_snap.state == UpdateState::Checking ||
-           m_snap.state == UpdateState::Downloading ||
-           m_snap.state == UpdateState::Installing;
+    auto st = m_state;
+    if (!st) return false;
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->snap.state == UpdateState::Checking ||
+           st->snap.state == UpdateState::Downloading ||
+           st->snap.state == UpdateState::Installing;
 }
 
 bool UpdaterService::isInstalling() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_snap.state == UpdateState::Installing;
+    auto st = m_state;
+    if (!st) return false;
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->snap.state == UpdateState::Installing;
 }
 
 bool UpdaterService::hasUpdateAvailable() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_snap.updateAvailable && m_snap.state == UpdateState::UpdateAvailable;
+    auto st = m_state;
+    if (!st) return false;
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->snap.updateAvailable && st->snap.state == UpdateState::UpdateAvailable;
 }
 
 bool UpdaterService::isReadyToReboot() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_snap.state == UpdateState::ReadyToReboot;
+    auto st = m_state;
+    if (!st) return false;
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->snap.state == UpdateState::ReadyToReboot;
 }
 
-bool UpdaterService::httpGetJson(const std::string& url, std::string& outBody, long& outCode, std::string& outErr) const {
+bool UpdaterService::httpGetJson(const std::shared_ptr<State>& st, void* curlHandle,
+                                 const std::string& url, std::string& outBody,
+                                 long& outCode, std::string& outErr) {
     outBody.clear();
     outCode = 0;
     outErr.clear();
-    if (m_stop.load()) return false;
-
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        outErr = "Network init failed";
+    if (st->stop.load(std::memory_order_acquire)) return false;
+    if (!isHttpsUrl(url)) {
+        outErr = "Refused non-HTTPS URL";
         return false;
+    }
+
+    CURL* curl = static_cast<CURL*>(curlHandle);
+    bool ownedHere = false;
+    if (!curl) {
+        curl = curl_easy_init();
+        if (!curl) {
+            outErr = "Network init failed";
+            return false;
+        }
+        ownedHere = true;
+    } else {
+        curl_easy_reset(curl);
     }
 
     struct curl_slist* hdrs = nullptr;
@@ -354,13 +639,15 @@ bool UpdaterService::httpGetJson(const std::string& url, std::string& outBody, l
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBody);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<std::atomic<bool>*>(&m_stop));
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &st->stop);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
         +[](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
             return (p && static_cast<const std::atomic<bool>*>(p)->load(std::memory_order_relaxed)) ? 1 : 0;
@@ -368,10 +655,10 @@ bool UpdaterService::httpGetJson(const std::string& url, std::string& outBody, l
 
     CURLcode res = switchu::tls::perform(
         curl, url, switchu::tls::kHomeCerts, [&]() { outBody.clear(); },
-        [this]() { return m_stop.load(std::memory_order_relaxed); });
+        [&st]() { return st->stop.load(std::memory_order_relaxed); });
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &outCode);
     curl_slist_free_all(hdrs);
-    curl_easy_cleanup(curl);
+    if (ownedHere) curl_easy_cleanup(curl);
 
     if (res != CURLE_OK) {
         outErr = (res == CURLE_COULDNT_RESOLVE_HOST || res == CURLE_COULDNT_CONNECT)
@@ -390,16 +677,28 @@ bool UpdaterService::httpGetJson(const std::string& url, std::string& outBody, l
     return true;
 }
 
-bool UpdaterService::resolveRedirect(const std::string& url, const char* acceptHdr,
-                                     std::string& outFinalUrl, std::string& outErr) const {
+bool UpdaterService::resolveRedirect(const std::shared_ptr<State>& st, void* curlHandle,
+                                     const std::string& url, const char* acceptHdr,
+                                     std::string& outFinalUrl, std::string& outErr) {
     outFinalUrl.clear();
     outErr.clear();
-    if (m_stop.load() || m_cancel.load()) return false;
-
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        outErr = "Network init failed";
+    if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) return false;
+    if (!isHttpsUrl(url)) {
+        outErr = "Refused non-HTTPS URL";
         return false;
+    }
+
+    CURL* curl = static_cast<CURL*>(curlHandle);
+    bool ownedHere = false;
+    if (!curl) {
+        curl = curl_easy_init();
+        if (!curl) {
+            outErr = "Network init failed";
+            return false;
+        }
+        ownedHere = true;
+    } else {
+        curl_easy_reset(curl);
     }
 
     struct curl_slist* hdrs = nullptr;
@@ -414,29 +713,35 @@ bool UpdaterService::resolveRedirect(const std::string& url, const char* acceptH
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardWrite);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<UpdaterService*>(this));
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, st.get());
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
         +[](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
-            auto* self = static_cast<const UpdaterService*>(p);
-            return (self && (self->m_stop.load(std::memory_order_relaxed) ||
-                             self->m_cancel.load(std::memory_order_relaxed))) ? 1 : 0;
+            auto* s = static_cast<const State*>(p);
+            return (s && (s->stop.load(std::memory_order_relaxed) ||
+                          s->cancel.load(std::memory_order_relaxed))) ? 1 : 0;
         });
 
     CURLcode res = switchu::tls::perform(
         curl, url, switchu::tls::kHomeCerts, nullptr,
-        [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
+        [&st]() { return st->stop.load(std::memory_order_relaxed) || st->cancel.load(std::memory_order_relaxed); });
     long code = 0;
     char* redir = nullptr;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &redir);
 
     if (res == CURLE_OK && redir && redir[0] != '\0' && (code == 301 || code == 302 || code == 307 || code == 308)) {
-        outFinalUrl = redir;
+        if (isHttpsUrl(redir)) {
+            outFinalUrl = redir;
+        } else {
+            outErr = "Refused non-HTTPS redirect";
+        }
     } else if (res == CURLE_OK && code >= 200 && code < 300) {
         outFinalUrl = url;
     } else {
@@ -446,14 +751,19 @@ bool UpdaterService::resolveRedirect(const std::string& url, const char* acceptH
     }
 
     if (hdrs) curl_slist_free_all(hdrs);
-    curl_easy_cleanup(curl);
+    if (ownedHere) curl_easy_cleanup(curl);
     return !outFinalUrl.empty();
 }
 
-bool UpdaterService::downloadFile(const std::string& url, const std::string& dstPath,
+bool UpdaterService::downloadFile(const std::shared_ptr<State>& st, void* curlHandle,
+                                  const std::string& url, const std::string& dstPath,
                                   uint64_t expectedSize, std::string& outErr) {
     outErr.clear();
-    if (m_stop.load() || m_cancel.load()) return false;
+    if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) return false;
+    if (!isHttpsUrl(url)) {
+        outErr = "Refused non-HTTPS download URL";
+        return false;
+    }
 
     std::error_code ec;
     fs::create_directories(fs::path(dstPath).parent_path(), ec);
@@ -469,14 +779,21 @@ bool UpdaterService::downloadFile(const std::string& url, const std::string& dst
     std::setvbuf(fp, ioBuf.data(), _IOFBF, ioBuf.size());
 
     FileWriteCtx wctx{fp, 0, false};
-    ProgressCtx pctx{this, &m_stop, &m_cancel, &m_mutex, &m_snap, &m_revision, expectedSize, 0};
+    ProgressCtx pctx{&st->stop, &st->cancel, &st->mutex, &st->snap, &st->revision, expectedSize, 0};
 
-    CURL* curl = curl_easy_init();
+    CURL* curl = static_cast<CURL*>(curlHandle);
+    bool ownedHere = false;
     if (!curl) {
-        std::fclose(fp);
-        fs::remove(dstPath, ec);
-        outErr = "Network init failed";
-        return false;
+        curl = curl_easy_init();
+        if (!curl) {
+            std::fclose(fp);
+            fs::remove(dstPath, ec);
+            outErr = "Network init failed";
+            return false;
+        }
+        ownedHere = true;
+    } else {
+        curl_easy_reset(curl);
     }
 
     const std::string ua = "ChrysalisNX/" + currentVersion();
@@ -486,6 +803,8 @@ bool UpdaterService::downloadFile(const std::string& url, const std::string& dst
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
@@ -507,15 +826,15 @@ bool UpdaterService::downloadFile(const std::string& url, const std::string& dst
 
     CURLcode res = switchu::tls::perform(
         curl, url, switchu::tls::kHomeCerts, resetFile,
-        [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
+        [&st]() { return st->stop.load(std::memory_order_relaxed) || st->cancel.load(std::memory_order_relaxed); });
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(curl);
+    if (ownedHere) curl_easy_cleanup(curl);
 
     const bool flushOk = (std::fflush(fp) == 0);
     const bool closeOk = (std::fclose(fp) == 0);
 
-    if (m_cancel.load() || m_stop.load()) {
+    if (st->cancel.load(std::memory_order_acquire) || st->stop.load(std::memory_order_acquire)) {
         fs::remove(dstPath, ec);
         outErr = "Download cancelled";
         return false;
@@ -540,7 +859,8 @@ bool UpdaterService::downloadFile(const std::string& url, const std::string& dst
     return true;
 }
 
-bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::string& outErr) {
+bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
+                                          const std::string& zipPath, std::string& outErr) {
     outErr.clear();
     unzFile uf = unzOpen64(zipPath.c_str());
     if (!uf) {
@@ -548,12 +868,17 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
         return false;
     }
 
-    const bool qlaunchActive = isQLaunchInstalledOnSd();
+    // C-04: Only QLaunch builds may overwrite atmosphere/contents/0100000000001000/exefs.nsp.
+    const bool allowQLaunchOverwrite = DaemonBridge::isQLaunchBuild();
 
-    // Pass 1: Strict path safety + payload verification before touching a single SD file!
+    // Pass 1: Strict path allowlist, duplicate rejection (L-02), total uncompressed space check (M-05).
     bool hasMainNso = false;
+    bool hasMainNpdm = false;
+    bool hasExefsNsp = false;
     bool hasNro = false;
     int totalToExtract = 0;
+    uint64_t totalUncompressed = 0;
+    std::unordered_set<std::string> seenLowerTargets;
 
     if (unzGoToFirstFile(uf) != UNZ_OK) {
         unzClose(uf);
@@ -576,32 +901,63 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
             outErr = "Unsafe path inside ZIP";
             return false;
         }
-        if (rel == "switch/ChrysalisNX/bin/menu/main" && fi.uncompressed_size > 100000) {
+        const std::string relLow = toLowerAscii(rel);
+        if (relLow == "switch/chrysalisnx/bin/menu/main" && fi.uncompressed_size > 100000) {
             hasMainNso = true;
         }
-        if (rel == "switch/ChrysalisNX/ChrysalisNX.nro" && fi.uncompressed_size > 100000) {
+        if (relLow == "switch/chrysalisnx/bin/menu/main.npdm" && fi.uncompressed_size >= 64) {
+            hasMainNpdm = true;
+        }
+        if (relLow == "atmosphere/contents/0100000000001000/exefs.nsp" && fi.uncompressed_size > 10000) {
+            hasExefsNsp = true;
+        }
+        if (relLow == "switch/chrysalisnx/chrysalisnx.nro" && fi.uncompressed_size > 100000) {
             hasNro = true;
         }
-        if (isAllowedInstallPath(rel, qlaunchActive)) {
+        if (isAllowedInstallPath(rel, allowQLaunchOverwrite)) {
+            std::string dstPath = "sdmc:/" + rel;
+            if (!allowQLaunchOverwrite && relLow == "switch/chrysalisnx/chrysalisnx.nro") {
+                dstPath = kStagedNroPath;
+            }
+            // Reject duplicate normalized target paths so Pass 3 .upd.bak rollback cannot corrupt (L-02).
+            if (!seenLowerTargets.insert(toLowerAscii(dstPath)).second) {
+                unzClose(uf);
+                outErr = "Duplicate entry inside release ZIP";
+                return false;
+            }
+            totalUncompressed += static_cast<uint64_t>(fi.uncompressed_size);
             ++totalToExtract;
         }
     } while (unzGoToNextFile(uf) == UNZ_OK);
 
-    if (!hasMainNso || !hasNro || totalToExtract == 0) {
+    if (!hasMainNso || !hasNro || totalToExtract == 0 ||
+        (allowQLaunchOverwrite && (!hasExefsNsp || !hasMainNpdm))) {
         unzClose(uf);
-        outErr = "Release ZIP missing Chrysalis binaries";
+        outErr = "Release ZIP missing required Chrysalis binaries";
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap.state = UpdateState::Installing;
-        m_snap.extractDone = 0;
-        m_snap.extractTotal = totalToExtract;
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+    // Verify microSD has enough free space for all staged uncompressed files + headroom (M-05).
+    struct statvfs vfs{};
+    if (statvfs("sdmc:/", &vfs) == 0) {
+        const uint64_t freeBytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+        const uint64_t needBytes = totalUncompressed + (16ULL * 1024ULL * 1024ULL);
+        if (freeBytes < needBytes) {
+            unzClose(uf);
+            outErr = "Not enough microSD space to extract update";
+            return false;
+        }
     }
 
-    // Pass 2: Stage ALL files to .upd.tmp and verify EVERY CRC32 BEFORE touching any live file!
+    {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->snap.state = UpdateState::Installing;
+        st->snap.extractDone = 0;
+        st->snap.extractTotal = totalToExtract;
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
+    }
+
+    // Pass 2: Stage ALL files to .upd.tmp and verify EVERY CRC32 + binary magic BEFORE touching any live file!
     struct StagedFile {
         std::string rel;
         std::string tmpPath;
@@ -625,7 +981,7 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
     }
 
     do {
-        if (m_stop.load() || m_cancel.load()) {
+        if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
             stageOk = false;
             outErr = "Update cancelled";
             break;
@@ -639,12 +995,12 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
         }
         const std::string rel = normalizeZipEntryPath(nameBuf);
         if (rel.empty() || rel.back() == '/') continue;
-        if (!isAllowedInstallPath(rel, qlaunchActive)) continue;
+        if (!isAllowedInstallPath(rel, allowQLaunchOverwrite)) continue;
 
-        // P1 FIX: In standalone NRO mode, always stage the running NRO to ChrysalisNX.nro.new
-        // so romfs stays valid while running and main.cpp atomically promotes it after romfsExit()!
+        const std::string relLow = toLowerAscii(rel);
+        // Standalone NRO mode stages running NRO to ChrysalisNX.nro.new for main.cpp promotion after romfsExit().
         std::string dstPath = "sdmc:/" + rel;
-        if (!DaemonBridge::isQLaunchBuild() && rel == "switch/ChrysalisNX/ChrysalisNX.nro") {
+        if (!allowQLaunchOverwrite && relLow == "switch/chrysalisnx/chrysalisnx.nro") {
             dstPath = kStagedNroPath;
         }
         const std::string tmpPath = dstPath + ".upd.tmp";
@@ -669,7 +1025,7 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
 
         bool fileOk = true;
         while (true) {
-            if (m_stop.load() || m_cancel.load()) {
+            if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
                 fileOk = false;
                 outErr = "Update cancelled";
                 break;
@@ -698,18 +1054,25 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
             break;
         }
 
+        // Verify binary magic headers (PFS0, NSO0, META, NRO0) before touching live files (M-05).
+        if (!verifyExtractedBinaryMagic(rel, tmpPath, outErr)) {
+            fs::remove(tmpPath, ec);
+            stageOk = false;
+            break;
+        }
+
         staged.push_back(StagedFile{rel, tmpPath, dstPath, bakPath, false, false, false});
         ++doneCount;
         {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            m_snap.extractDone = doneCount;
-            m_snap.revision = m_revision.fetch_add(1) + 1;
+            std::lock_guard<std::mutex> lk(st->mutex);
+            st->snap.extractDone = doneCount;
+            st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         }
     } while (unzGoToNextFile(uf) == UNZ_OK);
 
     unzClose(uf);
 
-    // If any file failed staging or CRC32, clean up ALL temp files; ZERO live files were modified!
+    // If any file failed staging, CRC32, or magic check, clean up ALL temp files; ZERO live files were modified!
     if (!stageOk || static_cast<int>(staged.size()) != totalToExtract) {
         std::error_code ec;
         for (const auto& sf : staged) {
@@ -720,7 +1083,31 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
         return false;
     }
 
-    // Pass 3: Atomic .upd.bak backup + promote with FULL automatic rollback on any failure!
+    // Pass 3: Atomic .upd.bak backup + promote with FULL automatic rollback on any failure (including commit failure!).
+    struct CriticalGuard {
+        std::atomic<bool>& flag;
+        explicit CriticalGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+        ~CriticalGuard() { flag.store(false, std::memory_order_release); }
+    } critGuard(st->inCriticalSdCommit);
+
+    auto rollbackAll = [&]() {
+        for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
+            std::error_code rbEc;
+            fs::remove(it->tmpPath, rbEc);
+            rbEc.clear();
+            if (it->promoted) {
+                fs::remove(it->dstPath, rbEc);
+                rbEc.clear();
+            }
+            if (it->backedUp) {
+                // Retain .upd.bak on disk if rollback rename fails so manual recovery remains possible (H-19).
+                fs::rename(it->bakPath, it->dstPath, rbEc);
+                rbEc.clear();
+            }
+        }
+        switchu::commitSdCard("chrysalis_ota_rollback");
+    };
+
     bool allPromoted = true;
     for (auto& sf : staged) {
         std::error_code ec;
@@ -748,27 +1135,18 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
     }
 
     if (!allPromoted) {
-        // Automatic rollback: restore every backed-up file and clean up partial staging!
-        for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
-            std::error_code ec;
-            fs::remove(it->tmpPath, ec);
-            ec.clear();
-            if (it->promoted) {
-                fs::remove(it->dstPath, ec);
-                ec.clear();
-            }
-            if (it->backedUp) {
-                fs::rename(it->bakPath, it->dstPath, ec);
-                ec.clear();
-            }
-        }
-        switchu::commitSdCard("chrysalis_ota_rollback");
+        rollbackAll();
         outErr += " (rolled back safely)";
         return false;
     }
 
-    // Commit live promoted files FIRST while .upd.bak backups still exist, then remove backups
-    switchu::commitSdCard("chrysalis_ota_update");
+    // H-19: Check commitSdCard() BEFORE removing .upd.bak; roll back on SD commit failure!
+    if (!switchu::commitSdCard("chrysalis_ota_update")) {
+        rollbackAll();
+        outErr = "SD commit failed during update (rolled back safely)";
+        return false;
+    }
+
     for (const auto& sf : staged) {
         if (sf.backedUp) {
             std::error_code ec;
@@ -779,23 +1157,77 @@ bool UpdaterService::extractAndInstallZip(const std::string& zipPath, std::strin
     return true;
 }
 
-void UpdaterService::runCheck(bool manual) {
+void UpdaterService::runCheck(const std::shared_ptr<State>& st, void* curlHandle, bool manual) {
+    // M-03: On automatic boot checks, serve valid 6-hour disk cache without hitting GitHub API!
+    if (!manual) {
+        std::string cachedRaw;
+        if (readFileText(kCheckCachePath, cachedRaw, 256 * 1024)) {
+            try {
+                auto cj = nlohmann::json::parse(cachedRaw);
+                const uint64_t nowUtc = chrysalis::clock::nowUtcSec();
+                const uint64_t checkedUtc = cj.value("checked_utc", uint64_t{0});
+                const std::string cachedVer = parseStr(cj, "current_version");
+                if (cachedVer == currentVersion() && checkedUtc > 0 && nowUtc >= checkedUtc &&
+                    (nowUtc - checkedUtc) < kAutoCheckTtlSec) {
+                    const std::string latestClean = stripLeadingV(parseStr(cj, "latest_version"));
+                    const std::string title = parseStr(cj, "release_title");
+                    const std::string notes = parseStr(cj, "release_notes");
+                    const std::string assetName = parseStr(cj, "asset_name");
+                    const std::string assetApiUrl = parseStr(cj, "asset_api_url");
+                    const std::string assetBrowserUrl = parseStr(cj, "asset_browser_url");
+                    const std::string assetSha256 = parseSha256Hex64(parseStr(cj, "asset_sha256"));
+                    const uint64_t assetSize = cj.value("asset_size", uint64_t{0});
+                    const bool newer = !latestClean.empty() && (compareVersions(latestClean, currentVersion()) > 0);
+
+                    std::lock_guard<std::mutex> lk(st->mutex);
+                    st->snap.currentVersion = currentVersion();
+                    st->snap.latestVersion = latestClean.empty() ? currentVersion() : latestClean;
+                    st->snap.releaseTitle = title.empty() ? ("Chrysalis-NX v" + st->snap.latestVersion) : title;
+                    st->snap.releaseNotes = notes;
+                    st->snap.assetName = assetName;
+                    st->snap.assetApiUrl = assetApiUrl;
+                    st->snap.assetBrowserUrl = assetBrowserUrl;
+                    st->snap.assetSize = assetSize;
+                    st->snap.totalBytes = assetSize;
+                    st->assetSha256 = assetSha256;
+                    st->snap.hasCheckedOnce = true;
+                    st->snap.lastCheckManual = false;
+                    st->snap.errorText.clear();
+                    st->snap.updateAvailable = newer && (!assetApiUrl.empty() || !assetBrowserUrl.empty());
+                    st->snap.state = st->snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate;
+                    st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
+                    return;
+                }
+            } catch (...) {}
+        }
+
+        // Skip automatic network burst when offline (M-03).
+        if (!isNetworkConnected()) {
+            std::lock_guard<std::mutex> lk(st->mutex);
+            st->snap.state = UpdateState::Idle;
+            st->snap.errorText.clear();
+            st->snap.lastCheckManual = false;
+            st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
+            return;
+        }
+    }
+
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap.state = UpdateState::Checking;
-        m_snap.errorText.clear();
-        m_snap.lastCheckManual = manual;
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->snap.state = UpdateState::Checking;
+        st->snap.errorText.clear();
+        st->snap.lastCheckManual = manual;
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
     }
 
     std::string body, err;
     long code = 0;
-    if (!httpGetJson(kRepoApiLatest, body, code, err)) {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap.state = manual ? UpdateState::Error : UpdateState::Idle;
-        m_snap.errorText = err;
-        m_snap.lastCheckManual = manual;
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+    if (!httpGetJson(st, curlHandle, kRepoApiLatest, body, code, err)) {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->snap.state = manual ? UpdateState::Error : UpdateState::Idle;
+        st->snap.errorText = err;
+        st->snap.lastCheckManual = manual;
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
     }
 
@@ -805,15 +1237,16 @@ void UpdaterService::runCheck(bool manual) {
         const std::string name = parseStr(j, "name");
         const std::string notes = summarizeReleaseNotes(parseStr(j, "body"));
 
-        std::string assetName, assetApiUrl, assetBrowserUrl;
+        std::string assetName, assetApiUrl, assetBrowserUrl, assetSha256;
         uint64_t assetSize = 0;
         if (j.contains("assets") && j["assets"].is_array()) {
             for (const auto& a : j["assets"]) {
                 const std::string an = parseStr(a, "name");
-                if (an.size() >= 4 && an.compare(an.size() - 4, 4, ".zip") == 0) {
+                if (endsWithCI(an, ".zip")) {
                     assetName = an;
                     assetApiUrl = parseStr(a, "url");
                     assetBrowserUrl = parseStr(a, "browser_download_url");
+                    assetSha256 = parseSha256Hex64(parseStr(a, "digest"));
                     if (a.contains("size") && a["size"].is_number_unsigned()) {
                         assetSize = a["size"].get<uint64_t>();
                     } else if (a.contains("size") && a["size"].is_number_integer()) {
@@ -827,92 +1260,127 @@ void UpdaterService::runCheck(bool manual) {
 
         const std::string latestClean = stripLeadingV(tag);
         const bool newer = !latestClean.empty() && (compareVersions(latestClean, currentVersion()) > 0);
+        const std::string resolvedTitle = name.empty() ? ("Chrysalis-NX v" + (latestClean.empty() ? currentVersion() : latestClean)) : name;
 
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap.currentVersion = currentVersion();
-        m_snap.latestVersion = latestClean.empty() ? currentVersion() : latestClean;
-        m_snap.releaseTitle = name.empty() ? ("Chrysalis-NX v" + m_snap.latestVersion) : name;
-        m_snap.releaseNotes = notes;
-        m_snap.assetName = assetName;
-        m_snap.assetApiUrl = assetApiUrl;
-        m_snap.assetBrowserUrl = assetBrowserUrl;
-        m_snap.assetSize = assetSize;
-        m_snap.totalBytes = assetSize;
-        m_snap.hasCheckedOnce = true;
-        m_snap.lastCheckManual = manual;
-        m_snap.errorText.clear();
-        m_snap.updateAvailable = newer && (!assetApiUrl.empty() || !assetBrowserUrl.empty());
-        m_snap.state = m_snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate;
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        {
+            std::lock_guard<std::mutex> lk(st->mutex);
+            st->snap.currentVersion = currentVersion();
+            st->snap.latestVersion = latestClean.empty() ? currentVersion() : latestClean;
+            st->snap.releaseTitle = resolvedTitle;
+            st->snap.releaseNotes = notes;
+            st->snap.assetName = assetName;
+            st->snap.assetApiUrl = assetApiUrl;
+            st->snap.assetBrowserUrl = assetBrowserUrl;
+            st->snap.assetSize = assetSize;
+            st->snap.totalBytes = assetSize;
+            st->assetSha256 = assetSha256;
+            st->snap.hasCheckedOnce = true;
+            st->snap.lastCheckManual = manual;
+            st->snap.errorText.clear();
+            st->snap.updateAvailable = newer && (!assetApiUrl.empty() || !assetBrowserUrl.empty());
+            st->snap.state = st->snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate;
+            st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
+        }
+
+        // Persist 6-hour auto-check cache on SD (M-03).
+        if (!st->stop.load(std::memory_order_acquire)) {
+            nlohmann::json cache;
+            cache["checked_utc"] = chrysalis::clock::nowUtcSec();
+            cache["current_version"] = currentVersion();
+            cache["latest_version"] = latestClean.empty() ? currentVersion() : latestClean;
+            cache["release_title"] = resolvedTitle;
+            cache["release_notes"] = notes;
+            cache["asset_name"] = assetName;
+            cache["asset_api_url"] = assetApiUrl;
+            cache["asset_browser_url"] = assetBrowserUrl;
+            cache["asset_sha256"] = assetSha256;
+            cache["asset_size"] = assetSize;
+            writeTextAtomicSafe(kCheckCachePath,
+                                cache.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n",
+                                "updater_check_cache");
+        }
     } catch (...) {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap.state = manual ? UpdateState::Error : UpdateState::Idle;
-        m_snap.errorText = "Failed to parse GitHub release";
-        m_snap.lastCheckManual = manual;
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->snap.state = manual ? UpdateState::Error : UpdateState::Idle;
+        st->snap.errorText = "Failed to parse GitHub release";
+        st->snap.lastCheckManual = manual;
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
     }
 }
 
-void UpdaterService::runDownloadAndInstall() {
-    std::string apiUrl, browserUrl;
+void UpdaterService::runDownloadAndInstall(const std::shared_ptr<State>& st, void* curlHandle) {
+    std::string apiUrl, browserUrl, expectedSha256;
     uint64_t expectedSize = 0;
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        apiUrl = m_snap.assetApiUrl;
-        browserUrl = m_snap.assetBrowserUrl;
-        expectedSize = m_snap.assetSize;
-        m_snap.state = UpdateState::Downloading;
-        m_snap.downloadedBytes = 0;
-        m_snap.totalBytes = expectedSize;
-        m_snap.extractDone = 0;
-        m_snap.extractTotal = 0;
-        m_snap.errorText.clear();
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        std::lock_guard<std::mutex> lk(st->mutex);
+        apiUrl = st->snap.assetApiUrl;
+        browserUrl = st->snap.assetBrowserUrl;
+        expectedSize = st->snap.assetSize;
+        expectedSha256 = st->assetSha256;
+        st->snap.state = UpdateState::Downloading;
+        st->snap.downloadedBytes = 0;
+        st->snap.totalBytes = expectedSize;
+        st->snap.extractDone = 0;
+        st->snap.extractTotal = 0;
+        st->snap.errorText.clear();
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
     }
 
     // Verify microSD free space (need >= 3x ZIP + 32 MiB headroom)
-    struct statvfs st{};
-    if (statvfs("sdmc:/", &st) == 0) {
-        const uint64_t freeBytes = static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_frsize);
+    struct statvfs vfs{};
+    if (statvfs("sdmc:/", &vfs) == 0) {
+        const uint64_t freeBytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
         const uint64_t needed = (expectedSize > 0 ? expectedSize * 3ULL : (64ULL * 1024ULL * 1024ULL))
                               + (32ULL * 1024ULL * 1024ULL);
         if (freeBytes < needed) {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            m_snap.state = UpdateState::Error;
-            m_snap.errorText = "Not enough microSD free space";
-            m_snap.revision = m_revision.fetch_add(1) + 1;
+            std::lock_guard<std::mutex> lk(st->mutex);
+            st->snap.state = UpdateState::Error;
+            st->snap.errorText = "Not enough microSD free space";
+            st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
             return;
         }
     }
 
-    // 2-hop verified TLS download (resolves redirect first so each host picks its own CA cleanly!)
+    // 2-hop verified HTTPS download (resolves redirect first so each host picks its own CA cleanly!)
     std::string finalUrl, err;
     bool resolved = false;
     if (!apiUrl.empty()) {
-        resolved = resolveRedirect(apiUrl, "Accept: application/octet-stream", finalUrl, err);
+        resolved = resolveRedirect(st, curlHandle, apiUrl, "Accept: application/octet-stream", finalUrl, err);
     }
-    if (!resolved && !browserUrl.empty() && !m_cancel.load() && !m_stop.load()) {
-        resolved = resolveRedirect(browserUrl, nullptr, finalUrl, err);
+    if (!resolved && !browserUrl.empty() && !st->cancel.load(std::memory_order_acquire) && !st->stop.load(std::memory_order_acquire)) {
+        resolved = resolveRedirect(st, curlHandle, browserUrl, nullptr, finalUrl, err);
     }
     if (!resolved) {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap.state = m_cancel.load() ? (m_snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate)
-                                       : UpdateState::Error;
-        m_snap.errorText = m_cancel.load() ? "" : (err.empty() ? "Could not reach GitHub" : err);
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        std::lock_guard<std::mutex> lk(st->mutex);
+        const bool cancelled = st->cancel.load(std::memory_order_acquire);
+        st->snap.state = cancelled ? (st->snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate)
+                                   : UpdateState::Error;
+        st->snap.errorText = cancelled ? "" : (err.empty() ? "Could not reach GitHub" : err);
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
     }
 
-    if (!downloadFile(finalUrl, kZipPartPath, expectedSize, err)) {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        if (m_cancel.load()) {
-            m_snap.state = m_snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate;
-            m_snap.errorText.clear();
+    if (!downloadFile(st, curlHandle, finalUrl, kZipPartPath, expectedSize, err)) {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        if (st->cancel.load(std::memory_order_acquire)) {
+            st->snap.state = st->snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate;
+            st->snap.errorText.clear();
         } else {
-            m_snap.state = UpdateState::Error;
-            m_snap.errorText = err.empty() ? "Download failed" : err;
+            st->snap.state = UpdateState::Error;
+            st->snap.errorText = err.empty() ? "Download failed" : err;
         }
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
+        return;
+    }
+
+    // M-05: Verify published SHA-256 digest when GitHub release asset provides one.
+    if (!expectedSha256.empty() && !verifyFileSha256(kZipPartPath, expectedSha256)) {
+        std::error_code rmEc;
+        fs::remove(kZipPartPath, rmEc);
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->snap.state = UpdateState::Error;
+        st->snap.errorText = "Release ZIP SHA-256 checksum mismatch";
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
     }
 
@@ -922,66 +1390,76 @@ void UpdaterService::runDownloadAndInstall() {
     fs::rename(kZipPartPath, kZipFinalPath, ec);
     if (ec) {
         fs::remove(kZipPartPath, ec);
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_snap.state = UpdateState::Error;
-        m_snap.errorText = "Failed to stage update ZIP";
-        m_snap.revision = m_revision.fetch_add(1) + 1;
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->snap.state = UpdateState::Error;
+        st->snap.errorText = "Failed to stage update ZIP";
+        st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
     }
 
-    const bool installed = extractAndInstallZip(kZipFinalPath, err);
+    const bool installed = extractAndInstallZip(st, kZipFinalPath, err);
+    ec.clear();
     fs::remove(kZipFinalPath, ec);
 
-    std::lock_guard<std::mutex> lk(m_mutex);
+    std::lock_guard<std::mutex> lk(st->mutex);
     if (installed) {
-        m_snap.state = UpdateState::ReadyToReboot;
-        m_snap.errorText.clear();
+        st->snap.state = UpdateState::ReadyToReboot;
+        st->snap.errorText.clear();
     } else {
-        m_snap.state = UpdateState::Error;
-        m_snap.errorText = err.empty() ? "Install failed" : err;
+        st->snap.state = UpdateState::Error;
+        st->snap.errorText = err.empty() ? "Install failed" : err;
     }
-    m_snap.revision = m_revision.fetch_add(1) + 1;
+    st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
 }
 
-void UpdaterService::workerLoop() {
+void UpdaterService::workerLoop(std::shared_ptr<State> st) {
     moveToWorkerCores();
+
+    // Reuse a single worker-owned CURL* handle across requests (C-05).
+    CURL* curl = curl_easy_init();
+    struct CurlGuard {
+        CURL*& h;
+        ~CurlGuard() { if (h) { curl_easy_cleanup(h); h = nullptr; } }
+    } curlGuard{curl};
 
     int bootRetries = 0;
     std::chrono::steady_clock::time_point nextBootCheck{};
     bool pendingBootCheck = false;
 
-    if (m_autoCheckOnBoot) {
+    if (st->autoCheckOnBoot) {
         // Wait 3.5s after launch so Wi-Fi settles on cold boot without burning an offline attempt
         nextBootCheck = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
     }
 
-    while (!m_stop.load()) {
-        if (m_wantInstall.exchange(false)) {
+    while (!st->stop.load(std::memory_order_acquire)) {
+        if (st->wantInstall.exchange(false, std::memory_order_acq_rel)) {
             nextBootCheck = {};
             pendingBootCheck = false;
-            runDownloadAndInstall();
+            runDownloadAndInstall(st, curl);
             continue;
         }
 
-        const bool explicitCheck = m_wantCheck.exchange(false);
+        const bool explicitCheck = st->wantCheck.exchange(false, std::memory_order_acq_rel);
         if (explicitCheck || pendingBootCheck) {
-            const bool manual = explicitCheck ? m_wantManual.load() : false;
+            const bool manual = explicitCheck ? st->wantManual.load(std::memory_order_acquire) : false;
             pendingBootCheck = false;
             if (explicitCheck) {
                 nextBootCheck = {};
                 bootRetries = 0;
             }
-            runCheck(manual);
+            runCheck(st, curl, manual);
 
             if (!manual) {
                 bool ok = false;
                 {
-                    std::lock_guard<std::mutex> lk(m_mutex);
-                    ok = m_snap.hasCheckedOnce;
+                    std::lock_guard<std::mutex> lk(st->mutex);
+                    ok = st->snap.hasCheckedOnce;
                 }
-                if (!ok && !m_stop.load() && bootRetries < 3) {
+                // Only retry automatic boot checks if nifm reports online (M-03).
+                if (!ok && !st->stop.load(std::memory_order_acquire) &&
+                    bootRetries < 2 && isNetworkConnected()) {
                     ++bootRetries;
-                    const int delaySec = (bootRetries == 1) ? 6 : (bootRetries == 2 ? 12 : 20);
+                    const int delaySec = (bootRetries == 1) ? 8 : 18;
                     nextBootCheck = std::chrono::steady_clock::now() + std::chrono::seconds(delaySec);
                 } else {
                     nextBootCheck = {};
@@ -990,17 +1468,19 @@ void UpdaterService::workerLoop() {
             continue;
         }
 
-        std::unique_lock<std::mutex> lk(m_mutex);
-        auto wakePred = [this]() {
-            return m_stop.load() || m_wantCheck.load() || m_wantInstall.load();
+        std::unique_lock<std::mutex> lk(st->mutex);
+        auto wakePred = [&st]() {
+            return st->stop.load(std::memory_order_acquire) ||
+                   st->wantCheck.load(std::memory_order_acquire) ||
+                   st->wantInstall.load(std::memory_order_acquire);
         };
         if (nextBootCheck != std::chrono::steady_clock::time_point{}) {
-            if (!m_cv.wait_until(lk, nextBootCheck, wakePred)) {
+            if (!st->cv.wait_until(lk, nextBootCheck, wakePred)) {
                 nextBootCheck = {};
                 pendingBootCheck = true;
             }
         } else {
-            m_cv.wait(lk, wakePred);
+            st->cv.wait(lk, wakePred);
         }
     }
 }

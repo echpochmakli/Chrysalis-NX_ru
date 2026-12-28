@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -94,6 +95,7 @@ struct YtMusicSnapshot {
 
 class YtMusicService {
 public:
+    YtMusicService();
     ~YtMusicService() { shutdown(); }
 
     void initialize();
@@ -158,12 +160,12 @@ public:
     bool isActive() const;
     YtNowPlayingSummary nowPlayingSummary() const;
     YtMusicSnapshot snapshot() const;
-    uint64_t revision() const { return m_revision.load(std::memory_order_acquire); }
+    uint64_t revision() const;
     void refreshSnapshot(YtMusicSnapshot& cache, uint64_t& lastRev) const;
 
 private:
     enum class JobKind {
-        HomeFeed, Search, Playlist, ResolveAndPlay, SaveRemotePlaylist, DownloadTrack,
+        HomeFeed, Search, Playlist, ResolveAndPlay, StopPlayback, SaveRemotePlaylist, DownloadTrack,
         VerifyCookieAuth, FetchLikedSongs, SyncAccountPlaylists, AutoSyncAccount,
         PushCreatePlaylist, PushAddTrack, PushRemoveTrack, PushDeletePlaylist
     };
@@ -173,25 +175,96 @@ private:
         std::string localPlId;
         std::string title;
         std::string coverUrl;
+        std::string importedFilePath;
         switube::YtSearchFilter filter = switube::YtSearchFilter::All;
         switube::YtTrack track;
         int queueIdx = -1;
+        uint64_t playGen = 0;
     };
 
-    void workerLoop();
-    void downloadWorkerLoop();
-    void oauthPollLoop(std::string clientId, std::string clientSecret);
-    void enqueueJob(Job j);
-    void loadAuthFromDisk();
-    void saveAuthToDisk(const switube::YtAuthConfig& cfg) const;
-    void mergeRemotePlaylistsIntoLibrary(const std::vector<switube::YtTrack>& remotePls);
-    void rebuildSpeedDialLocked(const std::vector<switube::YtTrack>& preferred);
-    void loadRecentFromDisk();
-    void loadPlaylistsFromDisk();
-    void recordRecentLocked(const switube::YtTrack& track);
-    static std::string offlineFilePath(const std::string& videoId);
-    void saveRecentToDisk(const std::vector<switube::YtTrack>& list) const;
-    void savePlaylistsToDisk(const std::vector<YtSavedPlaylist>& lists) const;
+    // C-02: Shared worker-owned state so abandoned workers never UAF after ~YtMusicService().
+    struct State {
+        switube::YtMusicClient client;
+        std::atomic<uint64_t> revision{1};
+        std::atomic<bool> stop{false};
+        std::atomic<bool> trackFinished{false};
+        std::atomic<bool> workerDone{true};
+        std::atomic<bool> dlDone{true};
+        std::atomic<bool> saveDone{true};
+        std::atomic<int> streamRetryCountAtomic{0};
+
+        mutable std::mutex mutex;
+        mutable std::mutex diskMutex;
+        std::condition_variable jobCv;
+        std::condition_variable dlCv;
+        std::condition_variable saveCv;
+
+        std::deque<Job> jobs;
+        std::deque<switube::YtTrack> dlJobs;
+
+        // H-16: Background disk-save coalescing state
+        bool dirtyAuth = false;
+        switube::YtAuthConfig pendingAuth;
+        bool dirtyRecent = false;
+        std::vector<switube::YtTrack> pendingRecent;
+        bool dirtyPlaylists = false;
+        std::vector<YtSavedPlaylist> pendingPlaylists;
+        std::deque<std::string> pendingDeletes;
+
+        // Guard against initial async disk load clobbering early user edits
+        bool diskLoaded = false;
+        bool authTouchedByUser = false;
+        bool recentTouchedByUser = false;
+        bool playlistsTouchedByUser = false;
+        std::unordered_set<std::string> deletedDownloadIds;
+
+        // H-16: Non-blocking OAuth cancellation generation & per-attempt cancel token
+        uint64_t oauthGen = 0;
+        std::shared_ptr<std::atomic<bool>> oauthCancelToken;
+
+        int streamRetryCount = 0;
+        std::unordered_map<std::string, std::string> createdRemoteIdByLocal;
+        std::unordered_set<std::string> downloadedIds; // O(1) cache avoids 120 SD stat()/sec in render!
+        switube::YtAuthConfig auth;
+        bool authBusy = false;
+        bool oauthPolling = false;
+        std::string qrUrl;
+        std::string qrUserCode;
+        std::string authStatus;
+        std::string authError;
+        bool clientReady = false;
+        bool loadingFeed = false;
+        bool loadingPlay = false;
+        bool syncingPlaylist = false;
+        bool shuffle = false;
+        bool currentOffline = false;
+        bool downloading = false;
+        std::string downloadingTitle;
+        YtRepeatMode repeatMode = YtRepeatMode::Off;
+        std::string browseTitle = "YouTube Music";
+        std::string browsePlaylistId;
+        std::string browsePlaylistCover;
+        std::string statusText;
+        std::string errorText;
+        std::vector<switube::YtTrack> speedDial;
+        std::vector<switube::YtTrack> browseItems;
+        std::vector<switube::YtTrack> queue;
+        std::vector<switube::YtTrack> recent;
+        std::vector<YtSavedPlaylist> playlists;
+        int queueIndex = -1;
+        switube::YtTrack current;
+        uint64_t playGen = 0;
+    };
+
+    struct WorkerHandle {
+#ifdef __SWITCH__
+        Thread th{};
+        bool active = false;
+#else
+        std::thread th;
+#endif
+        std::shared_ptr<std::atomic<bool>> done;
+    };
 
     struct WriteGuard {
         std::lock_guard<std::mutex> lk;
@@ -199,64 +272,57 @@ private:
         WriteGuard(std::mutex& m, std::atomic<uint64_t>& r) : lk(m), rev(r) {}
         ~WriteGuard() { rev.fetch_add(1, std::memory_order_release); }
     };
-    void bumpRevision() { m_revision.fetch_add(1, std::memory_order_release); }
 
-    switube::YtMusicClient m_client;
-    std::atomic<uint64_t> m_revision{1};
-    std::atomic<bool> m_stop{false};
-    std::atomic<bool> m_oauthCancel{false};
-    std::atomic<bool> m_trackFinished{false};
+    void playFromQueueInternal(int index, bool isRetry);
+    void signInWithCookieInternal(const std::string& rawCookieOrHeaders, const std::string& importedFilePath);
+    void enqueueJob(Job j);
+    void reapFinishedOAuthWorkers();
+
+    static void workerLoop(std::shared_ptr<State> st);
+    static void downloadWorkerLoop(std::shared_ptr<State> st);
+    static void saveWorkerLoop(std::shared_ptr<State> st);
+    static void oauthPollLoop(std::shared_ptr<State> st, uint64_t myGen,
+                              std::shared_ptr<std::atomic<bool>> cancelTok,
+                              std::string clientId, std::string clientSecret);
+    static void loadDiskInitialState(const std::shared_ptr<State>& st);
+    static void loadAuthFromDisk(const std::shared_ptr<State>& st);
+    static void saveAuthToDisk(const std::shared_ptr<State>& st, const switube::YtAuthConfig& cfg);
+    static void loadRecentFromDisk(const std::shared_ptr<State>& st);
+    static void saveRecentToDisk(const std::shared_ptr<State>& st, const std::vector<switube::YtTrack>& list);
+    static void loadPlaylistsFromDisk(const std::shared_ptr<State>& st);
+    static void savePlaylistsToDisk(const std::shared_ptr<State>& st, const std::vector<YtSavedPlaylist>& lists);
+    static void mergeRemotePlaylistsIntoLibrary(const std::shared_ptr<State>& st,
+                                                const std::vector<switube::YtTrack>& remotePls);
+    static int  saveTracksAsPlaylistState(const std::shared_ptr<State>& st,
+                                          const std::string& name,
+                                          const std::vector<switube::YtTrack>& tracks,
+                                          const std::string& browseId,
+                                          const std::string& coverUrl,
+                                          std::vector<Job>& outPushJobs);
+    static void rebuildSpeedDialLocked(State& st, const std::vector<switube::YtTrack>& preferred);
+    static void recordRecentLocked(State& st, const switube::YtTrack& track);
+    static void scheduleSaveAuthLocked(State& st, const switube::YtAuthConfig& cfg);
+    static void scheduleSaveRecentLocked(State& st);
+    static void scheduleSavePlaylistsLocked(State& st);
+    static void enqueueJobToState(const std::shared_ptr<State>& st, Job j);
+    static std::string downloadTrackToDisk(const std::shared_ptr<State>& st, const switube::YtTrack& track);
+    static std::string offlineFilePath(const std::string& videoId);
+
+    std::shared_ptr<State> m_state;
     std::atomic<bool> m_started{false};
 #ifdef __SWITCH__
     Thread m_workerNx{};
     bool m_workerNxActive = false;
+    Thread m_dlNx{};
+    bool m_dlNxActive = false;
+    Thread m_saveNx{};
+    bool m_saveNxActive = false;
 #else
     std::thread m_worker;
-#endif
     std::thread m_dlThread;
-    std::thread m_oauthThread;
-    std::atomic<bool> m_workerDone{true};
-    std::atomic<bool> m_dlDone{true};
-    std::atomic<bool> m_oauthDone{true};
-    int m_streamRetryCount = 0;
-
-    mutable std::mutex m_mutex;
-    mutable std::mutex m_diskMutex;
-    std::condition_variable m_jobCv;
-    std::condition_variable m_dlCv;
-    std::deque<Job> m_jobs;
-    std::deque<switube::YtTrack> m_dlJobs;
-    std::unordered_map<std::string, std::string> m_createdRemoteIdByLocal;
-    std::unordered_set<std::string> m_downloadedIds; // O(1) cache avoids 120 SD stat()/sec in render!
-    switube::YtAuthConfig m_auth;
-    bool m_authBusy = false;
-    bool m_oauthPolling = false;
-    std::string m_qrUrl;
-    std::string m_qrUserCode;
-    std::string m_authStatus;
-    std::string m_authError;
-    bool m_clientReady = false;
-    bool m_loadingFeed = false;
-    bool m_loadingPlay = false;
-    bool m_syncingPlaylist = false;
-    bool m_shuffle = false;
-    bool m_currentOffline = false;
-    bool m_downloading = false;
-    std::string m_downloadingTitle;
-    YtRepeatMode m_repeatMode = YtRepeatMode::Off;
-    std::string m_browseTitle = "YouTube Music";
-    std::string m_browsePlaylistId;
-    std::string m_browsePlaylistCover;
-    std::string m_statusText;
-    std::string m_errorText;
-    std::vector<switube::YtTrack> m_speedDial;
-    std::vector<switube::YtTrack> m_browseItems;
-    std::vector<switube::YtTrack> m_queue;
-    std::vector<switube::YtTrack> m_recent;
-    std::vector<YtSavedPlaylist> m_playlists;
-    int m_queueIndex = -1;
-    switube::YtTrack m_current;
-    uint64_t m_playGen = 0;
+    std::thread m_saveThread;
+#endif
+    std::vector<WorkerHandle> m_oauthWorkers;
 };
 
 } // namespace chrysalis

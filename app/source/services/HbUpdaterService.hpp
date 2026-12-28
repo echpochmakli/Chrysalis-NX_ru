@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -72,12 +73,12 @@ public:
     // Thread-safe accessors for UI rendering.
     int availableUpdateCount() const;
     std::vector<HbPackageInfo> packages() const;
-    bool isBusy() const { return m_busy.load(std::memory_order_relaxed); }
-    bool hasChecked() const { return m_hasChecked.load(std::memory_order_relaxed); }
-    float progress() const { return m_progress.load(std::memory_order_relaxed); } // 0..100
+    bool isBusy() const { return m_state && m_state->busy.load(std::memory_order_acquire); }
+    bool hasChecked() const { return m_state && m_state->hasChecked.load(std::memory_order_acquire); }
+    float progress() const { return m_state ? m_state->progress.load(std::memory_order_relaxed) : 0.f; } // 0..100
     std::string statusText() const;
     std::string lastError() const;
-    uint64_t revision() const { return m_revision.load(std::memory_order_relaxed); }
+    uint64_t revision() const { return m_state ? m_state->revision.load(std::memory_order_acquire) : 0ULL; }
 
     // Hard protection against overwriting Chrysalis or core homebrew loaders.
     static bool isProtectedApp(const std::string& pkgName, const std::string& path);
@@ -93,36 +94,46 @@ private:
         std::string pkgName;
     };
 
-    void workerLoop();
-    void runCheck(bool forceRefresh);
-    bool runUpdateSingle(const std::string& pkgName, float progStart, float progSpan);
-    void runUpdateAll();
+    struct State {
+        mutable std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<Job> jobs;
 
-    bool fetchRepoJson(bool forceRefresh, std::string& outJson, std::string& outErr);
-    bool downloadZip(const std::string& pkgName, const std::string& dstPath,
-                     float progStart, float progSpan, std::string& outErr);
-    bool validateAndExtractZip(const std::string& zipPath, const HbPackageInfo& pkg,
-                               float progStart, float progSpan, std::string& outErr);
-    bool writePackageInfoMarker(const HbPackageInfo& pkg) const;
+        std::atomic<bool> stop{false};
+        std::atomic<bool> cancel{false};
+        std::atomic<bool> busy{false};
+        std::atomic<bool> hasChecked{false};
+        std::atomic<bool> done{false};
+        std::atomic<bool> inCriticalSdCommit{false};
+        std::atomic<float> progress{0.f};
+        std::atomic<uint64_t> revision{0};
 
-    void setProgress(float pct, const std::string& status);
-    void setError(const std::string& err);
+        std::vector<HbPackageInfo> packages;
+        std::string statusText;
+        std::string lastError;
+    };
 
-    mutable std::mutex m_mutex;
-    std::condition_variable m_cv;
+    static void workerLoop(std::shared_ptr<State> st);
+    static void runCheck(const std::shared_ptr<State>& st, void* curlHandle, bool forceRefresh);
+    static bool runUpdateSingle(const std::shared_ptr<State>& st, void* curlHandle,
+                                const std::string& pkgName, float progStart, float progSpan);
+    static void runUpdateAll(const std::shared_ptr<State>& st, void* curlHandle);
+
+    static bool fetchRepoJson(const std::shared_ptr<State>& st, void* curlHandle,
+                              bool forceRefresh, std::string& outJson, std::string& outErr);
+    static bool downloadZip(const std::shared_ptr<State>& st, void* curlHandle,
+                            const std::string& pkgName, const std::string& dstPath,
+                            float progStart, float progSpan, std::string& outErr);
+    static bool validateAndExtractZip(const std::shared_ptr<State>& st,
+                                      const std::string& zipPath, const HbPackageInfo& pkg,
+                                      float progStart, float progSpan, std::string& outErr);
+    static bool writePackageInfoMarker(const HbPackageInfo& pkg);
+
+    static void setProgress(const std::shared_ptr<State>& st, float pct, const std::string& status);
+    static void setError(const std::shared_ptr<State>& st, const std::string& err);
+
+    std::shared_ptr<State> m_state = std::make_shared<State>();
     std::thread m_worker;
-    std::deque<Job> m_jobs;
-
-    std::atomic<bool> m_stop{false};
-    std::atomic<bool> m_cancel{false};
-    std::atomic<bool> m_busy{false};
-    std::atomic<bool> m_hasChecked{false};
-    std::atomic<float> m_progress{0.f};
-    std::atomic<uint64_t> m_revision{0};
-
-    std::vector<HbPackageInfo> m_packages;
-    std::string m_statusText;
-    std::string m_lastError;
 };
 
 } // namespace chrysalis

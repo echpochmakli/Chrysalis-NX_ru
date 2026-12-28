@@ -39,18 +39,28 @@ void reset() {
     changed.notify_all();
 }
 
+void wake() {
+    std::lock_guard lock(mutex);
+    changed.notify_all();
+}
+
 void setPaused(bool value) {
     std::lock_guard lock(mutex);
     paused = value;
+    changed.notify_all();
 }
 
 void setVolume(float value) { gain = std::clamp(value, 0.f, 1.f); }
 
-bool enqueue(const std::int16_t* samples, std::size_t frames, const std::atomic<bool>& cancelled) {
+bool enqueue(const std::int16_t* samples, std::size_t frames, const std::atomic<bool>& cancelled,
+             const std::function<bool()>& interruptPred) {
     std::unique_lock lock(mutex);
-    while (frames && rate && !cancelled) {
+    while (frames && rate && !cancelled && !(interruptPred && interruptPred())) {
         if (queued == Capacity) {
-            changed.wait_for(lock, std::chrono::milliseconds(50));
+            changed.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+                return queued < Capacity || !rate || cancelled.load() ||
+                       (interruptPred && interruptPred());
+            });
             continue;
         }
         const auto writeAt = (readAt + queued) % Capacity;

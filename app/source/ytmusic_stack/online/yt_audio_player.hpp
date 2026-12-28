@@ -21,6 +21,9 @@ class YtAudioPlayer {
   void pause();
   void resume();
   void stop();
+  void stop(int maxWaitMs);
+  void requestStopNonBlocking();
+  void setShuttingDown(bool shuttingDown);
   void seekTo(uint32_t positionMs);
   void setVolume(float volume);
   std::string takeError();
@@ -39,11 +42,13 @@ class YtAudioPlayer {
   YtAudioPlayer() = default;
   ~YtAudioPlayer();
 
-  void stopLocked();
+  void stopLocked(int maxWaitMs);
   void audioWorker(std::string url, uint32_t durMs, uint64_t contentLength,
-                   std::shared_ptr<std::atomic<bool>> stopToken);
+                   std::shared_ptr<std::atomic<bool>> stopToken,
+                   std::shared_ptr<std::atomic<bool>> doneFlag);
 
   Thread decoder_{};
+  std::atomic<bool> shuttingDown_{false};
   std::atomic<bool> isPlaying_{false};
   std::atomic<bool> isPaused_{false};
   std::atomic<bool> seekable_{false};
@@ -52,6 +57,8 @@ class YtAudioPlayer {
   std::atomic<uint32_t> seekBaseMs_{0};
 
   std::shared_ptr<std::atomic<bool>> currentToken_;
+  std::shared_ptr<std::atomic<bool>> currentDone_;
+  std::function<void()> currentWakeReader_;
   std::mutex lifecycleMutex_;
   std::mutex controlMutex_;
   std::function<void()> onComplete_;

@@ -67,25 +67,12 @@ bool copyFileBuffered(const std::string& srcPath, const std::string& dstPath, ui
     return true;
 }
 
-bool atomicCopyFile(const std::string& srcPath, const std::string& dstPath) {
-    const std::string tmpPath = dstPath + ".restore.tmp";
-    if (!copyFileBuffered(srcPath, tmpPath)) return false;
-
-    std::error_code ec;
-    fs::remove(dstPath, ec);
-    ec.clear();
-    fs::rename(tmpPath, dstPath, ec);
-    if (ec) {
-        fs::remove(tmpPath, ec);
-        return false;
-    }
-    return true;
-}
-
-bool writeTextAtomic(const std::string& path, const std::string& content) {
+bool writeTextAtomic(const std::string& path, const std::string& content,
+                     const char* commitReason = nullptr) {
     std::error_code ec;
     fs::create_directories(fs::path(path).parent_path(), ec);
     const std::string tmpPath = path + ".tmp";
+    const std::string bakPath = path + ".bak";
     FILE* f = std::fopen(tmpPath.c_str(), "wb");
     if (!f) return false;
     bool ok = true;
@@ -98,12 +85,49 @@ bool writeTextAtomic(const std::string& path, const std::string& content) {
         fs::remove(tmpPath, ec);
         return false;
     }
-    fs::remove(path, ec);
+
+    ec.clear();
+    const bool hadExisting = fs::is_regular_file(path, ec) && !ec;
+    if (hadExisting) {
+        ec.clear();
+        fs::remove(bakPath, ec);
+        ec.clear();
+        fs::rename(path, bakPath, ec);
+        if (ec) {
+            std::error_code rmEc;
+            fs::remove(tmpPath, rmEc);
+            return false;
+        }
+    }
+
     ec.clear();
     fs::rename(tmpPath, path, ec);
     if (ec) {
-        fs::remove(tmpPath, ec);
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        if (hadExisting) {
+            std::error_code rbEc;
+            fs::rename(bakPath, path, rbEc);
+        }
         return false;
+    }
+
+    if (commitReason != nullptr) {
+        if (!switchu::commitSdCard(commitReason)) {
+            std::error_code rbEc;
+            fs::remove(path, rbEc);
+            if (hadExisting) {
+                rbEc.clear();
+                fs::rename(bakPath, path, rbEc);
+            }
+            switchu::commitSdCard("atomic_write_rollback");
+            return false;
+        }
+    }
+
+    if (hadExisting) {
+        ec.clear();
+        fs::remove(bakPath, ec);
     }
     return true;
 }
@@ -314,10 +338,17 @@ std::vector<SnapshotSource> discoverSnapshotSources() {
 }
 
 bool isSafeRestoreTarget(const std::string& targetPath) {
-    if (targetPath.rfind("sdmc:/switch/ChrysalisNX/", 0) == 0 ||
-        targetPath.rfind("sdmc:/config/ChrysalisNX/", 0) == 0) {
-        return targetPath.find("..") == std::string::npos &&
-               targetPath.find('\\') == std::string::npos;
+    // Strictly whitelist only the exact 5 known config / sgdb_overrides paths (L-04).
+    const std::string lower = toLowerAscii(targetPath);
+    const char* const kAllowed[] = {
+        Config::kConfigPath,
+        "sdmc:/config/ChrysalisNX/config.json",
+        "sdmc:/config/ChrysalisNX/sgdb_overrides.json",
+        "sdmc:/switch/ChrysalisNX/sgdb_overrides.json",
+        "sdmc:/switch/ChrysalisNX/cache/sgdb/sgdb_overrides.json",
+    };
+    for (const char* allowed : kAllowed) {
+        if (lower == toLowerAscii(allowed)) return true;
     }
     return false;
 }
@@ -327,6 +358,13 @@ bool isSafeRestoreTarget(const std::string& targetPath) {
 bool BackupService::createBackup(const std::string& label,
                                  std::string* outId,
                                  std::string* outError) const {
+    return createBackupInternal(label, outId, outError, true);
+}
+
+bool BackupService::createBackupInternal(const std::string& label,
+                                         std::string* outId,
+                                         std::string* outError,
+                                         bool commitSd) const {
     if (outId) outId->clear();
     if (outError) outError->clear();
 
@@ -401,7 +439,10 @@ bool BackupService::createBackup(const std::string& label,
         return false;
     }
 
-    switchu::commitSdCard("backup_create");
+    if (commitSd && !switchu::commitSdCard("backup_create")) {
+        if (outError) *outError = "Failed to commit backup snapshot to SD.";
+        return false;
+    }
     if (outId) *outId = finalId;
     return true;
 }
@@ -411,73 +452,90 @@ std::vector<BackupEntry> BackupService::listBackups() const {
     std::error_code ec;
     if (!fs::is_directory(kBackupsRoot, ec) || ec) return entries;
 
-    for (const auto& dirEnt : fs::directory_iterator(kBackupsRoot, fs::directory_options::skip_permission_denied, ec)) {
-        if (ec) break;
+    fs::directory_iterator dirIt(kBackupsRoot, fs::directory_options::skip_permission_denied, ec);
+    const fs::directory_iterator dirEnd;
+    while (!ec && dirIt != dirEnd) {
+        const auto& dirEnt = *dirIt;
         std::error_code itemEc;
-        if (!dirEnt.is_directory(itemEc) || itemEc) continue;
+        if (dirEnt.is_directory(itemEc) && !itemEc) {
+            const std::string id = dirEnt.path().filename().string();
+            if (isSafeBackupId(id)) {
+                BackupEntry be;
+                be.id = id;
+                be.dirPath = dirEnt.path().string();
 
-        const std::string id = dirEnt.path().filename().string();
-        if (!isSafeBackupId(id)) continue;
+                // Default label parsed from "<YYYYMMDD_HHMMSS>_<label>"
+                if (id.size() > 16 && id[8] == '_' && id[15] == '_') {
+                    be.label = id.substr(16);
+                } else {
+                    be.label = id;
+                }
 
-        BackupEntry be;
-        be.id = id;
-        be.dirPath = dirEnt.path().string();
-
-        // Default label parsed from "<YYYYMMDD_HHMMSS>_<label>"
-        if (id.size() > 16 && id[8] == '_' && id[15] == '_') {
-            be.label = id.substr(16);
-        } else {
-            be.label = id;
-        }
-
-        const fs::path manifestPath = dirEnt.path() / "manifest.json";
-        bool parsedManifest = false;
-        itemEc.clear();
-        if (fs::is_regular_file(manifestPath, itemEc) && !itemEc) {
-            std::string raw;
-            if (readFileToString(manifestPath.string(), raw)) {
-                try {
-                    auto j = nlohmann::json::parse(raw);
-                    if (j.is_object()) {
-                        parsedManifest = true;
-                        if (j.contains("label") && j["label"].is_string() && !j["label"].get<std::string>().empty()) {
-                            be.label = j["label"].get<std::string>();
-                        }
-                        if (j.contains("timestamp_utc") && j["timestamp_utc"].is_number_unsigned()) {
-                            be.timestampUtc = j["timestamp_utc"].get<uint64_t>();
-                        }
-                        if (j.contains("files") && j["files"].is_array()) {
-                            for (const auto& f : j["files"]) {
-                                if (!f.is_object()) continue;
-                                ++be.fileCount;
-                                if (f.contains("size") && f["size"].is_number_unsigned()) {
-                                    be.totalBytes += f["size"].get<uint64_t>();
+                const fs::path manifestPath = dirEnt.path() / "manifest.json";
+                bool parsedManifest = false;
+                itemEc.clear();
+                if (fs::is_regular_file(manifestPath, itemEc) && !itemEc) {
+                    std::string raw;
+                    if (readFileToString(manifestPath.string(), raw)) {
+                        try {
+                            auto j = nlohmann::json::parse(raw);
+                            if (j.is_object()) {
+                                parsedManifest = true;
+                                if (j.contains("label") && j["label"].is_string() && !j["label"].get<std::string>().empty()) {
+                                    be.label = j["label"].get<std::string>();
                                 }
-                                if (f.value("is_config", false)) be.hasConfig = true;
-                                if (f.value("is_sgdb_overrides", false)) be.hasSgdbOverrides = true;
+                                if (j.contains("timestamp_utc") && j["timestamp_utc"].is_number_unsigned()) {
+                                    be.timestampUtc = j["timestamp_utc"].get<uint64_t>();
+                                }
+                                if (j.contains("files") && j["files"].is_array()) {
+                                    for (const auto& f : j["files"]) {
+                                        if (!f.is_object()) continue;
+                                        ++be.fileCount;
+                                        if (f.contains("size") && f["size"].is_number_unsigned()) {
+                                            be.totalBytes += f["size"].get<uint64_t>();
+                                        }
+                                        if (f.value("is_config", false)) be.hasConfig = true;
+                                        if (f.value("is_sgdb_overrides", false)) be.hasSgdbOverrides = true;
+                                    }
+                                }
+                            }
+                        } catch (...) {}
+                    }
+                }
+
+                if (!parsedManifest) {
+                    // Fallback inspection for backups created manually or without manifest.json
+                    std::error_code subEc;
+                    fs::directory_iterator subIt(dirEnt.path(), fs::directory_options::skip_permission_denied, subEc);
+                    while (!subEc && subIt != dirEnd) {
+                        const auto& f = *subIt;
+                        std::error_code fEc;
+                        if (f.is_regular_file(fEc) && !fEc) {
+                            const std::string fn = f.path().filename().string();
+                            if (fn != "manifest.json") {
+                                ++be.fileCount;
+                                std::error_code szEc;
+                                const uintmax_t sz = f.file_size(szEc);
+                                if (!szEc && sz != static_cast<uintmax_t>(-1)) {
+                                    be.totalBytes += static_cast<uint64_t>(sz);
+                                }
+                                if (fn == "config.json") be.hasConfig = true;
+                                if (fn == "sgdb_overrides.json") be.hasSgdbOverrides = true;
                             }
                         }
+                        subEc.clear();
+                        subIt.increment(subEc);
                     }
-                } catch (...) {}
+                }
+
+                if (be.fileCount > 0) {
+                    be.dateLabel = (be.timestampUtc > 0) ? formatLocalDateLabel(be.timestampUtc) : id.substr(0, std::min<size_t>(15, id.size()));
+                    entries.push_back(std::move(be));
+                }
             }
         }
-
-        if (!parsedManifest) {
-            // Fallback inspection for backups created manually or without manifest.json
-            for (const auto& f : fs::directory_iterator(dirEnt.path(), itemEc)) {
-                if (itemEc || !f.is_regular_file(itemEc)) continue;
-                const std::string fn = f.path().filename().string();
-                if (fn == "manifest.json") continue;
-                ++be.fileCount;
-                be.totalBytes += static_cast<uint64_t>(f.file_size(itemEc));
-                if (fn == "config.json") be.hasConfig = true;
-                if (fn == "sgdb_overrides.json") be.hasSgdbOverrides = true;
-            }
-        }
-
-        if (be.fileCount == 0) continue;
-        be.dateLabel = (be.timestampUtc > 0) ? formatLocalDateLabel(be.timestampUtc) : id.substr(0, std::min<size_t>(15, id.size()));
-        entries.push_back(std::move(be));
+        ec.clear();
+        dirIt.increment(ec);
     }
 
     std::sort(entries.begin(), entries.end(), [](const BackupEntry& a, const BackupEntry& b) {
@@ -505,6 +563,10 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
     struct RestoreItem {
         std::string srcFile;
         std::string dstPath;
+        std::string tmpPath;
+        std::string bakPath;
+        bool hadOrig = false;
+        bool swapped = false;
     };
     std::vector<RestoreItem> plan;
 
@@ -523,7 +585,7 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
                         const fs::path src = backupDir / bname;
                         std::error_code fec;
                         if (fs::is_regular_file(src, fec) && !fec) {
-                            plan.push_back({src.string(), origPath});
+                            plan.push_back({src.string(), origPath, origPath + ".restore.tmp", origPath + ".restore.bak", false, false});
                         }
                     }
                 }
@@ -536,16 +598,20 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
         const fs::path cfgSrc = backupDir / "config.json";
         ec.clear();
         if (fs::is_regular_file(cfgSrc, ec) && !ec) {
-            plan.push_back({cfgSrc.string(), Config::kConfigPath});
+            plan.push_back({cfgSrc.string(), Config::kConfigPath,
+                            std::string(Config::kConfigPath) + ".restore.tmp",
+                            std::string(Config::kConfigPath) + ".restore.bak", false, false});
             ec.clear();
             if (fs::is_regular_file("sdmc:/config/ChrysalisNX/config.json", ec) && !ec) {
-                plan.push_back({cfgSrc.string(), "sdmc:/config/ChrysalisNX/config.json"});
+                const std::string alt = "sdmc:/config/ChrysalisNX/config.json";
+                plan.push_back({cfgSrc.string(), alt, alt + ".restore.tmp", alt + ".restore.bak", false, false});
             }
         }
         const fs::path ovSrc = backupDir / "sgdb_overrides.json";
         ec.clear();
         if (fs::is_regular_file(ovSrc, ec) && !ec) {
-            plan.push_back({ovSrc.string(), "sdmc:/config/ChrysalisNX/sgdb_overrides.json"});
+            const std::string ov = "sdmc:/config/ChrysalisNX/sgdb_overrides.json";
+            plan.push_back({ovSrc.string(), ov, ov + ".restore.tmp", ov + ".restore.bak", false, false});
         }
     }
 
@@ -554,23 +620,104 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
         return false;
     }
 
-    // Safety auto-snapshot of current state before restoring so user can never lose their setup!
+    // Pre-validate every JSON file in the restore plan BEFORE modifying live config (H-15).
+    for (const auto& item : plan) {
+        std::string raw;
+        if (!readFileToString(item.srcFile, raw)) {
+            if (outError) *outError = "Could not read backup file: " + fs::path(item.srcFile).filename().string();
+            return false;
+        }
+        try {
+            auto parsed = nlohmann::json::parse(raw);
+            if (!parsed.is_object()) {
+                if (outError) *outError = "Corrupt backup JSON (expected object): " + fs::path(item.srcFile).filename().string();
+                return false;
+            }
+        } catch (...) {
+            if (outError) *outError = "Corrupt backup JSON: " + fs::path(item.srcFile).filename().string();
+            return false;
+        }
+    }
+
+    // Safety auto-snapshot of current state before restoring (deferred commit avoids double UI commit, L-04).
     if (!discoverSnapshotSources().empty()) {
         std::string preId, preErr;
-        if (!createBackup("pre_restore", &preId, &preErr)) {
+        if (!createBackupInternal("pre_restore", &preId, &preErr, false)) {
             if (outError) *outError = "Safety pre-restore snapshot failed: " + preErr;
             return false;
         }
     }
 
-    for (const auto& item : plan) {
-        if (!atomicCopyFile(item.srcFile, item.dstPath)) {
-            if (outError) *outError = "Failed to restore " + fs::path(item.dstPath).filename().string();
+    // Stage 1: copy all validated files to .restore.tmp first.
+    for (auto& item : plan) {
+        if (!copyFileBuffered(item.srcFile, item.tmpPath)) {
+            for (const auto& cleanup : plan) {
+                std::error_code rmEc;
+                fs::remove(cleanup.tmpPath, rmEc);
+            }
+            if (outError) *outError = "Failed to stage " + fs::path(item.dstPath).filename().string();
             return false;
         }
     }
 
-    switchu::commitSdCard("backup_restore");
+    auto rollbackAll = [&]() {
+        for (auto it = plan.rbegin(); it != plan.rend(); ++it) {
+            std::error_code rbEc;
+            if (it->swapped) {
+                fs::remove(it->dstPath, rbEc);
+                if (it->hadOrig) {
+                    rbEc.clear();
+                    fs::rename(it->bakPath, it->dstPath, rbEc);
+                }
+            }
+            rbEc.clear();
+            fs::remove(it->tmpPath, rbEc);
+        }
+        switchu::commitSdCard("backup_restore_rollback");
+    };
+
+    // Stage 2: swap dst -> .restore.bak, then .restore.tmp -> dst with multi-file rollback (H-15).
+    for (auto& item : plan) {
+        ec.clear();
+        item.hadOrig = fs::is_regular_file(item.dstPath, ec) && !ec;
+        if (item.hadOrig) {
+            ec.clear();
+            fs::remove(item.bakPath, ec);
+            ec.clear();
+            fs::rename(item.dstPath, item.bakPath, ec);
+            if (ec) {
+                rollbackAll();
+                if (outError) *outError = "Failed to back up live " + fs::path(item.dstPath).filename().string();
+                return false;
+            }
+        }
+        ec.clear();
+        fs::rename(item.tmpPath, item.dstPath, ec);
+        if (ec) {
+            if (item.hadOrig) {
+                std::error_code rbEc;
+                fs::rename(item.bakPath, item.dstPath, rbEc);
+            }
+            rollbackAll();
+            if (outError) *outError = "Failed to restore " + fs::path(item.dstPath).filename().string();
+            return false;
+        }
+        item.swapped = true;
+    }
+
+    // Stage 3: commit SD before removing .restore.bak; roll back all files if commit fails (H-15).
+    if (!switchu::commitSdCard("backup_restore")) {
+        rollbackAll();
+        if (outError) *outError = "Failed to commit restored configuration to SD.";
+        return false;
+    }
+
+    for (const auto& item : plan) {
+        if (item.hadOrig) {
+            std::error_code rmEc;
+            fs::remove(item.bakPath, rmEc);
+        }
+    }
     return true;
 }
 
@@ -591,13 +738,19 @@ bool BackupService::deleteBackup(const std::string& id, std::string* outError) c
         if (outError) *outError = "Failed to delete backup directory from SD.";
         return false;
     }
-    switchu::commitSdCard("backup_delete");
+    if (!switchu::commitSdCard("backup_delete")) {
+        if (outError) *outError = "Failed to commit backup deletion to SD.";
+        return false;
+    }
     return true;
 }
 
 bool BackupService::isUsb30Enabled() const {
     std::string raw;
-    if (!readFileToString(kSystemSettingsPath, raw)) return false;
+    if (!readFileToString(kSystemSettingsPath, raw)) {
+        // Crash-recovery fallback to .bak if system_settings.ini was interrupted mid-swap (H-15).
+        if (!readFileToString(std::string(kSystemSettingsPath) + ".bak", raw)) return false;
+    }
 
     size_t pos = 0;
     // Strip UTF-8 BOM if present
@@ -665,7 +818,16 @@ bool BackupService::setUsb30Enabled(bool enabled, std::string* outError) {
         return false;
     }
 
-    const bool hadOriginalFile = fs::is_regular_file(kSystemSettingsPath, ec) && !ec;
+    const std::string sysBakPath = std::string(kSystemSettingsPath) + ".bak";
+    bool hadOriginalFile = fs::is_regular_file(kSystemSettingsPath, ec) && !ec;
+    if (!hadOriginalFile) {
+        ec.clear();
+        if (fs::is_regular_file(sysBakPath, ec) && !ec) {
+            ec.clear();
+            fs::rename(sysBakPath, kSystemSettingsPath, ec);
+            if (!ec) hadOriginalFile = true;
+        }
+    }
     ec.clear();
     const bool hasOriginalBackup = fs::is_regular_file(kSystemSettingsOriginalPath, ec) && !ec;
 
@@ -675,7 +837,10 @@ bool BackupService::setUsb30Enabled(bool enabled, std::string* outError) {
             if (outError) *outError = "Failed to save system_settings.original.ini backup.";
             return false;
         }
-        switchu::commitSdCard("usb30_orig_backup");
+        if (!switchu::commitSdCard("usb30_orig_backup")) {
+            if (outError) *outError = "Failed to commit system_settings.original.ini backup.";
+            return false;
+        }
     }
 
     std::string raw;
@@ -772,12 +937,10 @@ bool BackupService::setUsb30Enabled(bool enabled, std::string* outError) {
         rebuilt += eol;
     }
 
-    if (!writeTextAtomic(kSystemSettingsPath, rebuilt)) {
+    if (!writeTextAtomic(kSystemSettingsPath, rebuilt, "usb30_toggle")) {
         if (outError) *outError = "Failed to write updated system_settings.ini.";
         return false;
     }
-
-    switchu::commitSdCard("usb30_toggle");
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_usb30RebootNeeded = true;

@@ -1,10 +1,14 @@
 #pragma once
 
 #include "core/ImageUtil.hpp"
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -131,7 +135,7 @@ public:
     void setSleeping(bool sleeping);
 
     bool signedIn() const;
-    uint64_t revision() const { return m_revision.load(std::memory_order_relaxed); }
+    uint64_t revision() const { return m_state ? m_state->revision.load(std::memory_order_acquire) : 1ULL; }
     void refreshSnapshot(SpotifySnapshot& out, uint64_t& inOutRev) const;
     SpotifyNowPlaying nowPlayingSummary() const;
 
@@ -167,72 +171,97 @@ private:
         std::string strArg;
     };
 
-    void workerLoop();
-    void loadDisk();
-    void saveDiskLocked() const;
-    void bumpRevisionLocked();
+    struct DiskCreds {
+        std::string clientId;
+        std::string refreshToken;
+        std::string accessToken;
+        int64_t expiresEpochSec = 0;
+    };
 
-    bool openLoginServer();
-    void closeLoginServer();
-    void serveLoginOnce();
+    struct State {
+        mutable std::mutex mutex;
+        mutable std::mutex diskMutex;
+        std::condition_variable cv;
+        std::atomic<bool> stop{false};
+        std::atomic<bool> sleeping{false};
+        std::atomic<bool> watchingAtomic{false};
+        std::atomic<bool> done{false};
+        std::atomic<uint64_t> revision{1};
 
-    long httpRequest(void* curlHandle, const char* method, const std::string& url,
-                     const std::string& body, const std::vector<std::string>& headers,
-                     std::string& outBody) const;
-    long spotifyApi(void* curlHandle, const char* method, const std::string& path,
-                    const std::string& jsonBody, std::string& outBody);
-    bool refreshAccessToken(void* curlHandle);
-    void exchangeAuthCode(void* curlHandle);
-    void pollPlayback(void* curlHandle);
-    void fetchDevices(void* curlHandle);
-    void fetchLibrary(void* curlHandle);
-    void searchTracks(void* curlHandle, const std::string& query);
-    void executeCommand(void* curlHandle, const Command& cmd);
+        bool initialized = false;
+        bool watching = false;
+        int64_t nextPollMs = 0;
+        int64_t nextDevicesMs = 0;
+        bool libraryLoaded = false;
 
-    mutable std::mutex m_mutex;
-    std::condition_variable m_cv;
+        std::string clientId;
+        std::string accessToken;
+        std::string refreshToken;
+        int64_t expiresEpochSec = 0;
+
+        SpotifyLoginState loginState = SpotifyLoginState::Idle;
+        std::string loginUrl;
+        std::string loginStatus;
+        std::string loginError;
+        std::string pkceVerifier;
+        std::string oauthState;
+        std::string loginSessionToken;
+        std::string authCode;
+        int loginServerFd = -1;
+
+        SpotifyNowPlaying now;
+        std::vector<SpotifyPlaylist> playlists;
+        std::vector<SpotifyTrackItem> recent;
+        std::vector<SpotifyTrackItem> searchResults;
+        std::string searchQuery;
+        bool searchLoading = false;
+        bool libraryLoading = false;
+        std::vector<SpotifyDevice> devices;
+        std::string statusText;
+        std::string errorText;
+        std::string pendingToastErr;
+
+        std::string coverForUrl;
+        img::DecodedImage decodedCover;
+        bool hasNewCover = false;
+
+        std::deque<Command> cmds;
+    };
+
+    static void workerLoop(std::shared_ptr<State> st);
+    static void loadDisk(const std::shared_ptr<State>& st);
+    static DiskCreds snapshotCredsLocked(const State& st);
+    static void saveDisk(const std::shared_ptr<State>& st, const DiskCreds& creds);
+    static void bumpRevisionLocked(State& st);
+
+    static bool openLoginServerLocked(State& st);
+    static void closeLoginServerLocked(State& st);
+    static void serveLoginOnce(const std::shared_ptr<State>& st);
+
+    static long httpRequest(const std::shared_ptr<State>& st, void* curlHandle,
+                            const char* method, const std::string& url,
+                            const std::string& body, const std::vector<std::string>& headers,
+                            std::string& outBody, bool allowRedirects = false,
+                            int* outRetryAfterSec = nullptr);
+    static long spotifyApi(const std::shared_ptr<State>& st, void* curlHandle,
+                           const char* method, const std::string& path,
+                           const std::string& jsonBody, std::string& outBody,
+                           int* outRetryAfterSec = nullptr);
+    static bool refreshAccessToken(const std::shared_ptr<State>& st, void* curlHandle);
+    static void exchangeAuthCode(const std::shared_ptr<State>& st, void* curlHandle);
+    static void pollPlayback(const std::shared_ptr<State>& st, void* curlHandle);
+    static void fetchDevices(const std::shared_ptr<State>& st, void* curlHandle);
+    static void fetchLibrary(const std::shared_ptr<State>& st, void* curlHandle);
+    static void searchTracks(const std::shared_ptr<State>& st, void* curlHandle, const std::string& query);
+    static void executeCommand(const std::shared_ptr<State>& st, void* curlHandle, const Command& cmd);
+
+    std::shared_ptr<State> m_state = std::make_shared<State>();
+#ifdef __SWITCH__
+    Thread m_nxThread{};
+    bool m_nxThreadActive = false;
+#else
     std::thread m_thread;
-    std::atomic<bool> m_stop{false};
-    std::atomic<bool> m_sleeping{false};
-    std::atomic<uint64_t> m_revision{1};
-
-    bool m_initialized = false;
-    bool m_watching = false;
-    int64_t m_nextPollMs = 0;
-    int64_t m_nextDevicesMs = 0;
-    bool m_libraryLoaded = false;
-
-    std::string m_clientId;
-    std::string m_accessToken;
-    std::string m_refreshToken;
-    int64_t m_expiresEpochSec = 0;
-
-    SpotifyLoginState m_loginState = SpotifyLoginState::Idle;
-    std::string m_loginUrl;
-    std::string m_loginStatus;
-    std::string m_loginError;
-    std::string m_pkceVerifier;
-    std::string m_oauthState;
-    std::string m_authCode;
-    int m_loginServerFd = -1;
-
-    SpotifyNowPlaying m_now;
-    std::vector<SpotifyPlaylist> m_playlists;
-    std::vector<SpotifyTrackItem> m_recent;
-    std::vector<SpotifyTrackItem> m_searchResults;
-    std::string m_searchQuery;
-    bool m_searchLoading = false;
-    bool m_libraryLoading = false;
-    std::vector<SpotifyDevice> m_devices;
-    std::string m_statusText;
-    std::string m_errorText;
-    std::string m_pendingToastErr;
-
-    std::string m_coverForUrl;
-    img::DecodedImage m_decodedCover;
-    bool m_hasNewCover = false;
-
-    std::deque<Command> m_cmds;
+#endif
 };
 
 } // namespace chrysalis

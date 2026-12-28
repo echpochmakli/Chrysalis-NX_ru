@@ -497,7 +497,8 @@ bool YtMusicClient::init() {
 }
 
 void YtMusicClient::ensureVisitorData() {
-  if (!visitorData_.empty()) return;
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return;
+  if (!getVisitorData().empty()) return;
 
   CURL* curl = curl_easy_init();
   if (!curl) return;
@@ -523,7 +524,9 @@ void YtMusicClient::ensureVisitorData() {
   switube::native::configure(curl, switube::native::cancel);
 
   nxlog::push("ensureVisitorData: fetching fresh visitorData from sw.js_data...");
-  CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&] { responseStr.clear(); });
+  CURLcode res = switchu::tls::perform(
+      curl, url, switchu::tls::kHomeCerts, [&] { responseStr.clear(); },
+      [] { return switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed); });
   curl_slist_free_all(headers);
   curl_easy_cleanup(curl);
 
@@ -537,8 +540,10 @@ void YtMusicClient::ensureVisitorData() {
         end++;
       }
       if (end - pos >= 40) {
-        visitorData_ = responseStr.substr(pos, end - pos);
-        nxlog::pushf("ensureVisitorData: acquired visitorData (%zu chars)", visitorData_.size());
+        std::string vd = responseStr.substr(pos, end - pos);
+        const size_t vdLen = vd.size();
+        setVisitorData(std::move(vd));
+        nxlog::pushf("ensureVisitorData: acquired visitorData (%zu chars)", vdLen);
         return;
       }
       pos = end;
@@ -552,6 +557,7 @@ std::string YtMusicClient::postInnerTube(const std::string& endpoint,
                                          const std::string& userAgentOverride,
                                          bool sendOrigin,
                                          bool attachAuth) {
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return "";
   CURL* curl = curl_easy_init();
   if (!curl) {
     nxlog::push("postInnerTube: curl_easy_init failed!");
@@ -629,7 +635,9 @@ std::string YtMusicClient::postInnerTube(const std::string& endpoint,
   switube::native::configure(curl, switube::native::cancel);
 
   nxlog::pushf("postInnerTube: performing POST to %s...", endpoint.c_str());
-  const CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&] { responseStr.clear(); });
+  const CURLcode res = switchu::tls::perform(
+      curl, url, switchu::tls::kHomeCerts, [&] { responseStr.clear(); },
+      [] { return switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed); });
 
   long httpCode = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
@@ -789,7 +797,8 @@ bool YtMusicClient::resolveAudioStream(const std::string& videoId, AudioStreamUr
         {"osVersion", "26.5.23O471"},
         {"hl", "en"}, {"gl", "US"}
     };
-    if (!visitorData_.empty()) clientObj["visitorData"] = visitorData_;
+    const std::string vd = getVisitorData();
+    if (!vd.empty()) clientObj["visitorData"] = vd;
 
     json payload = {
         {"context", {{"client", clientObj}}},
@@ -812,7 +821,8 @@ bool YtMusicClient::resolveAudioStream(const std::string& videoId, AudioStreamUr
         {"osVersion", "18.3.2.22D82"},
         {"hl", "en"}, {"gl", "US"}
     };
-    if (!visitorData_.empty()) clientObj["visitorData"] = visitorData_;
+    const std::string vd = getVisitorData();
+    if (!vd.empty()) clientObj["visitorData"] = vd;
 
     json payload = {
         {"context", {{"client", clientObj}}},
@@ -835,7 +845,8 @@ bool YtMusicClient::resolveAudioStream(const std::string& videoId, AudioStreamUr
         {"osVersion", "12"},
         {"hl", "en"}, {"gl", "US"}
     };
-    if (!visitorData_.empty()) clientObj["visitorData"] = visitorData_;
+    const std::string vd = getVisitorData();
+    if (!vd.empty()) clientObj["visitorData"] = vd;
 
     json payload = {
         {"context", {{"client", clientObj}}},
@@ -848,18 +859,24 @@ bool YtMusicClient::resolveAudioStream(const std::string& videoId, AudioStreamUr
     return parsePlayerResponse(resp, "ANDROID_VR");
   };
 
+  auto cancelled = [] { return switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed); };
+  if (cancelled()) return false;
   nxlog::pushf("resolveAudioStream: requesting stream for videoId '%s' (VisionOS)...", videoId.c_str());
   if (attemptVisionOs()) return true;
 
+  if (cancelled()) return false;
   nxlog::push("resolveAudioStream: trying IOS HLS fallback...");
   if (attemptIos()) return true;
 
+  if (cancelled()) return false;
   nxlog::push("resolveAudioStream: trying ANDROID_VR fallback...");
   if (attemptAndroidVr()) return true;
 
+  if (cancelled()) return false;
   nxlog::push("resolveAudioStream: refreshing visitorData and retrying VisionOS...");
-  visitorData_.clear();
+  clearVisitorData();
   ensureVisitorData();
+  if (cancelled()) return false;
   return attemptVisionOs();
 }
 
@@ -868,6 +885,7 @@ bool YtMusicClient::getPlaylistTracks(const std::string& browseId,
                                       std::string& outContinuationToken,
                                       const std::string& continuationToken) {
   outContinuationToken.clear();
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return false;
   nxlog::pushf("getPlaylistTracks: fetching tracks for browseId '%s' (cont: %s)...",
                browseId.c_str(), continuationToken.empty() ? "NONE" : "YES");
 
@@ -884,8 +902,9 @@ bool YtMusicClient::getPlaylistTracks(const std::string& browseId,
         {"hl", "en"},
         {"gl", "US"}
     };
-    if (!visitorData_.empty()) {
-      clientObj["visitorData"] = visitorData_;
+    const std::string vd = getVisitorData();
+    if (!vd.empty()) {
+      clientObj["visitorData"] = vd;
     }
 
     std::string endpoint = "browse";
@@ -1044,6 +1063,7 @@ bool YtMusicClient::getPlaylistTracks(const std::string& browseId,
   }
 
   // Fallback o resolución autenticada mediante TVHTML5 (para listas personales, VLLM, etc.)
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return !outTracks.empty();
   if (outTracks.empty()) {
     outContinuationToken.clear();
     std::string tvBrowseId = (browseId == "FEmusic_liked_videos") ? "VLLM" : browseId;
@@ -1110,6 +1130,7 @@ bool YtMusicClient::getPlaylistTracks(const std::string& browseId,
   }
 
   // Official YouTube Data API v3 fallback for OAuth private playlists!
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return !outTracks.empty();
   if (outTracks.empty() && continuationToken.empty() &&
       curAuth.mode == YtAuthMode::OAuth && curAuth.isSignedIn()) {
     std::string pid = browseId;
@@ -1818,8 +1839,9 @@ bool YtMusicClient::getHomeFeed(std::vector<YtShelf>& outShelves,
           {"hl", "en"},
           {"gl", "US"}
       };
-      if (!visitorData_.empty()) {
-        clientObj["visitorData"] = visitorData_;
+      const std::string vd = getVisitorData();
+      if (!vd.empty()) {
+        clientObj["visitorData"] = vd;
       }
       json payload = {
           {"context", {{"client", clientObj}}},
@@ -1855,8 +1877,9 @@ bool YtMusicClient::getHomeFeed(std::vector<YtShelf>& outShelves,
           {"hl", "en"},
           {"gl", "US"}
       };
-      if (!visitorData_.empty()) {
-        contClient["visitorData"] = visitorData_;
+      const std::string vd = getVisitorData();
+      if (!vd.empty()) {
+        contClient["visitorData"] = vd;
       }
       json contPayload = {
           {"context", {{"client", contClient}}},
@@ -2104,6 +2127,7 @@ std::string YtMusicClient::extractPlaylistIdFromInput(const std::string& input) 
 }
 
 std::string YtMusicClient::httpGetWithBearer(const std::string& url, const std::string& bearer, long* outHttpCode) {
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return {};
   CURL* curl = curl_easy_init();
   if (!curl) return {};
   std::string body;
@@ -2124,7 +2148,9 @@ std::string YtMusicClient::httpGetWithBearer(const std::string& url, const std::
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
   switube::native::configure(curl, switube::native::cancel);
 
-  const CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&] { body.clear(); });
+  const CURLcode res = switchu::tls::perform(
+      curl, url, switchu::tls::kHomeCerts, [&] { body.clear(); },
+      [] { return switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed); });
   long code = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
   if (outHttpCode) *outHttpCode = code;
@@ -2136,6 +2162,7 @@ std::string YtMusicClient::httpGetWithBearer(const std::string& url, const std::
 std::string YtMusicClient::httpRequestWithBearer(const std::string& method, const std::string& url,
                                                  const std::string& bearer, const std::string& jsonBody,
                                                  long* outHttpCode) {
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return {};
   CURL* curl = curl_easy_init();
   if (!curl) return {};
   std::string body;
@@ -2166,7 +2193,9 @@ std::string YtMusicClient::httpRequestWithBearer(const std::string& method, cons
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
   switube::native::configure(curl, switube::native::cancel);
 
-  const CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&] { body.clear(); });
+  const CURLcode res = switchu::tls::perform(
+      curl, url, switchu::tls::kHomeCerts, [&] { body.clear(); },
+      [] { return switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed); });
   long code = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
   if (outHttpCode) *outHttpCode = code;
@@ -2176,6 +2205,7 @@ std::string YtMusicClient::httpRequestWithBearer(const std::string& method, cons
 }
 
 std::string YtMusicClient::httpPostForm(const std::string& url, const std::string& formBody, long* outHttpCode) {
+  if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return {};
   CURL* curl = curl_easy_init();
   if (!curl) return {};
   std::string body;
@@ -2198,7 +2228,9 @@ std::string YtMusicClient::httpPostForm(const std::string& url, const std::strin
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
   switube::native::configure(curl, switube::native::cancel);
 
-  const CURLcode res = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, [&] { body.clear(); });
+  const CURLcode res = switchu::tls::perform(
+      curl, url, switchu::tls::kHomeCerts, [&] { body.clear(); },
+      [] { return switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed); });
   long code = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
   if (outHttpCode) *outHttpCode = code;
@@ -2427,6 +2459,7 @@ bool YtMusicClient::fetchOAuthPlaylistTracks(const std::string& playlistId, std:
   if (cur.mode != YtAuthMode::OAuth || !ensureOAuthFresh(cur)) return false;
   std::string pageToken;
   for (int page = 0; page < 2; ++page) {
+    if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) break;
     std::string url = "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId=" +
                       urlEncodeForm(playlistId);
     if (!pageToken.empty()) url += "&pageToken=" + urlEncodeForm(pageToken);
@@ -2485,6 +2518,7 @@ bool YtMusicClient::fetchOAuthPlaylistTracks(const std::string& playlistId, std:
       return (hrs * 3600u + mins * 60u + secs) * 1000u;
     };
     for (size_t off = 0; off < outTracks.size(); off += 50) {
+      if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) break;
       std::string ids;
       size_t end = std::min(outTracks.size(), off + 50);
       for (size_t i = off; i < end; ++i) {
@@ -2645,6 +2679,7 @@ bool YtMusicClient::getLikedTracks(std::vector<YtTrack>& outTracks, std::string&
   if (cur.mode == YtAuthMode::Cookie) {
     std::string cont;
     getPlaylistTracks("VLLM", outTracks, cont, "");
+    if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) return !outTracks.empty();
     if (!cont.empty() && outTracks.size() < 120) {
       std::vector<YtTrack> more;
       std::string cont2;
@@ -2663,6 +2698,7 @@ bool YtMusicClient::getLikedTracks(std::vector<YtTrack>& outTracks, std::string&
     }
     std::string pageToken;
     for (int page = 0; page < 2; ++page) {
+      if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) break;
       std::string url = "https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&myRating=like&maxResults=50";
       if (!pageToken.empty()) url += "&pageToken=" + urlEncodeForm(pageToken);
       long code = 0;
@@ -2884,6 +2920,10 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
     std::string setVideoId;
     std::string contToken;
     for (int page = 0; page < 5 && setVideoId.empty(); ++page) {
+      if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) {
+        outErr = "Cancelled";
+        return false;
+      }
       json browsePayload = {
           {"context", {{"client", {
               {"clientName", "WEB_REMIX"},
@@ -2896,7 +2936,10 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
       if (page == 0) {
         browsePayload["browseId"] = "VL" + pid;
       } else {
-        endpoint = "browse?continuation=" + urlEncodeForm(contToken);
+        // M-14: Align continuation handling with getPlaylistTracks() (ctoken + continuation + type=next + body continuation).
+        const std::string enc = urlEncodeForm(contToken);
+        endpoint = "browse?ctoken=" + enc + "&continuation=" + enc + "&type=next";
+        browsePayload["continuation"] = contToken;
       }
       const std::string bResp = postInnerTube(endpoint, browsePayload.dump(),
                                               "https://music.youtube.com", "", true, true);
@@ -2904,8 +2947,9 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
       std::string nextCont;
       try {
         auto bj = json::parse(bResp);
-        std::function<void(const json&)> findSetId = [&](const json& node) {
-          if (!setVideoId.empty()) return;
+        // M-14: Cap findSetId recursion depth at 28.
+        std::function<void(const json&, int)> findSetId = [&](const json& node, int depth) {
+          if (depth > 28 || !setVideoId.empty()) return;
           if (node.is_object()) {
             if (node.contains("playlistItemData") && node["playlistItemData"].is_object()) {
               const auto& pd = node["playlistItemData"];
@@ -2924,16 +2968,20 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
             }
             for (auto it = node.begin(); it != node.end(); ++it) {
               if (it.key() == "trackingParams") continue;
-              findSetId(it.value());
+              findSetId(it.value(), depth + 1);
             }
           } else if (node.is_array()) {
-            for (const auto& el : node) findSetId(el);
+            for (const auto& el : node) findSetId(el, depth + 1);
           }
         };
-        findSetId(bj);
+        findSetId(bj, 0);
       } catch (...) { break; }
       if (!setVideoId.empty() || nextCont.empty() || nextCont == contToken) break;
       contToken = std::move(nextCont);
+    }
+    if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) {
+      outErr = "Cancelled";
+      return false;
     }
     if (setVideoId.empty()) { outErr = "Could not locate track in YouTube Music playlist"; return false; }
 

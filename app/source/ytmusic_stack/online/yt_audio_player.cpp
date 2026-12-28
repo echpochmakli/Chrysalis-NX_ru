@@ -2,8 +2,10 @@
 #include "media_transfer.hpp"
 #include "yt_audio_player.hpp"
 
+#include "../../core/DisplayFit.hpp"
 #include "pcm_output.hpp"
 #include <nxui/core/ThreadPool.hpp>
+#include <condition_variable>
 #include <thread>
 #include <cstdio>
 #include <chrono>
@@ -63,54 +65,71 @@ struct BufferReader {
   bool isDownloading = true;
   std::shared_ptr<std::atomic<bool>> stopToken;
   std::mutex mutex;
+  std::condition_variable cv;
   std::string error;
 };
 
 int AvioRead(void* opaque, uint8_t* buf, int buf_size) {
   auto* reader = static_cast<BufferReader*>(opaque);
-  while (!reader->stopToken->load()) {
-    {
-      std::lock_guard<std::mutex> lock(reader->mutex);
-      if (reader->readPos < reader->buffer.size()) {
-        int avail = static_cast<int>(reader->buffer.size() - reader->readPos);
-        int toRead = std::min(buf_size, avail);
-        std::memcpy(buf, reader->buffer.data() + reader->readPos, toRead);
-        reader->readPos += toRead;
-        if (reader->readPos == reader->buffer.size()) {
-          reader->buffer.clear();
-          reader->readPos = 0;
-        } else if (reader->readPos >= 128 * 1024) {
-          reader->buffer.erase(reader->buffer.begin(),
-                               reader->buffer.begin() + static_cast<std::ptrdiff_t>(reader->readPos));
-          reader->readPos = 0;
-        }
-        return toRead;
+  std::unique_lock<std::mutex> lock(reader->mutex);
+  while (true) {
+    if (reader->stopToken->load(std::memory_order_acquire)) return AVERROR_EXIT;
+    if (reader->readPos < reader->buffer.size()) {
+      int avail = static_cast<int>(reader->buffer.size() - reader->readPos);
+      int toRead = std::min(buf_size, avail);
+      std::memcpy(buf, reader->buffer.data() + reader->readPos, toRead);
+      reader->readPos += toRead;
+      if (reader->readPos == reader->buffer.size()) {
+        reader->buffer.clear();
+        reader->readPos = 0;
+      } else if (reader->readPos >= 128 * 1024) {
+        reader->buffer.erase(reader->buffer.begin(),
+                             reader->buffer.begin() + static_cast<std::ptrdiff_t>(reader->readPos));
+        reader->readPos = 0;
       }
-      if (!reader->isDownloading)
-        return reader->error.empty() ? AVERROR_EOF : AVERROR(EIO);
+      lock.unlock();
+      reader->cv.notify_all();
+      return toRead;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (!reader->isDownloading)
+      return reader->error.empty() ? AVERROR_EOF : AVERROR(EIO);
+    // L-07: Condition-variable wait instead of 50 Hz 20 ms spin-sleep.
+    reader->cv.wait(lock, [&]() {
+      return reader->stopToken->load(std::memory_order_acquire) ||
+             reader->readPos < reader->buffer.size() ||
+             !reader->isDownloading;
+    });
   }
-  return AVERROR_EXIT;
 }
 
 } // namespace
 
 YtAudioPlayer& YtAudioPlayer::getInstance() {
-  static YtAudioPlayer instance;
-  return instance;
+  // H-11: Immortal heap singleton so static destructor never blocks/UAFs on exit.
+  static YtAudioPlayer* instance = new YtAudioPlayer();
+  return *instance;
 }
 
-YtAudioPlayer::~YtAudioPlayer() { stop(); }
+YtAudioPlayer::~YtAudioPlayer() { stop(250); }
+
+void YtAudioPlayer::setShuttingDown(bool shuttingDown) {
+  std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
+  shuttingDown_.store(shuttingDown, std::memory_order_release);
+}
 
 void YtAudioPlayer::play(const std::string& url, uint32_t durationMs, uint64_t contentLength) {
   std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
-  stopLocked();
+  // C-02: Guard against abandoned workers invoking play() after shutdown!
+  if (shuttingDown_.load(std::memory_order_acquire)) return;
+  stopLocked(250);
   auto token = std::make_shared<std::atomic<bool>>(false);
+  auto done = std::make_shared<std::atomic<bool>>(false);
   {
     std::lock_guard lock(controlMutex_);
     lastError_.clear();
     currentToken_ = token;
+    currentDone_ = done;
+    currentWakeReader_ = nullptr;
     durationMs_ = durationMs;
     seekBaseMs_ = 0;
     seekTargetMs_ = -1;
@@ -118,19 +137,32 @@ void YtAudioPlayer::play(const std::string& url, uint32_t durationMs, uint64_t c
     isPlaying_ = true;
   }
   native::pcm::setPaused(false);
-  const Result rc = startWorker(decoder_, [this, url, durationMs, contentLength, token] {
+  const Result rc = startWorker(decoder_, [this, url, durationMs, contentLength, token, done] {
     try {
-      audioWorker(url, durationMs, contentLength, token);
+      audioWorker(url, durationMs, contentLength, token, done);
     } catch (const std::exception& ex) {
       std::lock_guard lock(controlMutex_);
-      lastError_ = ex.what();
-      isPlaying_ = isPaused_ = false;
-      native::pcm::reset();
+      if (currentToken_ == token) {
+        lastError_ = ex.what();
+        isPlaying_ = isPaused_ = false;
+        native::pcm::reset();
+      }
+      done->store(true, std::memory_order_release);
+    } catch (...) {
+      std::lock_guard lock(controlMutex_);
+      if (currentToken_ == token) {
+        isPlaying_ = isPaused_ = false;
+        native::pcm::reset();
+      }
+      done->store(true, std::memory_order_release);
     }
   }, 512 * 1024);
   if (R_FAILED(rc)) {
     std::lock_guard lock(controlMutex_);
     isPlaying_ = false;
+    currentToken_.reset();
+    currentDone_.reset();
+    done->store(true, std::memory_order_release);
     lastError_ = "Could not start the stream decoder.";
     nxlog::pushf("Stream decoder thread creation: 0x%08X", rc);
   }
@@ -145,6 +177,8 @@ void YtAudioPlayer::seekTo(uint32_t positionMs) {
   const auto duration = durationMs_.load();
   if (duration) positionMs = std::min(positionMs, duration);
   seekTargetMs_.store(static_cast<int64_t>(positionMs));
+  // M-14: Wake audioWorker immediately if blocked inside pcm::enqueue() while paused!
+  native::pcm::wake();
 }
 
 std::string YtAudioPlayer::takeError() {
@@ -153,61 +187,150 @@ std::string YtAudioPlayer::takeError() {
 }
 
 void YtAudioPlayer::pause() {
+  // H-13: Acquire controlMutex_ to prevent racing audioWorker()'s finish guard.
+  std::lock_guard<std::mutex> lock(controlMutex_);
   if (!isPlaying_.load()) return;
   native::pcm::setPaused(true);
   isPaused_ = true;
 }
 
 void YtAudioPlayer::resume() {
-  if (!isPlaying_.load()) return;
+  // H-13: Acquire controlMutex_ and clear isPaused_ even when !isPlaying_ (prevents ghost pause).
+  std::lock_guard<std::mutex> lock(controlMutex_);
   native::pcm::setPaused(false);
   isPaused_ = false;
 }
 
-void YtAudioPlayer::stopLocked() {
+void YtAudioPlayer::stopLocked(int maxWaitMs) {
   std::shared_ptr<std::atomic<bool>> tok;
+  std::shared_ptr<std::atomic<bool>> done;
+  std::function<void()> wakeReader;
   {
     std::lock_guard<std::mutex> lock(controlMutex_);
     tok = currentToken_;
+    done = currentDone_;
+    wakeReader = currentWakeReader_;
   }
-  if (tok) tok->store(true);
+  if (tok) tok->store(true, std::memory_order_release);
+  if (wakeReader) wakeReader();
   native::pcm::setPaused(false);
-  joinWorker(decoder_);
+  native::pcm::wake();
+
+  if (decoder_.handle) {
+    if (maxWaitMs < 0) {
+      joinWorker(decoder_);
+    } else {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
+      while (done && !done->load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (!done || done->load(std::memory_order_acquire)) {
+        joinWorker(decoder_);
+      } else {
+        // H-11: Bounded stop timeout (transfer stuck in synchronous DNS) — abandon safely.
+        decoder_ = {};
+        chrysalis::display::setLingeringNetworkThreads(true);
+      }
+    }
+  }
+
   {
     std::lock_guard<std::mutex> lock(controlMutex_);
     currentToken_.reset();
+    currentDone_.reset();
+    currentWakeReader_ = nullptr;
     isPlaying_ = false;
     isPaused_ = false;
+    seekable_.store(false);
   }
   native::pcm::reset();
 }
 
 void YtAudioPlayer::stop() {
+  stop(-1);
+}
+
+void YtAudioPlayer::stop(int maxWaitMs) {
   std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
-  stopLocked();
+  stopLocked(maxWaitMs);
+}
+
+void YtAudioPlayer::requestStopNonBlocking() {
+  std::shared_ptr<std::atomic<bool>> tok;
+  std::function<void()> wakeReader;
+  {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    tok = currentToken_;
+    wakeReader = currentWakeReader_;
+    isPlaying_ = false;
+    isPaused_ = false;
+    seekable_.store(false);
+  }
+  if (tok) tok->store(true, std::memory_order_release);
+  if (wakeReader) wakeReader();
+  native::pcm::setPaused(false);
+  native::pcm::wake();
+  native::pcm::reset();
 }
 
 void YtAudioPlayer::setVolume(float volume) { native::pcm::setVolume(volume); }
 
 void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t contentLength,
-                                std::shared_ptr<std::atomic<bool>> stopToken) {
+                                std::shared_ptr<std::atomic<bool>> stopToken,
+                                std::shared_ptr<std::atomic<bool>> doneFlag) {
   auto reader = std::make_shared<BufferReader>();
   reader->stopToken = stopToken;
+  {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    if (currentToken_ == stopToken) {
+      currentWakeReader_ = [reader]() {
+        {
+          std::lock_guard<std::mutex> rlk(reader->mutex);
+        }
+        reader->cv.notify_all();
+      };
+    }
+  }
+  auto transferDone = std::make_shared<std::atomic<bool>>(true);
   Thread transfer{};
   std::string playbackError;
   bool queuedAudio = false;
   const auto finish = [&](void*) {
-    const bool cancelled = stopToken->exchange(true);
-    joinWorker(transfer);
-    std::lock_guard lock(controlMutex_);
-    if (!cancelled) {
-      if (!reader->error.empty()) lastError_ = std::move(reader->error);
-      else if (!playbackError.empty()) lastError_ = std::move(playbackError);
-      else if (!queuedAudio) lastError_ = "Could not decode the audio stream.";
+    const bool cancelled = stopToken->exchange(true, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> rlk(reader->mutex);
     }
-    isPlaying_ = isPaused_ = false;
-    seekable_.store(false);
-    native::pcm::reset();
+    reader->cv.notify_all();
+    if (transfer.handle) {
+      // Bound wait on transfer if cancelled while stuck in libcurl synchronous DNS (H-11).
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+      while (!transferDone->load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      if (transferDone->load(std::memory_order_acquire)) {
+        joinWorker(transfer);
+      } else {
+        transfer = {};
+        chrysalis::display::setLingeringNetworkThreads(true);
+      }
+    }
+    {
+      std::lock_guard lock(controlMutex_);
+      if (currentToken_ == stopToken) {
+        if (!cancelled) {
+          if (!reader->error.empty()) lastError_ = std::move(reader->error);
+          else if (!playbackError.empty()) lastError_ = std::move(playbackError);
+          else if (!queuedAudio) lastError_ = "Could not decode the audio stream.";
+        }
+        isPlaying_ = isPaused_ = false;
+        seekable_.store(false);
+        currentWakeReader_ = nullptr;
+        native::pcm::reset();
+      }
+    }
+    doneFlag->store(true, std::memory_order_release);
   };
   std::unique_ptr<void, decltype(finish)> status(this, finish);
 
@@ -229,30 +352,40 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
     if (!local) { playbackError = "Could not read download"; return; }
   }
 #endif
-  const Result rc = local ? 0 : startWorker(transfer, [reader, url, stopToken, contentLength] {
+  if (!local) transferDone->store(false, std::memory_order_release);
+  const Result rc = local ? 0 : startWorker(transfer, [reader, url, stopToken, contentLength, transferDone] {
     std::string failure;
     try {
       failure = native::transferAudio(url, contentLength, *stopToken,
           [reader, stopToken](std::span<const std::uint8_t> bytes) {
             std::unique_lock lock(reader->mutex);
             constexpr size_t kMaxAheadBytes = 512 * 1024;
-            while ((reader->buffer.size() - reader->readPos) >= kMaxAheadBytes && !stopToken->load()) {
-              lock.unlock();
-              std::this_thread::sleep_for(std::chrono::milliseconds(20));
-              lock.lock();
-            }
-            if (stopToken->load()) return false;
+            // L-07: Condition-variable backpressure wait instead of 50 Hz spin-sleep.
+            reader->cv.wait(lock, [&]() {
+              return stopToken->load(std::memory_order_acquire) ||
+                     (reader->buffer.size() - reader->readPos) < kMaxAheadBytes;
+            });
+            if (stopToken->load(std::memory_order_acquire)) return false;
             reader->buffer.insert(reader->buffer.end(), bytes.begin(), bytes.end());
+            lock.unlock();
+            reader->cv.notify_all();
             return true;
           });
     } catch (const std::exception& ex) {
       failure = ex.what();
+    } catch (...) {
+      failure = "Transfer error.";
     }
-    std::lock_guard lock(reader->mutex);
-    if (!stopToken->load()) reader->error = std::move(failure);
-    reader->isDownloading = false;
+    {
+      std::lock_guard lock(reader->mutex);
+      if (!stopToken->load(std::memory_order_acquire)) reader->error = std::move(failure);
+      reader->isDownloading = false;
+    }
+    reader->cv.notify_all();
+    transferDone->store(true, std::memory_order_release);
   }, 512 * 1024);
   if (R_FAILED(rc)) {
+    transferDone->store(true, std::memory_order_release);
     playbackError = "Could not start the stream connection.";
     nxlog::pushf("Audio transfer thread creation: 0x%08X", rc);
     return;
@@ -454,6 +587,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
     }
   }
 
+  auto seekPending = [this]() { return seekTargetMs_.load() >= 0; };
   bool completed = false;
   while (!stopToken->load() && playbackError.empty()) {
     const int64_t seekMs = seekTargetMs_.exchange(-1);
@@ -485,17 +619,18 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
                                          : const_cast<const uint8_t**>(frame->data);
             int outSamples = swr_convert(swrCtx, &outPtr, MAX_OUT_SAMPLES, inData, frame->nb_samples);
             if (outSamples > 0) {
-              if (!native::pcm::enqueue(pcmOut.data(), outSamples, *stopToken)) break;
+              if (!native::pcm::enqueue(pcmOut.data(), outSamples, *stopToken, seekPending)) break;
               queuedAudio = true;
             }
           }
         }
         auto* outPtr = reinterpret_cast<uint8_t*>(pcmOut.data());
         int tailSamples = swr_convert(swrCtx, &outPtr, MAX_OUT_SAMPLES, nullptr, 0);
-        if (tailSamples > 0 && !stopToken->load()) {
-          native::pcm::enqueue(pcmOut.data(), tailSamples, *stopToken);
+        if (tailSamples > 0 && !stopToken->load() && !seekPending()) {
+          native::pcm::enqueue(pcmOut.data(), tailSamples, *stopToken, seekPending);
           queuedAudio = true;
         }
+        if (seekPending()) continue;
         completed = true;
       } else if (!stopToken->load()) {
         playbackError = "The audio stream was interrupted.";
@@ -506,7 +641,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
     if (pkt->stream_index == streamIdx) {
       if (avcodec_send_packet(codecCtx, pkt) == 0) {
         while (avcodec_receive_frame(codecCtx, frame) == 0) {
-          if (stopToken->load()) break;
+          if (stopToken->load() || seekPending()) break;
 
           auto* outPtr = reinterpret_cast<uint8_t*>(pcmOut.data());
           const uint8_t** inData = frame->extended_data
@@ -518,7 +653,9 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
                                        inData,
                                        frame->nb_samples);
           if (outSamples > 0) {
-            if (!native::pcm::enqueue(pcmOut.data(), outSamples, *stopToken)) {
+            if (!native::pcm::enqueue(pcmOut.data(), outSamples, *stopToken, seekPending)) {
+              // M-14: Check pending seek BEFORE treating enqueue() abort as closed audio output!
+              if (seekPending()) break;
               if (!stopToken->load()) playbackError = "HOME audio output closed.";
               break;
             }

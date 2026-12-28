@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1244,9 +1245,10 @@ inline std::vector<uint8_t> synthWiiMinimal(ProceduralSound sound, int sr) {
 }
 
 // Fast phasor-recurrence warm Rhodes/bell chord voice with exact circular wrap-around
-inline void addAmbientChordVoice(StereoBuffer& buf, double startSec, double freqHz,
+inline bool addAmbientChordVoice(StereoBuffer& buf, double startSec, double freqHz,
                                  double amp, double attackSec, double sustainSec,
-                                 double releaseSec, double pan, double detuneR) {
+                                 double releaseSec, double pan, double detuneR,
+                                 const std::atomic<bool>* cancel = nullptr) {
     const double sr = static_cast<double>(buf.sr);
     const double invSr = 1.0 / sr;
     const size_t startIdx = static_cast<size_t>(std::llround(startSec * sr));
@@ -1307,8 +1309,9 @@ inline void addAmbientChordVoice(StereoBuffer& buf, double startSec, double freq
         h2Env *= h2Decay;
         h3Env *= h3Decay;
 
-        // Re-normalize phasors every 1024 samples to prevent drift
+        // Re-normalize phasors & check cancel every 1024 samples
         if ((i & 1023u) == 1023u) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) return false;
             auto renorm = [](double& re, double& im) {
                 const double inv = 1.0 / std::sqrt(re * re + im * im);
                 re *= inv; im *= inv;
@@ -1318,6 +1321,7 @@ inline void addAmbientChordVoice(StereoBuffer& buf, double startSec, double freq
             renorm(r3L, i3L); renorm(r3R, i3R);
         }
     }
+    return true;
 }
 
 } // namespace detail::sfx
@@ -1345,9 +1349,11 @@ inline std::vector<uint8_t> synthesizeSfxWav(SfxPack pack, ProceduralSound sound
 // - Daytime (nightVoicing == false): Sunny Plaza Fmaj9 -> Em7/G6 -> Am9 -> Cmaj9 + celesta droplets
 // - Nighttime (nightVoicing == true): Starlight Lounge Dm9 -> Bbmaj9 -> Gm9 -> A7sus4 + soft bell droplets
 // Uses circular wrap-around rendering + exact integer-cycle LFO + 2-pass filter priming for ZERO seam click.
-inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int sampleRate = 24000) {
+inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int sampleRate,
+                                                        const std::atomic<bool>& cancel) {
     using namespace detail::sfx;
 
+    if (cancel.load(std::memory_order_relaxed)) return {};
     const int sr = clampi(sampleRate, 11025, 48000);
     constexpr double kLoopSec = 16.0;
     StereoBuffer buf(sr, kLoopSec);
@@ -1375,16 +1381,20 @@ inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int s
     for (int bar = 0; bar < 4; ++bar) {
         const double barStart = bar * 4.0;
         for (int v = 0; v < 5; ++v) {
-            addAmbientChordVoice(
-                buf,
-                barStart + v * 0.06,               // Gentle rolled electric-piano stagger
-                chords[bar][v],
-                voiceAmps[v],
-                nightVoicing ? 0.72 : 0.55,        // Soft cushiony attack
-                2.55,                              // Lush sustain across bar
-                2.10,                              // Overlaps warmly into next bar (wraps at 16s!)
-                voicePans[v],
-                voiceDet[v]);
+            if (cancel.load(std::memory_order_relaxed)) return {};
+            if (!addAmbientChordVoice(
+                    buf,
+                    barStart + v * 0.06,               // Gentle rolled electric-piano stagger
+                    chords[bar][v],
+                    voiceAmps[v],
+                    nightVoicing ? 0.72 : 0.55,        // Soft cushiony attack
+                    2.55,                              // Lush sustain across bar
+                    2.10,                              // Overlaps warmly into next bar (wraps at 16s!)
+                    voicePans[v],
+                    voiceDet[v],
+                    &cancel)) {
+                return {};
+            }
         }
     }
 
@@ -1414,6 +1424,7 @@ inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int s
     const Droplet* drops = nightVoicing ? nightDrops : dayDrops;
     const PartialSpec dropSpec = nightVoicing ? wiiBellPartials() : glassPartials();
     for (int i = 0; i < 8; ++i) {
+        if (cancel.load(std::memory_order_relaxed)) return {};
         NoteParams n;
         n.startSec  = drops[i].t;
         n.fStart    = drops[i].hz;
@@ -1427,6 +1438,8 @@ inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int s
         n.spec      = dropSpec;
         addNote(buf, n, /*wrap=*/true);
     }
+
+    if (cancel.load(std::memory_order_relaxed)) return {};
 
     // Exact integer-cycle quadrature stereo tremolo (seamless LFO phase at i=0 and i=N)
     const double lfoCycles = nightVoicing ? 4.0 : 5.0; // 0.25 Hz night / 0.3125 Hz day
@@ -1481,6 +1494,7 @@ inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int s
             lfoRe = nRe;
             lfoIm = nIm;
             if ((i & 4095u) == 4095u) {
+                if (cancel.load(std::memory_order_relaxed)) return {};
                 const double inv = 1.0 / std::sqrt(lfoRe * lfoRe + lfoIm * lfoIm);
                 lfoRe *= inv; lfoIm *= inv;
             }
@@ -1488,6 +1502,11 @@ inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int s
     }
 
     return wav;
+}
+
+inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int sampleRate = 24000) {
+    static const std::atomic<bool> kNeverCancel{false};
+    return synthesizeCozyAmbientBgmWav(nightVoicing, sampleRate, kNeverCancel);
 }
 
 } // namespace chrysalis

@@ -1,6 +1,8 @@
 #include "services/HbUpdaterService.hpp"
 #include "core/ClockWrap.hpp"
+#include "core/DisplayFit.hpp"
 #include "core/WorkerAffinity.hpp"
+#include "discord_stack/core/BackgroundThread.hpp"
 #include "switchu/tls_roots.hpp"
 #include "third_party/yyjson.h"
 
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +31,7 @@ namespace {
 
 constexpr size_t kMaxRepoJsonBytes = 12u * 1024u * 1024u; // 12 MiB ceiling for repo.json
 constexpr size_t kMaxZipBytes      = 128u * 1024u * 1024u;
+constexpr int    kShutdownBudgetMs = 300;
 
 std::string toLowerAscii(std::string s) {
     for (char& c : s) {
@@ -85,6 +89,22 @@ bool startsWithCI(const std::string& s, const char* prefix) {
     return true;
 }
 
+// Strict pkgName sanitization against path traversal & illegal FAT32 characters (H-20).
+bool isSafePkgName(const std::string& s) {
+    if (s.empty() || s.size() > 96) return false;
+    if (s == "." || s == "..") return false;
+    if (s.find("..") != std::string::npos) return false;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7F) return false;
+        if (c == '/' || c == '\\' || c == ':' ||
+            c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
+            return false;
+        }
+    }
+    if (s.back() == '.' || s.back() == ' ') return false;
+    return true;
+}
+
 bool isSafeZipRelPath(const std::string& raw, std::string& outNorm) {
     outNorm.clear();
     if (raw.empty() || raw.size() > 240) return false;
@@ -136,13 +156,23 @@ bool isSafeExtractDestination(const std::string& rel) {
     return startsWithCI(low, "switch/") || startsWithCI(low, "config/");
 }
 
+bool isValidRepoCatalogJson(const std::string& rawJson) {
+    if (rawJson.size() < 16) return false;
+    yyjson_doc* doc = yyjson_read(rawJson.data(), rawJson.size(), 0);
+    if (!doc) return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* pkgs = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "packages") : nullptr;
+    const bool ok = (pkgs != nullptr && yyjson_is_arr(pkgs));
+    yyjson_doc_free(doc);
+    return ok;
+}
+
 bool parseNumericParts(const std::string& raw, std::vector<int>& outNums) {
     outNums.clear();
     const std::string s = stripLeadingV(raw);
     if (s.empty()) return false;
 
     size_t i = 0;
-    // Skip leading non-digit noise only if immediate prefix is digits
     if (!std::isdigit(static_cast<unsigned char>(s[0]))) return false;
 
     while (i < s.size() && outNums.size() < 6) {
@@ -204,13 +234,15 @@ bool readInstalledNro(const std::string& path, InstalledNroInfo& out) {
                 std::fread(&nacp, 1, sizeof(nacp), f) == sizeof(nacp)) {
                 NacpLanguageEntry* lang = nullptr;
                 if (R_SUCCEEDED(nacpGetLanguageEntry(&nacp, &lang)) && lang) {
-                    if (lang->name[0] != '\0') out.nacpTitle = lang->name;
-                    if (lang->author[0] != '\0') out.nacpAuthor = lang->author;
+                    // Bounded strnlen prevents stack over-read on non-NUL-terminated NACP structs (L-03).
+                    const size_t nameLen = ::strnlen(lang->name, sizeof(lang->name));
+                    const size_t authLen = ::strnlen(lang->author, sizeof(lang->author));
+                    if (nameLen > 0) out.nacpTitle.assign(lang->name, nameLen);
+                    if (authLen > 0) out.nacpAuthor.assign(lang->author, authLen);
                 }
                 if (nacp.display_version[0] != '\0') {
-                    char vbuf[sizeof(nacp.display_version) + 1]{};
-                    std::memcpy(vbuf, nacp.display_version, sizeof(nacp.display_version));
-                    out.nacpVersion = trimAscii(vbuf);
+                    const size_t vlen = ::strnlen(nacp.display_version, sizeof(nacp.display_version));
+                    out.nacpVersion = trimAscii(std::string(nacp.display_version, vlen));
                 }
             }
         }
@@ -220,7 +252,8 @@ bool readInstalledNro(const std::string& path, InstalledNroInfo& out) {
     return true;
 }
 
-std::vector<InstalledNroInfo> scanInstalledNros() {
+std::vector<InstalledNroInfo> scanInstalledNros(const std::atomic<bool>& stop,
+                                                const std::atomic<bool>& cancel) {
     std::vector<InstalledNroInfo> list;
     std::error_code ec;
     const fs::path switchRoot("sdmc:/switch");
@@ -234,24 +267,37 @@ std::vector<InstalledNroInfo> scanInstalledNros() {
         }
     };
 
-    for (const auto& ent : fs::directory_iterator(switchRoot, fs::directory_options::skip_permission_denied, ec)) {
-        if (ec) break;
+    fs::directory_iterator it(switchRoot, fs::directory_options::skip_permission_denied, ec);
+    const fs::directory_iterator end;
+    while (!ec && it != end && !stop.load(std::memory_order_acquire) && !cancel.load(std::memory_order_acquire)) {
+        const auto& ent = *it;
         std::error_code iec;
         const std::string name = ent.path().filename().string();
-        if (name.empty() || name[0] == '.') continue;
-        if (ent.is_regular_file(iec) && !iec) {
-            tryAddNro(ent.path());
-        } else if (ent.is_directory(iec) && !iec) {
-            const std::string low = toLowerAscii(name);
-            if (low == ".get") continue;
-            for (const auto& sub : fs::directory_iterator(ent.path(), fs::directory_options::skip_permission_denied, iec)) {
-                if (iec) break;
-                std::error_code sec;
-                if (sub.is_regular_file(sec) && !sec) {
-                    tryAddNro(sub.path());
+        if (!name.empty() && name[0] != '.') {
+            if (ent.is_regular_file(iec) && !iec) {
+                tryAddNro(ent.path());
+            } else {
+                iec.clear();
+                if (ent.is_directory(iec) && !iec) {
+                    const std::string low = toLowerAscii(name);
+                    if (low != ".get") {
+                        std::error_code subEc;
+                        fs::directory_iterator subIt(ent.path(), fs::directory_options::skip_permission_denied, subEc);
+                        while (!subEc && subIt != end &&
+                               !stop.load(std::memory_order_acquire) && !cancel.load(std::memory_order_acquire)) {
+                            std::error_code sec;
+                            if (subIt->is_regular_file(sec) && !sec) {
+                                tryAddNro(subIt->path());
+                            }
+                            subEc.clear();
+                            subIt.increment(subEc);
+                        }
+                    }
                 }
             }
         }
+        ec.clear();
+        it.increment(ec);
     }
     return list;
 }
@@ -261,35 +307,44 @@ struct GetPkgRecord {
     std::string binaryRelLower;
 };
 
-std::unordered_map<std::string, GetPkgRecord> scanAppstoreGetRecords() {
+std::unordered_map<std::string, GetPkgRecord> scanAppstoreGetRecords(const std::atomic<bool>& stop,
+                                                                     const std::atomic<bool>& cancel) {
     std::unordered_map<std::string, GetPkgRecord> records;
     std::error_code ec;
     const fs::path pkgRoot("sdmc:/switch/appstore/.get/packages");
     if (!fs::is_directory(pkgRoot, ec) || ec) return records;
 
-    for (const auto& ent : fs::directory_iterator(pkgRoot, fs::directory_options::skip_permission_denied, ec)) {
-        if (ec) break;
+    fs::directory_iterator it(pkgRoot, fs::directory_options::skip_permission_denied, ec);
+    const fs::directory_iterator end;
+    while (!ec && it != end && !stop.load(std::memory_order_acquire) && !cancel.load(std::memory_order_acquire)) {
+        const auto& ent = *it;
         std::error_code iec;
-        if (!ent.is_directory(iec) || iec) continue;
-        const std::string pkgSlug = ent.path().filename().string();
-        const fs::path infoPath = ent.path() / "info.json";
-        if (!fs::is_regular_file(infoPath, iec) || iec) continue;
-
-        std::ifstream in(infoPath);
-        if (!in.is_open()) continue;
-        try {
-            nlohmann::json j;
-            in >> j;
-            if (!j.is_object()) continue;
-            GetPkgRecord rec;
-            if (j.contains("version") && j["version"].is_string()) {
-                rec.version = trimAscii(j["version"].get<std::string>());
+        if (ent.is_directory(iec) && !iec) {
+            const std::string pkgSlug = ent.path().filename().string();
+            const fs::path infoPath = ent.path() / "info.json";
+            iec.clear();
+            if (fs::is_regular_file(infoPath, iec) && !iec) {
+                std::ifstream in(infoPath);
+                if (in.is_open()) {
+                    try {
+                        nlohmann::json j;
+                        in >> j;
+                        if (j.is_object()) {
+                            GetPkgRecord rec;
+                            if (j.contains("version") && j["version"].is_string()) {
+                                rec.version = trimAscii(j["version"].get<std::string>());
+                            }
+                            if (j.contains("binary") && j["binary"].is_string()) {
+                                rec.binaryRelLower = toLowerAscii(normalizeRelSdPath(j["binary"].get<std::string>()));
+                            }
+                            records[toLowerAscii(pkgSlug)] = std::move(rec);
+                        }
+                    } catch (...) {}
+                }
             }
-            if (j.contains("binary") && j["binary"].is_string()) {
-                rec.binaryRelLower = toLowerAscii(normalizeRelSdPath(j["binary"].get<std::string>()));
-            }
-            records[toLowerAscii(pkgSlug)] = std::move(rec);
-        } catch (...) {}
+        }
+        ec.clear();
+        it.increment(ec);
     }
     return records;
 }
@@ -317,10 +372,13 @@ bool readFileString(const std::string& path, std::string& out, size_t maxBytes) 
     }
 }
 
-bool writeFileAtomicBytes(const std::string& path, const void* data, size_t len) {
+bool writeFileAtomicBytes(const std::string& path, const void* data, size_t len,
+                          const char* commitReason = nullptr) {
     std::error_code ec;
     fs::create_directories(fs::path(path).parent_path(), ec);
     const std::string tmp = path + ".tmp";
+    const std::string bak = path + ".bak";
+
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
     const bool writeOk = (len == 0) || (std::fwrite(data, 1, len, f) == len);
@@ -330,12 +388,49 @@ bool writeFileAtomicBytes(const std::string& path, const void* data, size_t len)
         fs::remove(tmp, ec);
         return false;
     }
-    fs::remove(path, ec);
+
+    ec.clear();
+    const bool hadExisting = fs::is_regular_file(path, ec) && !ec;
+    if (hadExisting) {
+        ec.clear();
+        fs::remove(bak, ec);
+        ec.clear();
+        fs::rename(path, bak, ec);
+        if (ec) {
+            std::error_code rmEc;
+            fs::remove(tmp, rmEc);
+            return false;
+        }
+    }
+
     ec.clear();
     fs::rename(tmp, path, ec);
     if (ec) {
-        fs::remove(tmp, ec);
+        std::error_code rmEc;
+        fs::remove(tmp, rmEc);
+        if (hadExisting) {
+            std::error_code rbEc;
+            fs::rename(bak, path, rbEc);
+        }
         return false;
+    }
+
+    if (commitReason != nullptr) {
+        if (!switchu::commitSdCard(commitReason)) {
+            std::error_code rbEc;
+            fs::remove(path, rbEc);
+            if (hadExisting) {
+                rbEc.clear();
+                fs::rename(bak, path, rbEc);
+            }
+            switchu::commitSdCard("hb_atomic_rollback");
+            return false;
+        }
+    }
+
+    if (hadExisting) {
+        ec.clear();
+        fs::remove(bak, ec);
     }
     return true;
 }
@@ -426,7 +521,7 @@ int curlXferCb(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, 
         if (whole != p->lastWholePct) {
             p->lastWholePct = whole;
             p->progress->store(pct, std::memory_order_relaxed);
-            if (p->revision) p->revision->fetch_add(1, std::memory_order_relaxed);
+            if (p->revision) p->revision->fetch_add(1, std::memory_order_release);
         }
     }
     return 0;
@@ -486,149 +581,212 @@ int HbUpdaterService::compareVersions(const std::string& a, const std::string& b
 
 void HbUpdaterService::initialize() {
     shutdown();
-    m_stop.store(false);
-    m_cancel.store(false);
-    m_busy.store(false);
-    m_progress.store(0.f);
-    m_worker = std::thread([this]() {
-        while (!m_stop.load()) {
+    m_state = std::make_shared<State>();
+    auto st = m_state;
+    m_worker = std::thread([st]() {
+        while (!st->stop.load(std::memory_order_acquire)) {
             try {
-                workerLoop();
+                workerLoop(st);
                 break;
             } catch (...) {
-                m_busy.store(false);
+                st->busy.store(false, std::memory_order_release);
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
+        st->busy.store(false, std::memory_order_release);
+        st->done.store(true, std::memory_order_release);
     });
 }
 
 void HbUpdaterService::requestStop() {
-    m_stop.store(true);
-    m_cancel.store(true);
-    m_cv.notify_all();
+    auto st = m_state;
+    if (!st) return;
+    // Lock CV mutex around stop/cancel flag mutations to prevent lost wakeups (C-05).
+    {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->stop.store(true, std::memory_order_release);
+        st->cancel.store(true, std::memory_order_release);
+        st->jobs.clear();
+    }
+    st->cv.notify_all();
 }
 
 void HbUpdaterService::shutdown() {
+    auto st = m_state;
     requestStop();
-    if (m_worker.joinable()) m_worker.join();
-    m_busy.store(false);
+    if (!m_worker.joinable()) {
+        if (st) st->busy.store(false, std::memory_order_release);
+        return;
+    }
+
+    // Never abandon while Pass 3 SD promotion/commit is active!
+    if (st && st->inCriticalSdCommit.load(std::memory_order_acquire)) {
+        m_worker.join();
+        st->busy.store(false, std::memory_order_release);
+        return;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kShutdownBudgetMs);
+    while (st && !st->done.load(std::memory_order_acquire)) {
+        if (st->inCriticalSdCommit.load(std::memory_order_acquire)) {
+            m_worker.join();
+            st->busy.store(false, std::memory_order_release);
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    if (!st || st->done.load(std::memory_order_acquire) ||
+        st->inCriticalSdCommit.load(std::memory_order_acquire)) {
+        m_worker.join();
+    } else {
+        // Stuck in libcurl synchronous DNS; worker holds its own shared_ptr<State> (C-05).
+        chrysalis::display::setLingeringNetworkThreads(true);
+        abandonThread(m_worker);
+    }
+    if (st) st->busy.store(false, std::memory_order_release);
 }
 
 void HbUpdaterService::checkForUpdates(bool forceRefresh) {
     if (!m_worker.joinable()) initialize();
-    m_cancel.store(false);
+    auto st = m_state;
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_jobs.push_back({Job::Kind::Check, forceRefresh, {}});
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->cancel.store(false, std::memory_order_release);
+        st->jobs.push_back({Job::Kind::Check, forceRefresh, {}});
     }
-    m_cv.notify_one();
+    st->cv.notify_one();
 }
 
 void HbUpdaterService::updatePackage(const std::string& pkgName) {
-    if (pkgName.empty()) return;
+    if (!isSafePkgName(pkgName)) return;
     if (!m_worker.joinable()) initialize();
-    m_cancel.store(false);
+    auto st = m_state;
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_jobs.push_back({Job::Kind::UpdateOne, false, pkgName});
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->cancel.store(false, std::memory_order_release);
+        st->jobs.push_back({Job::Kind::UpdateOne, false, pkgName});
     }
-    m_cv.notify_one();
+    st->cv.notify_one();
 }
 
 void HbUpdaterService::updateAll() {
     if (!m_worker.joinable()) initialize();
-    m_cancel.store(false);
+    auto st = m_state;
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_jobs.push_back({Job::Kind::UpdateAll, false, {}});
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->cancel.store(false, std::memory_order_release);
+        st->jobs.push_back({Job::Kind::UpdateAll, false, {}});
     }
-    m_cv.notify_one();
+    st->cv.notify_one();
 }
 
 void HbUpdaterService::cancel() {
-    m_cancel.store(true);
-    std::lock_guard<std::mutex> lk(m_mutex);
-    m_jobs.clear();
+    auto st = m_state;
+    if (!st) return;
+    {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->cancel.store(true, std::memory_order_release);
+        st->jobs.clear();
+    }
+    st->cv.notify_all();
 }
 
 int HbUpdaterService::availableUpdateCount() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
+    auto st = m_state;
+    if (!st) return 0;
+    std::lock_guard<std::mutex> lk(st->mutex);
     int n = 0;
-    for (const auto& p : m_packages) {
+    for (const auto& p : st->packages) {
         if (p.updateAvailable && !p.isProtected) ++n;
     }
     return n;
 }
 
 std::vector<HbPackageInfo> HbUpdaterService::packages() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_packages;
+    auto st = m_state;
+    if (!st) return {};
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->packages;
 }
 
 std::string HbUpdaterService::statusText() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_statusText;
+    auto st = m_state;
+    if (!st) return {};
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->statusText;
 }
 
 std::string HbUpdaterService::lastError() const {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_lastError;
+    auto st = m_state;
+    if (!st) return {};
+    std::lock_guard<std::mutex> lk(st->mutex);
+    return st->lastError;
 }
 
-void HbUpdaterService::setProgress(float pct, const std::string& status) {
-    m_progress.store(std::clamp(pct, 0.f, 100.f), std::memory_order_relaxed);
+void HbUpdaterService::setProgress(const std::shared_ptr<State>& st, float pct, const std::string& status) {
+    st->progress.store(std::clamp(pct, 0.f, 100.f), std::memory_order_relaxed);
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_statusText = status;
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->statusText = status;
     }
-    m_revision.fetch_add(1, std::memory_order_relaxed);
+    st->revision.fetch_add(1, std::memory_order_release);
 }
 
-void HbUpdaterService::setError(const std::string& err) {
+void HbUpdaterService::setError(const std::shared_ptr<State>& st, const std::string& err) {
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_lastError = err;
-        if (!err.empty()) m_statusText = err;
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->lastError = err;
+        if (!err.empty()) st->statusText = err;
     }
-    m_revision.fetch_add(1, std::memory_order_relaxed);
+    st->revision.fetch_add(1, std::memory_order_release);
 }
 
-void HbUpdaterService::workerLoop() {
+void HbUpdaterService::workerLoop(std::shared_ptr<State> st) {
     moveToWorkerCores();
 
-    while (!m_stop.load()) {
+    // Reuse a single worker-owned CURL* handle across requests (C-05).
+    CURL* curl = curl_easy_init();
+    struct CurlGuard {
+        CURL*& h;
+        ~CurlGuard() { if (h) { curl_easy_cleanup(h); h = nullptr; } }
+    } curlGuard{curl};
+
+    while (!st->stop.load(std::memory_order_acquire)) {
         Job job;
         {
-            std::unique_lock<std::mutex> lk(m_mutex);
-            m_cv.wait(lk, [&] { return m_stop.load() || !m_jobs.empty(); });
-            if (m_stop.load()) break;
-            job = std::move(m_jobs.front());
-            m_jobs.pop_front();
+            std::unique_lock<std::mutex> lk(st->mutex);
+            st->cv.wait(lk, [&st] { return st->stop.load(std::memory_order_acquire) || !st->jobs.empty(); });
+            if (st->stop.load(std::memory_order_acquire)) break;
+            job = std::move(st->jobs.front());
+            st->jobs.pop_front();
+            // Clear cancel INSIDE m_mutex so a concurrent UI cancel() can never be overwritten (C-05).
+            st->cancel.store(false, std::memory_order_release);
+            st->busy.store(true, std::memory_order_release);
         }
 
-        m_cancel.store(false);
-        m_busy.store(true, std::memory_order_relaxed);
-        setError("");
+        setError(st, "");
 
         switch (job.kind) {
             case Job::Kind::Check:
-                runCheck(job.forceRefresh);
+                runCheck(st, curl, job.forceRefresh);
                 break;
             case Job::Kind::UpdateOne:
-                runUpdateSingle(job.pkgName, 0.f, 100.f);
+                runUpdateSingle(st, curl, job.pkgName, 0.f, 100.f);
                 break;
             case Job::Kind::UpdateAll:
-                runUpdateAll();
+                runUpdateAll(st, curl);
                 break;
         }
 
-        m_busy.store(false, std::memory_order_relaxed);
-        m_revision.fetch_add(1, std::memory_order_relaxed);
+        st->busy.store(false, std::memory_order_release);
+        st->revision.fetch_add(1, std::memory_order_release);
     }
 }
 
-bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, std::string& outErr) {
+bool HbUpdaterService::fetchRepoJson(const std::shared_ptr<State>& st, void* curlHandle,
+                                     bool forceRefresh, std::string& outJson, std::string& outErr) {
     outJson.clear();
     outErr.clear();
 
@@ -643,31 +801,42 @@ bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, st
                 cachedUtc = 0;
             }
             if (cachedUtc > 0 && nowUtc >= cachedUtc && (nowUtc - cachedUtc) < kCacheTtlSec) {
-                if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) && !outJson.empty()) {
-                    setProgress(40.f, "Loaded HB App Store catalog from cache");
+                if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) &&
+                    isValidRepoCatalogJson(outJson)) {
+                    setProgress(st, 40.f, "Loaded HB App Store catalog from cache");
                     return true;
                 }
+                outJson.clear();
             }
         }
     }
 
     auto tryUrl = [&](const char* url) -> bool {
-        if (m_stop.load() || m_cancel.load()) return false;
+        if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) return false;
         outJson.clear();
-        CURL* curl = curl_easy_init();
+        CURL* curl = static_cast<CURL*>(curlHandle);
+        bool ownedHere = false;
         if (!curl) {
-            outErr = "HTTP client initialization failed.";
-            return false;
+            curl = curl_easy_init();
+            if (!curl) {
+                outErr = "HTTP client initialization failed.";
+                return false;
+            }
+            ownedHere = true;
+        } else {
+            curl_easy_reset(curl);
         }
 
-        CurlCancelProg prog{&m_stop, &m_cancel, &m_progress, &m_revision, 5.f, 45.f, -1};
+        CurlCancelProg prog{&st->stop, &st->cancel, &st->progress, &st->revision, 5.f, 45.f, -1};
         curl_easy_setopt(curl, CURLOPT_URL, url);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChrysalisNX/2.0");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChrysalisNX/2.2");
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStringCb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outJson);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
         curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
@@ -679,12 +848,12 @@ bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, st
 
         CURLcode rc = switchu::tls::perform(
             curl, url, switchu::tls::kHomeCerts, [&]() { outJson.clear(); },
-            [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
+            [&st]() { return st->stop.load(std::memory_order_relaxed) || st->cancel.load(std::memory_order_relaxed); });
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-        curl_easy_cleanup(curl);
+        if (ownedHere) curl_easy_cleanup(curl);
 
-        if (m_stop.load() || m_cancel.load()) {
+        if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
             outErr = "Cancelled.";
             return false;
         }
@@ -698,12 +867,18 @@ bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, st
             outErr = "HB App Store returned HTTP " + std::to_string(code) + ".";
             return false;
         }
+        // M-06: Validate JSON schema ("packages" array) BEFORE trusting or caching the 6h response!
+        if (!isValidRepoCatalogJson(outJson)) {
+            outJson.clear();
+            outErr = "Invalid HB App Store catalog response.";
+            return false;
+        }
         return true;
     };
 
-    setProgress(5.f, "Fetching HB App Store catalog...");
+    setProgress(st, 5.f, "Fetching HB App Store catalog...");
     bool ok = tryUrl(kRepoUrl);
-    if (!ok && !m_stop.load() && !m_cancel.load()) {
+    if (!ok && !st->stop.load(std::memory_order_acquire) && !st->cancel.load(std::memory_order_acquire)) {
         ok = tryUrl(kRepoMirrorUrl);
     }
 
@@ -716,37 +891,38 @@ bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, st
         return true;
     }
 
-    // Fallback to stale disk cache if offline
-    if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) && !outJson.empty()) {
+    // Fallback to stale disk cache if offline (validated before use)
+    if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) && isValidRepoCatalogJson(outJson)) {
         outErr.clear();
-        setProgress(45.f, "Using cached HB App Store catalog (offline)");
+        setProgress(st, 45.f, "Using cached HB App Store catalog (offline)");
         return true;
     }
+    outJson.clear();
     return false;
 }
 
-void HbUpdaterService::runCheck(bool forceRefresh) {
-    setProgress(2.f, "Scanning installed homebrew...");
-    const auto installed = scanInstalledNros();
-    const auto getRecords = scanAppstoreGetRecords();
+void HbUpdaterService::runCheck(const std::shared_ptr<State>& st, void* curlHandle, bool forceRefresh) {
+    setProgress(st, 2.f, "Scanning installed homebrew...");
+    const auto installed = scanInstalledNros(st->stop, st->cancel);
+    const auto getRecords = scanAppstoreGetRecords(st->stop, st->cancel);
 
-    if (m_stop.load() || m_cancel.load()) {
-        setProgress(0.f, "Cancelled");
+    if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
+        setProgress(st, 0.f, "Cancelled");
         return;
     }
 
     std::string rawJson, err;
-    if (!fetchRepoJson(forceRefresh, rawJson, err)) {
-        setError(err.empty() ? "Could not fetch HB App Store catalog." : err);
+    if (!fetchRepoJson(st, curlHandle, forceRefresh, rawJson, err)) {
+        setError(st, err.empty() ? "Could not fetch HB App Store catalog." : err);
         return;
     }
 
-    if (m_stop.load() || m_cancel.load()) {
-        setProgress(0.f, "Cancelled");
+    if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
+        setProgress(st, 0.f, "Cancelled");
         return;
     }
 
-    setProgress(60.f, "Matching installed apps...");
+    setProgress(st, 60.f, "Matching installed apps...");
 
     // Build fast lookup tables for installed NROs
     std::unordered_map<std::string, size_t> byRelPath;
@@ -758,7 +934,7 @@ void HbUpdaterService::runCheck(bool forceRefresh) {
 
     yyjson_doc* doc = yyjson_read(rawJson.data(), rawJson.size(), 0);
     if (!doc) {
-        setError("Failed to parse HB App Store catalog.");
+        setError(st, "Failed to parse HB App Store catalog.");
         return;
     }
 
@@ -771,20 +947,17 @@ void HbUpdaterService::runCheck(bool forceRefresh) {
         size_t idx = 0, max = 0;
         yyjson_val* item = nullptr;
         yyjson_arr_foreach(pkgs, idx, max, item) {
-            if (m_stop.load() || m_cancel.load()) break;
+            if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) break;
             if (!yyjson_is_obj(item)) continue;
 
+            // H-20: Reject unsafe/traversal pkgName at JSON parse time!
             const std::string pkgName = trimAscii(yyStr(item, "name"));
-            if (pkgName.empty()) continue;
+            if (!isSafePkgName(pkgName)) continue;
 
             const std::string binRel = normalizeRelSdPath(yyStr(item, "binary"));
             const std::string binRelLow = toLowerAscii(binRel);
             const std::string pkgLow = toLowerAscii(pkgName);
 
-            // Match strategy:
-            // 1) Exact relative binary path match
-            // 2) .get/packages/<pkg>/info.json binary match
-            // 3) Filename + NACP title (or unambiguous stem) fallback
             int foundIdx = -1;
             if (!binRelLow.empty()) {
                 auto it = byRelPath.find(binRelLow);
@@ -843,7 +1016,6 @@ void HbUpdaterService::runCheck(bool forceRefresh) {
             info.filesizeKb = yyU64(item, "filesize");
             info.isProtected = isProtectedApp(info.pkgName, info.installedPath);
 
-            // Prefer .get/packages/<pkg>/info.json version when present, falling back to NACP display_version
             const std::string getVer = getRec ? getRec->version : std::string{};
             info.installedVersion = !getVer.empty() ? getVer : nro.nacpVersion;
 
@@ -863,7 +1035,6 @@ void HbUpdaterService::runCheck(bool forceRefresh) {
                     } else if (cmp > 0) {
                         info.updateAvailable = false; // Anti-downgrade guard
                     } else {
-                        // Incomparable or equal numeric prefix: only flag update when .get version explicitly differs
                         info.updateAvailable = (!normGet.empty() && normGet != normRem);
                     }
                 }
@@ -874,6 +1045,12 @@ void HbUpdaterService::runCheck(bool forceRefresh) {
     }
 
     yyjson_doc_free(doc);
+
+    // M-06: On cancel/stop, bail out WITHOUT publishing a partial list or setting hasChecked!
+    if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
+        setProgress(st, 0.f, "Cancelled");
+        return;
+    }
 
     std::sort(matched.begin(), matched.end(), [](const HbPackageInfo& a, const HbPackageInfo& b) {
         const bool aUpd = a.updateAvailable && !a.isProtected;
@@ -889,25 +1066,30 @@ void HbUpdaterService::runCheck(bool forceRefresh) {
     }
 
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_packages = std::move(matched);
+        std::lock_guard<std::mutex> lk(st->mutex);
+        st->packages = std::move(matched);
     }
-    m_hasChecked.store(true, std::memory_order_relaxed);
+    st->hasChecked.store(true, std::memory_order_release);
 
     const std::string doneMsg = (updCount > 0)
         ? (std::to_string(updCount) + (updCount == 1 ? " homebrew update available" : " homebrew updates available"))
         : "All matched homebrew apps are up to date";
-    setProgress(100.f, doneMsg);
+    setProgress(st, 100.f, doneMsg);
 }
 
-bool HbUpdaterService::downloadZip(const std::string& pkgName, const std::string& dstPath,
+bool HbUpdaterService::downloadZip(const std::shared_ptr<State>& st, void* curlHandle,
+                                   const std::string& pkgName, const std::string& dstPath,
                                    float progStart, float progSpan, std::string& outErr) {
     outErr.clear();
+    if (!isSafePkgName(pkgName)) {
+        outErr = "Invalid package name.";
+        return false;
+    }
 
-    // Check SD free space (>= 32 MiB headroom)
-    struct statvfs st{};
-    if (statvfs("sdmc:/", &st) == 0) {
-        const uint64_t freeBytes = static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_frsize);
+    // Check SD free space (>= 32 MiB headroom before download; exact uncompressed size checked before extract)
+    struct statvfs vfs{};
+    if (statvfs("sdmc:/", &vfs) == 0) {
+        const uint64_t freeBytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
         if (freeBytes < 32ULL * 1024ULL * 1024ULL) {
             outErr = "Not enough free space on microSD.";
             return false;
@@ -924,7 +1106,7 @@ bool HbUpdaterService::downloadZip(const std::string& pkgName, const std::string
     };
 
     for (const std::string& url : urls) {
-        if (m_stop.load() || m_cancel.load()) {
+        if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
             outErr = "Download cancelled.";
             return false;
         }
@@ -939,22 +1121,31 @@ bool HbUpdaterService::downloadZip(const std::string& pkgName, const std::string
         std::setvbuf(fp, ioBuf.data(), _IOFBF, ioBuf.size());
 
         FileDlCtx wctx{fp, 0, false};
-        CurlCancelProg pctx{&m_stop, &m_cancel, &m_progress, &m_revision, progStart, progSpan, -1};
+        CurlCancelProg pctx{&st->stop, &st->cancel, &st->progress, &st->revision, progStart, progSpan, -1};
 
-        CURL* curl = curl_easy_init();
+        CURL* curl = static_cast<CURL*>(curlHandle);
+        bool ownedHere = false;
         if (!curl) {
-            std::fclose(fp);
-            fs::remove(dstPath, ec);
-            outErr = "HTTP client init failed.";
-            return false;
+            curl = curl_easy_init();
+            if (!curl) {
+                std::fclose(fp);
+                fs::remove(dstPath, ec);
+                outErr = "HTTP client init failed.";
+                return false;
+            }
+            ownedHere = true;
+        } else {
+            curl_easy_reset(curl);
         }
 
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChrysalisNX/2.0");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChrysalisNX/2.2");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteFileCb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
         curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
@@ -976,15 +1167,15 @@ bool HbUpdaterService::downloadZip(const std::string& pkgName, const std::string
 
         CURLcode rc = switchu::tls::perform(
             curl, url, switchu::tls::kHomeCerts, resetFile,
-            [this]() { return m_stop.load(std::memory_order_relaxed) || m_cancel.load(std::memory_order_relaxed); });
+            [&st]() { return st->stop.load(std::memory_order_relaxed) || st->cancel.load(std::memory_order_relaxed); });
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-        curl_easy_cleanup(curl);
+        if (ownedHere) curl_easy_cleanup(curl);
 
         const bool flushOk = (std::fflush(fp) == 0);
         const bool closeOk = (std::fclose(fp) == 0);
 
-        if (m_stop.load() || m_cancel.load()) {
+        if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
             fs::remove(dstPath, ec);
             outErr = "Download cancelled.";
             return false;
@@ -1006,7 +1197,8 @@ bool HbUpdaterService::downloadZip(const std::string& pkgName, const std::string
     return false;
 }
 
-bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const HbPackageInfo& pkg,
+bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
+                                             const std::string& zipPath, const HbPackageInfo& pkg,
                                              float progStart, float progSpan, std::string& outErr) {
     outErr.clear();
     unzFile uf = unzOpen64(zipPath.c_str());
@@ -1026,9 +1218,11 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
         bool isNro = false;
     };
     std::vector<PlannedEntry> plan;
+    std::unordered_set<std::string> seenLowerRel;
     int nroCount = 0;
+    uint64_t totalUncompressed = 0;
 
-    // Pass 1: Strict safety validation before writing a single byte to SD.
+    // Pass 1: Strict safety validation, duplicate rejection, NRO0 magic & total uncompressed size (H-20).
     do {
         unz_file_info64 fi{};
         char nameBuf[512]{};
@@ -1052,10 +1246,15 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
             return false;
         }
 
+        if (!seenLowerRel.insert(toLowerAscii(norm)).second) {
+            unzClose(uf);
+            outErr = "Duplicate entry inside package ZIP.";
+            return false;
+        }
+
         const bool isNro = endsWithCI(norm, ".nro");
         if (isNro) {
             ++nroCount;
-            // Verify NRO0 magic at offset 0x10 inside the archive before touching SD!
             if (fi.uncompressed_size < sizeof(NroStart) + sizeof(NroHeader)) {
                 unzClose(uf);
                 outErr = "Invalid NRO payload (too small).";
@@ -1088,6 +1287,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
             }
         }
 
+        totalUncompressed += static_cast<uint64_t>(fi.uncompressed_size);
         plan.push_back({std::move(norm), isNro});
     } while (unzGoToNextFile(uf) == UNZ_OK);
 
@@ -1097,6 +1297,18 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
         return false;
     }
 
+    // H-20: Verify total uncompressed payload fits on microSD with headroom before staging!
+    struct statvfs vfs{};
+    if (statvfs("sdmc:/", &vfs) == 0) {
+        const uint64_t freeBytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+        const uint64_t needBytes = totalUncompressed + (16ULL * 1024ULL * 1024ULL);
+        if (freeBytes < needBytes) {
+            unzClose(uf);
+            outErr = "Not enough microSD space to extract package.";
+            return false;
+        }
+    }
+
     // If this is a single-NRO package and user has it installed at a custom /switch/... path,
     // update their actual installed .nro in-place rather than creating a duplicate!
     const bool singleNroInPlace = (plan.size() == 1 && plan[0].isNro &&
@@ -1104,7 +1316,18 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
                                    endsWithCI(pkg.installedPath, ".nro") &&
                                    !isProtectedApp(pkg.pkgName, pkg.installedPath));
 
-    // Pass 2: Atomic per-file extraction (.new -> verify CRC32 & NRO0 -> rename)
+    // Pass 2: Stage ALL files to .hbupd.tmp and verify EVERY CRC32 + NRO0 BEFORE touching any live file!
+    struct StagedFile {
+        std::string tmpPath;
+        std::string dstPath;
+        std::string bakPath;
+        bool hadOriginal = false;
+        bool backedUp = false;
+        bool promoted = false;
+    };
+    std::vector<StagedFile> staged;
+    staged.reserve(plan.size());
+
     if (unzGoToFirstFile(uf) != UNZ_OK) {
         unzClose(uf);
         outErr = "Failed to rewind ZIP archive.";
@@ -1113,18 +1336,18 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
 
     std::vector<uint8_t> buf(64 * 1024);
     size_t doneCount = 0;
-    bool allOk = true;
+    bool stageOk = true;
 
     do {
-        if (m_stop.load() || m_cancel.load()) {
-            allOk = false;
+        if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
+            stageOk = false;
             outErr = "Update cancelled.";
             break;
         }
         unz_file_info64 fi{};
         char nameBuf[512]{};
         if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
-            allOk = false;
+            stageOk = false;
             outErr = "ZIP entry read error.";
             break;
         }
@@ -1135,28 +1358,30 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
 
         const bool isNro = endsWithCI(norm, ".nro");
         const std::string dstPath = singleNroInPlace ? pkg.installedPath : ("sdmc:/" + norm);
-        const std::string newPath = dstPath + ".new";
+        const std::string tmpPath = dstPath + ".hbupd.tmp";
+        const std::string bakPath = dstPath + ".hbupd.bak";
 
         std::error_code ec;
         fs::create_directories(fs::path(dstPath).parent_path(), ec);
+        fs::remove(tmpPath, ec);
 
         if (unzOpenCurrentFile(uf) != UNZ_OK) {
-            allOk = false;
+            stageOk = false;
             outErr = "Failed to open ZIP entry.";
             break;
         }
 
-        FILE* out = std::fopen(newPath.c_str(), "wb");
+        FILE* out = std::fopen(tmpPath.c_str(), "wb");
         if (!out) {
             unzCloseCurrentFile(uf);
-            allOk = false;
-            outErr = "Failed to create .new staging file on SD.";
+            stageOk = false;
+            outErr = "Failed to create staging file on SD.";
             break;
         }
 
         bool fileOk = true;
         while (true) {
-            if (m_stop.load() || m_cancel.load()) {
+            if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
                 fileOk = false;
                 outErr = "Update cancelled.";
                 break;
@@ -1180,41 +1405,119 @@ bool HbUpdaterService::validateAndExtractZip(const std::string& zipPath, const H
         const int crcRes = unzCloseCurrentFile(uf);
 
         if (!fileOk || !flushOk || !closeOk || crcRes != UNZ_OK) {
-            fs::remove(newPath, ec);
-            allOk = false;
+            fs::remove(tmpPath, ec);
+            stageOk = false;
             if (outErr.empty()) {
                 outErr = (crcRes != UNZ_OK) ? "ZIP CRC32 verification failed." : "SD write failed.";
             }
             break;
         }
 
-        if (isNro && !verifyNroFileMagic(newPath)) {
-            fs::remove(newPath, ec);
-            allOk = false;
+        if (isNro && !verifyNroFileMagic(tmpPath)) {
+            fs::remove(tmpPath, ec);
+            stageOk = false;
             outErr = "Extracted NRO failed NRO0 verification.";
             break;
         }
 
-        fs::remove(dstPath, ec);
-        ec.clear();
-        fs::rename(newPath, dstPath, ec);
-        if (ec) {
-            fs::remove(newPath, ec);
-            allOk = false;
-            outErr = "Failed to replace " + fs::path(dstPath).filename().string();
-            break;
-        }
-
+        staged.push_back(StagedFile{tmpPath, dstPath, bakPath, false, false, false});
         ++doneCount;
         const float frac = static_cast<float>(doneCount) / static_cast<float>(std::max<size_t>(1, plan.size()));
-        setProgress(progStart + frac * progSpan, "Installing " + pkg.title + "...");
+        setProgress(st, progStart + frac * progSpan * 0.85f, "Staging " + pkg.title + "...");
     } while (unzGoToNextFile(uf) == UNZ_OK);
 
     unzClose(uf);
-    return allOk;
+
+    // If any file failed staging, CRC32, or cancel, delete ALL .hbupd.tmp; ZERO live files modified!
+    if (!stageOk || staged.size() != plan.size()) {
+        std::error_code ec;
+        for (const auto& sf : staged) {
+            fs::remove(sf.tmpPath, ec);
+            ec.clear();
+        }
+        if (outErr.empty()) outErr = "Incomplete package extraction.";
+        return false;
+    }
+
+    // Pass 3: Atomic .hbupd.bak backup + promote + checked commitSdCard() with FULL rollback (H-20).
+    struct CriticalGuard {
+        std::atomic<bool>& flag;
+        explicit CriticalGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+        ~CriticalGuard() { flag.store(false, std::memory_order_release); }
+    } critGuard(st->inCriticalSdCommit);
+
+    setProgress(st, progStart + progSpan * 0.90f, "Installing " + pkg.title + "...");
+
+    auto rollbackAll = [&]() {
+        for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
+            std::error_code rbEc;
+            fs::remove(it->tmpPath, rbEc);
+            rbEc.clear();
+            if (it->promoted) {
+                fs::remove(it->dstPath, rbEc);
+                rbEc.clear();
+            }
+            if (it->backedUp) {
+                fs::rename(it->bakPath, it->dstPath, rbEc);
+                rbEc.clear();
+            }
+        }
+        switchu::commitSdCard("hb_updater_rollback");
+    };
+
+    bool allPromoted = true;
+    for (auto& sf : staged) {
+        std::error_code ec;
+        sf.hadOriginal = fs::is_regular_file(sf.dstPath, ec) && !ec;
+        ec.clear();
+        if (sf.hadOriginal) {
+            fs::remove(sf.bakPath, ec);
+            ec.clear();
+            fs::rename(sf.dstPath, sf.bakPath, ec);
+            if (ec) {
+                allPromoted = false;
+                outErr = "Failed to back up " + fs::path(sf.dstPath).filename().string();
+                break;
+            }
+            sf.backedUp = true;
+        }
+
+        fs::rename(sf.tmpPath, sf.dstPath, ec);
+        if (ec) {
+            allPromoted = false;
+            outErr = "Failed to install " + fs::path(sf.dstPath).filename().string();
+            break;
+        }
+        sf.promoted = true;
+    }
+
+    if (!allPromoted) {
+        rollbackAll();
+        outErr += " (rolled back safely).";
+        return false;
+    }
+
+    writePackageInfoMarker(pkg);
+
+    // Commit live promoted files FIRST while .hbupd.bak backups still exist; roll back if commit fails!
+    if (!switchu::commitSdCard("hb_updater_install")) {
+        rollbackAll();
+        outErr = "microSD commit failed (rolled back safely).";
+        return false;
+    }
+
+    for (const auto& sf : staged) {
+        if (sf.backedUp) {
+            std::error_code ec;
+            fs::remove(sf.bakPath, ec);
+        }
+    }
+    switchu::commitSdCard("hb_updater_cleanup");
+    return true;
 }
 
-bool HbUpdaterService::writePackageInfoMarker(const HbPackageInfo& pkg) const {
+bool HbUpdaterService::writePackageInfoMarker(const HbPackageInfo& pkg) {
+    if (!isSafePkgName(pkg.pkgName)) return false;
     const fs::path pkgDir = fs::path("sdmc:/switch/appstore/.get/packages") / pkg.pkgName;
     const fs::path infoPath = pkgDir / "info.json";
 
@@ -1251,12 +1554,18 @@ bool HbUpdaterService::writePackageInfoMarker(const HbPackageInfo& pkg) const {
     return writeFileAtomicBytes(infoPath.string(), serialized.data(), serialized.size());
 }
 
-bool HbUpdaterService::runUpdateSingle(const std::string& pkgName, float progStart, float progSpan) {
+bool HbUpdaterService::runUpdateSingle(const std::shared_ptr<State>& st, void* curlHandle,
+                                       const std::string& pkgName, float progStart, float progSpan) {
+    if (!isSafePkgName(pkgName)) {
+        setError(st, "Invalid package name.");
+        return false;
+    }
+
     HbPackageInfo target;
     bool found = false;
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        for (const auto& p : m_packages) {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        for (const auto& p : st->packages) {
             if (p.pkgName == pkgName) {
                 target = p;
                 found = true;
@@ -1266,57 +1575,58 @@ bool HbUpdaterService::runUpdateSingle(const std::string& pkgName, float progSta
     }
 
     if (!found) {
-        setError("Homebrew package not found: " + pkgName);
+        setError(st, "Homebrew package not found: " + pkgName);
+        return false;
+    }
+    if (!isSafePkgName(target.pkgName)) {
+        setError(st, "Refused unsafe package name.");
         return false;
     }
     if (target.isProtected || isProtectedApp(target.pkgName, target.installedPath)) {
-        setError(target.title + " is a protected system app.");
+        setError(st, target.title + " is a protected system app.");
         return false;
     }
 
     const std::string zipPart = "sdmc:/switch/ChrysalisNX/cache/hb_upd_" + target.pkgName + ".zip.part";
     std::string err;
 
-    setProgress(progStart, "Downloading " + target.title + "...");
-    if (!downloadZip(target.pkgName, zipPart, progStart, progSpan * 0.70f, err)) {
+    setProgress(st, progStart, "Downloading " + target.title + "...");
+    if (!downloadZip(st, curlHandle, target.pkgName, zipPart, progStart, progSpan * 0.70f, err)) {
         {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            for (auto& p : m_packages) {
+            std::lock_guard<std::mutex> lk(st->mutex);
+            for (auto& p : st->packages) {
                 if (p.pkgName == target.pkgName) {
                     p.lastError = err;
                     break;
                 }
             }
         }
-        setError(err);
+        setError(st, err);
         return false;
     }
 
-    setProgress(progStart + progSpan * 0.72f, "Verifying " + target.title + "...");
-    const bool ok = validateAndExtractZip(zipPart, target, progStart + progSpan * 0.72f, progSpan * 0.25f, err);
+    setProgress(st, progStart + progSpan * 0.72f, "Verifying " + target.title + "...");
+    const bool ok = validateAndExtractZip(st, zipPart, target, progStart + progSpan * 0.72f, progSpan * 0.28f, err);
     std::error_code ec;
     fs::remove(zipPart, ec);
 
     if (!ok) {
         {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            for (auto& p : m_packages) {
+            std::lock_guard<std::mutex> lk(st->mutex);
+            for (auto& p : st->packages) {
                 if (p.pkgName == target.pkgName) {
                     p.lastError = err;
                     break;
                 }
             }
         }
-        setError(err);
+        setError(st, err);
         return false;
     }
 
-    writePackageInfoMarker(target);
-    switchu::commitSdCard("hb_updater_install");
-
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        for (auto& p : m_packages) {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        for (auto& p : st->packages) {
             if (p.pkgName == target.pkgName) {
                 p.installedVersion = p.remoteVersion;
                 p.updateAvailable = false;
@@ -1326,23 +1636,23 @@ bool HbUpdaterService::runUpdateSingle(const std::string& pkgName, float progSta
             }
         }
     }
-    setProgress(progStart + progSpan, "Updated " + target.title + " to " + target.remoteVersion);
+    setProgress(st, progStart + progSpan, "Updated " + target.title + " to " + target.remoteVersion);
     return true;
 }
 
-void HbUpdaterService::runUpdateAll() {
+void HbUpdaterService::runUpdateAll(const std::shared_ptr<State>& st, void* curlHandle) {
     std::vector<std::string> targets;
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        for (const auto& p : m_packages) {
-            if (p.updateAvailable && !p.isProtected) {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        for (const auto& p : st->packages) {
+            if (p.updateAvailable && !p.isProtected && isSafePkgName(p.pkgName)) {
                 targets.push_back(p.pkgName);
             }
         }
     }
 
     if (targets.empty()) {
-        setProgress(100.f, "No homebrew updates available");
+        setProgress(st, 100.f, "No homebrew updates available");
         return;
     }
 
@@ -1350,11 +1660,11 @@ void HbUpdaterService::runUpdateAll() {
     int succeeded = 0;
     int failed = 0;
     for (size_t i = 0; i < targets.size(); ++i) {
-        if (m_stop.load() || m_cancel.load()) {
-            setProgress(static_cast<float>(i) * slice, "Update All cancelled");
+        if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
+            setProgress(st, static_cast<float>(i) * slice, "Update All cancelled");
             return;
         }
-        if (runUpdateSingle(targets[i], static_cast<float>(i) * slice, slice)) {
+        if (runUpdateSingle(st, curlHandle, targets[i], static_cast<float>(i) * slice, slice)) {
             ++succeeded;
         } else {
             ++failed;
@@ -1362,10 +1672,10 @@ void HbUpdaterService::runUpdateAll() {
     }
 
     if (failed == 0) {
-        setProgress(100.f, "Updated " + std::to_string(succeeded) +
-                           (succeeded == 1 ? " app successfully" : " apps successfully"));
+        setProgress(st, 100.f, "Updated " + std::to_string(succeeded) +
+                               (succeeded == 1 ? " app successfully" : " apps successfully"));
     } else {
-        setProgress(100.f, "Updated " + std::to_string(succeeded) + ", failed " + std::to_string(failed));
+        setProgress(st, 100.f, "Updated " + std::to_string(succeeded) + ", failed " + std::to_string(failed));
     }
 }
 

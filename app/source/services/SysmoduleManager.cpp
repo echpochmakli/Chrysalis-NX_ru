@@ -61,6 +61,7 @@ struct KnownModuleMeta {
 constexpr KnownModuleMeta kWellKnownModules[] = {
     {0x0100000000001000ULL, "Chrysalis-NX / QLaunch", "HOME Menu replacement (protected)"},
     {0x010000000000100DULL, "PhotoViewer Applet",     "System Album applet (protected)"},
+    {0x010041544D530000ULL, "Atmosphère ams_mitm",    "Core Atmosphère MITM service (protected)"},
     {0x010000000000BD00ULL, "MissionControl",         "Bluetooth controller compatibility"},
     {0x00FF0000636C6BFFULL, "sys-clk",                "CPU/GPU/MEM clock profile manager"},
     {0x0100000000000351ULL, "sys-clk-OC",             "Overclocked sys-clk profile manager"},
@@ -120,9 +121,12 @@ void parseToolboxJson(const fs::path& jsonPath, SysmoduleInfo& info) {
 } // namespace
 
 bool SysmoduleManager::isProtected(uint64_t tid) {
-    if (tid == 0x0100000000001000ULL) return true; // Chrysalis / QLaunch
-    if (tid == 0x010000000000100DULL) return true; // Critical System Applet (PhotoViewer / Album)
-    if (tid >= 0x0100000000000000ULL && tid <= 0x0100000000000042ULL) return true; // Core HOS / Atmosphère sysmodules
+    // Core HOS / Atmosphère sysmodules (0000..005F; keeps 0x0069 sys-dvr toggleable)
+    if (tid >= 0x0100000000000000ULL && tid <= 0x010000000000005FULL) return true;
+    // HOS System Applets including QLaunch (1000) and PhotoViewer (100D) (1000..1FFF)
+    if (tid >= 0x0100000000001000ULL && tid <= 0x0100000000001FFFULL) return true;
+    // Atmosphère ams_mitm
+    if (tid == 0x010041544D530000ULL) return true;
     return false;
 }
 
@@ -144,53 +148,55 @@ void SysmoduleManager::refresh() {
     std::error_code ec;
 
     if (fs::is_directory(kContentsDir, ec) && !ec) {
-        for (const auto& entry : fs::directory_iterator(kContentsDir, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) break;
-            std::error_code itemEc;
-            if (!entry.is_directory(itemEc) || itemEc) continue;
-
+        fs::directory_iterator it(kContentsDir, fs::directory_options::skip_permission_denied, ec);
+        const fs::directory_iterator end;
+        while (!ec && it != end) {
+            const auto& entry = *it;
             const std::string folderName = entry.path().filename().string();
             uint64_t tid = 0;
-            if (!parseStrictTidHex(folderName, tid)) continue;
+            std::error_code itemEc;
+            if (parseStrictTidHex(folderName, tid) && entry.is_directory(itemEc) && !itemEc) {
+                // Real sysmodules MUST have exefs.nsp AND either toolbox.json or flags/ directory.
+                // This strictly filters out retail game LayeredFS mods, cheats, and romfs patches.
+                const fs::path exefsNsp = entry.path() / "exefs.nsp";
+                const fs::path toolboxPath = entry.path() / "toolbox.json";
+                const fs::path flagsDir = entry.path() / "flags";
 
-            // Real sysmodules MUST have exefs.nsp AND either toolbox.json or flags/ directory.
-            // This strictly filters out retail game LayeredFS mods, cheats, and romfs patches.
-            const fs::path exefsNsp = entry.path() / "exefs.nsp";
-            const fs::path toolboxPath = entry.path() / "toolbox.json";
-            const fs::path flagsDir = entry.path() / "flags";
+                itemEc.clear();
+                const bool hasExefs = fs::is_regular_file(exefsNsp, itemEc) && !itemEc;
+                if (hasExefs) {
+                    itemEc.clear();
+                    const bool hasToolbox = fs::is_regular_file(toolboxPath, itemEc) && !itemEc;
+                    itemEc.clear();
+                    const bool hasFlagsDir = fs::is_directory(flagsDir, itemEc) && !itemEc;
+                    if (hasToolbox || hasFlagsDir) {
+                        SysmoduleInfo info;
+                        info.tid = tid;
+                        info.tidHex = formatTidHex(tid);
+                        info.dirPath = entry.path().string();
+                        info.isProtected = isProtected(tid);
 
-            itemEc.clear();
-            const bool hasExefs = fs::is_regular_file(exefsNsp, itemEc) && !itemEc;
-            if (!hasExefs) continue;
+                        if (const auto* meta = findKnownMeta(tid)) {
+                            info.name = meta->name;
+                            info.description = meta->desc;
+                        }
+                        if (hasToolbox) {
+                            parseToolboxJson(toolboxPath, info);
+                        }
+                        if (info.name.empty()) {
+                            info.name = info.tidHex;
+                        }
 
-            itemEc.clear();
-            const bool hasToolbox = fs::is_regular_file(toolboxPath, itemEc) && !itemEc;
-            itemEc.clear();
-            const bool hasFlagsDir = fs::is_directory(flagsDir, itemEc) && !itemEc;
-            if (!hasToolbox && !hasFlagsDir) continue;
+                        itemEc.clear();
+                        const fs::path boot2Flag = flagsDir / "boot2.flag";
+                        info.bootEnabled = fs::is_regular_file(boot2Flag, itemEc) && !itemEc;
 
-            SysmoduleInfo info;
-            info.tid = tid;
-            info.tidHex = formatTidHex(tid);
-            info.dirPath = entry.path().string();
-            info.isProtected = isProtected(tid);
-
-            if (const auto* meta = findKnownMeta(tid)) {
-                info.name = meta->name;
-                info.description = meta->desc;
+                        found.push_back(std::move(info));
+                    }
+                }
             }
-            if (hasToolbox) {
-                parseToolboxJson(toolboxPath, info);
-            }
-            if (info.name.empty()) {
-                info.name = info.tidHex;
-            }
-
-            itemEc.clear();
-            const fs::path boot2Flag = flagsDir / "boot2.flag";
-            info.bootEnabled = fs::is_regular_file(boot2Flag, itemEc) && !itemEc;
-
-            found.push_back(std::move(info));
+            ec.clear();
+            it.increment(ec);
         }
     }
 
@@ -255,8 +261,8 @@ bool SysmoduleManager::toggleBoot(uint64_t tid, std::string* outError) {
 bool SysmoduleManager::setBootEnabled(uint64_t tid, bool enable, std::string* outError) {
     if (outError) outError->clear();
 
-    if (!enable && isProtected(tid)) {
-        if (outError) *outError = "Protected system module cannot be disabled.";
+    if (isProtected(tid)) {
+        if (outError) *outError = "Protected system module cannot be modified.";
         return false;
     }
 
@@ -296,18 +302,28 @@ bool SysmoduleManager::setBootEnabled(uint64_t tid, bool enable, std::string* ou
         const bool flushOk = (std::fflush(f) == 0);
         const bool closeOk = (std::fclose(f) == 0);
         if (!flushOk || !closeOk) {
-            fs::remove(boot2Flag, ec);
+            std::error_code rmEc;
+            fs::remove(boot2Flag, rmEc);
             if (outError) *outError = "Failed to finalize boot2.flag on SD.";
             return false;
         }
-        switchu::commitSdCard("sysmodule_enable");
+        if (!switchu::commitSdCard("sysmodule_enable")) {
+            std::error_code rmEc;
+            fs::remove(boot2Flag, rmEc);
+            if (outError) *outError = "Failed to commit boot2.flag to SD.";
+            return false;
+        }
     } else {
         fs::remove(boot2Flag, ec);
-        if (ec && fs::exists(boot2Flag, ec)) {
+        std::error_code existsEc;
+        if (ec && (fs::exists(boot2Flag, existsEc) || existsEc)) {
             if (outError) *outError = "Failed to remove boot2.flag from SD.";
             return false;
         }
-        switchu::commitSdCard("sysmodule_disable");
+        if (!switchu::commitSdCard("sysmodule_disable")) {
+            if (outError) *outError = "Failed to commit SD changes after disabling sysmodule.";
+            return false;
+        }
     }
 
     {

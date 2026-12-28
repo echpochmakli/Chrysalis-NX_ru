@@ -54,15 +54,55 @@ struct CompanionServer::HttpRequest {
 
 namespace {
 
-constexpr size_t kStreamChunkBytes     = 64u * 1024u;
-constexpr size_t kMaxHeaderBytes       = 16u * 1024u;
-constexpr size_t kMaxUploadBodyBytes   = 12u * 1024u * 1024u;
-constexpr size_t kMaxJsonBodyBytes     = 32u * 1024u;
-constexpr int    kPollSliceMs          = 100;
-constexpr int    kFirstByteTimeoutMs   = 2000;  // Speculative-browser preconnect timeout
-constexpr int    kHeaderTimeoutMs      = 5000;
-constexpr int    kBodyIdleTimeoutMs    = 15000;
-constexpr int    kWriteIdleTimeoutMs   = 15000;
+constexpr size_t kStreamChunkBytes      = 64u * 1024u;
+constexpr uint64_t kCapsaBlockSize      = 0x40000ULL; // 256 KiB aligned reads required by caps:a
+constexpr size_t kMaxHeaderBytes        = 16u * 1024u;
+constexpr size_t kMaxUploadBodyBytes    = 12u * 1024u * 1024u;
+constexpr size_t kMaxJsonBodyBytes      = 32u * 1024u;
+constexpr size_t kInitialBodyReserve    = 256u * 1024u;
+constexpr int    kPollSliceMs           = 20;    // Fast stop/exit responsiveness (M-07)
+constexpr int    kFirstByteTimeoutMs    = 400;   // Drop speculative preconnects fast (M-07)
+constexpr int    kHeaderTimeoutMs       = 5000;
+constexpr int    kBodyIdleTimeoutMs     = 15000;
+constexpr int    kBodyTotalTimeoutMs    = 30000; // Total body deadline vs Slowloris (H-21)
+constexpr int    kWriteIdleTimeoutMs    = 15000;
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f = -1) : fd(f) {}
+    ~ScopedFd() { reset(); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    int get() const { return fd; }
+    void reset(int f = -1) {
+        if (fd >= 0) ::close(fd);
+        fd = f;
+    }
+};
+
+bool parseCapsaUniqueKey(const std::string& key, CapsAlbumFileId& outId) {
+    // Matches AlbumManager::makeCapsaShot format: "capsa:<storage>:<content>:<16-hex-tid>:<16-digit-dt>"
+    if (key.rfind("capsa:", 0) != 0) return false;
+    unsigned storage = 0, content = 0;
+    unsigned long long appId = 0;
+    unsigned yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0, id = 0;
+    const int matched = std::sscanf(
+        key.c_str(), "capsa:%u:%u:%16llx:%4u%2u%2u%2u%2u%2u%2u",
+        &storage, &content, &appId, &yr, &mo, &dy, &hr, &mn, &sc, &id);
+    if (matched != 10) return false;
+    outId = CapsAlbumFileId{};
+    outId.application_id = static_cast<u64>(appId);
+    outId.datetime.year   = static_cast<u16>(yr);
+    outId.datetime.month  = static_cast<u8>(mo);
+    outId.datetime.day    = static_cast<u8>(dy);
+    outId.datetime.hour   = static_cast<u8>(hr);
+    outId.datetime.minute = static_cast<u8>(mn);
+    outId.datetime.second = static_cast<u8>(sc);
+    outId.datetime.id     = static_cast<u8>(id);
+    outId.storage         = static_cast<u8>(storage);
+    outId.content         = static_cast<u8>(content);
+    return true;
+}
 
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL;
@@ -164,10 +204,14 @@ const char* detectImageExtension(const uint8_t* data, size_t len) {
     return nullptr;
 }
 
-bool writeBytesAtomic(const std::string& dstPath, const uint8_t* data, size_t len) {
+bool writeBytesAtomic(const std::string& dstPath, const uint8_t* data, size_t len,
+                      std::string* outBakPath = nullptr, bool* outHadExisting = nullptr) {
+    if (outBakPath) outBakPath->clear();
+    if (outHadExisting) *outHadExisting = false;
     std::error_code ec;
     fs::create_directories(fs::path(dstPath).parent_path(), ec);
     const std::string tmpPath = dstPath + ".tmp";
+    const std::string bakPath = dstPath + ".bak";
 
     FILE* f = std::fopen(tmpPath.c_str(), "wb");
     if (!f) return false;
@@ -179,13 +223,34 @@ bool writeBytesAtomic(const std::string& dstPath, const uint8_t* data, size_t le
         return false;
     }
 
-    fs::remove(dstPath, ec);
+    ec.clear();
+    const bool hadExisting = fs::is_regular_file(dstPath, ec) && !ec;
+    if (hadExisting) {
+        ec.clear();
+        fs::remove(bakPath, ec);
+        ec.clear();
+        fs::rename(dstPath, bakPath, ec);
+        if (ec) {
+            std::error_code rmEc;
+            fs::remove(tmpPath, rmEc);
+            return false;
+        }
+    }
+
     ec.clear();
     fs::rename(tmpPath, dstPath, ec);
     if (ec) {
-        fs::remove(tmpPath, ec);
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        if (hadExisting) {
+            std::error_code rbEc;
+            fs::rename(bakPath, dstPath, rbEc);
+        }
         return false;
     }
+
+    if (outBakPath) *outBakPath = bakPath;
+    if (outHadExisting) *outHadExisting = hadExisting;
     return true;
 }
 
@@ -205,15 +270,19 @@ std::vector<std::string> discoverAlbumRoots() {
     }
     ec.clear();
     if (fs::is_directory("sdmc:/emuMMC", ec) && !ec) {
-        for (const auto& ent : fs::directory_iterator("sdmc:/emuMMC", fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) break;
+        fs::directory_iterator it("sdmc:/emuMMC", fs::directory_options::skip_permission_denied, ec);
+        const fs::directory_iterator end;
+        while (!ec && it != end) {
             std::error_code iec;
-            if (!ent.is_directory(iec) || iec) continue;
-            const fs::path candidate = ent.path() / "Nintendo" / "Album";
-            iec.clear();
-            if (fs::is_directory(candidate, iec) && !iec) {
-                roots.push_back(candidate.string());
+            if (it->is_directory(iec) && !iec) {
+                const fs::path candidate = it->path() / "Nintendo" / "Album";
+                iec.clear();
+                if (fs::is_directory(candidate, iec) && !iec) {
+                    roots.push_back(candidate.string());
+                }
             }
+            ec.clear();
+            it.increment(ec);
         }
     }
     return roots;
@@ -232,16 +301,20 @@ std::string findAlbumFileOnSd(const CapsAlbumFileId& fid, bool isVideo, const st
         const fs::path dir = root + subDir;
         ec.clear();
         if (!fs::is_directory(dir, ec) || ec) continue;
-        for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) break;
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        const fs::directory_iterator end;
+        while (!ec && it != end) {
             std::error_code iec;
-            if (!entry.is_regular_file(iec) || iec) continue;
-            const std::string fn = entry.path().filename().string();
-            const std::string ext = toLowerAscii(entry.path().extension().string());
-            const bool extMatch = isVideo ? (ext == ".mp4") : (ext == ".jpg" || ext == ".jpeg" || ext == ".png");
-            if (extMatch && fn.rfind(prefix, 0) == 0) {
-                return entry.path().string();
+            if (it->is_regular_file(iec) && !iec) {
+                const std::string fn = it->path().filename().string();
+                const std::string ext = toLowerAscii(it->path().extension().string());
+                const bool extMatch = isVideo ? (ext == ".mp4") : (ext == ".jpg" || ext == ".jpeg" || ext == ".png");
+                if (extMatch && fn.rfind(prefix, 0) == 0) {
+                    return it->path().string();
+                }
             }
+            ec.clear();
+            it.increment(ec);
         }
     }
     return {};
@@ -1037,14 +1110,17 @@ void CompanionServer::serverLoop() {
 
         sockaddr_in cliAddr{};
         socklen_t cliLen = sizeof(cliAddr);
-        int clientFd = ::accept(listenFd, reinterpret_cast<sockaddr*>(&cliAddr), &cliLen);
-        if (clientFd < 0) {
+        ScopedFd clientFd(::accept(listenFd, reinterpret_cast<sockaddr*>(&cliAddr), &cliLen));
+        if (clientFd.get() < 0) {
             continue;
         }
 
-        setNonBlocking(clientFd);
-        handleClient(clientFd);
-        ::close(clientFd);
+        setNonBlocking(clientFd.get());
+        try {
+            handleClient(clientFd.get());
+        } catch (...) {
+            // ScopedFd guarantees socket closure even on std::bad_alloc (H-21).
+        }
     }
 
     int fdToClose = -1;
@@ -1060,8 +1136,10 @@ void CompanionServer::serverLoop() {
     m_running.store(false, std::memory_order_release);
 }
 
-bool CompanionServer::readHttpRequest(int clientFd, HttpRequest& outReq, int& outStatusError) {
+bool CompanionServer::readHttpHeaders(int clientFd, HttpRequest& outReq,
+                                      std::string& outLeftover, int& outStatusError) {
     outReq = HttpRequest{};
+    outLeftover.clear();
     outStatusError = 0;
 
     std::string raw;
@@ -1154,42 +1232,40 @@ bool CompanionServer::readHttpRequest(int clientFd, HttpRequest& outReq, int& ou
         pos = eol + 2;
     }
 
-    size_t contentLength = 0;
-    if (auto it = outReq.headers.find("content-length"); it != outReq.headers.end()) {
-        try {
-            contentLength = static_cast<size_t>(std::stoull(it->second));
-        } catch (...) {
-            outStatusError = 400;
-            return false;
-        }
+    const size_t bodyStart = headerEnd + 4;
+    if (raw.size() > bodyStart) {
+        outLeftover.assign(raw.data() + bodyStart, raw.size() - bodyStart);
     }
+    return true;
+}
 
-    const size_t maxAllowedBody = (outReq.path.find("/api/keys") != std::string::npos)
-                                ? kMaxJsonBodyBytes
-                                : kMaxUploadBodyBytes;
-    if (contentLength > maxAllowedBody) {
-        outStatusError = 413;
-        return false;
-    }
+bool CompanionServer::readHttpBody(int clientFd, HttpRequest& req, const std::string& leftover,
+                                   size_t contentLength, int& outStatusError) {
+    outStatusError = 0;
+    req.body.clear();
+    if (contentLength == 0) return true;
 
-    if (contentLength > 0) {
-        outReq.body.reserve(contentLength);
-        const size_t bodyStart = headerEnd + 4;
-        if (raw.size() > bodyStart) {
-            const size_t take = std::min(contentLength, raw.size() - bodyStart);
-            outReq.body.insert(outReq.body.end(),
-                               reinterpret_cast<const uint8_t*>(raw.data() + bodyStart),
-                               reinterpret_cast<const uint8_t*>(raw.data() + bodyStart + take));
+    try {
+        // Grow incrementally from a small cap rather than pre-reserving 12 MiB up front (H-21).
+        req.body.reserve(std::min<size_t>(contentLength, kInitialBodyReserve));
+        if (!leftover.empty()) {
+            const size_t take = std::min(contentLength, leftover.size());
+            req.body.insert(req.body.end(),
+                            reinterpret_cast<const uint8_t*>(leftover.data()),
+                            reinterpret_cast<const uint8_t*>(leftover.data() + take));
         }
 
-        auto lastActivity = std::chrono::steady_clock::now();
+        const auto bodyStartTime = std::chrono::steady_clock::now();
+        auto lastActivity = bodyStartTime;
         std::vector<uint8_t> tmp(32 * 1024);
 
-        while (outReq.body.size() < contentLength && !m_stop.load(std::memory_order_acquire)) {
+        while (req.body.size() < contentLength && !m_stop.load(std::memory_order_acquire)) {
+            const auto now = std::chrono::steady_clock::now();
             const int idleMs = static_cast<int>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - lastActivity).count());
-            if (idleMs >= kBodyIdleTimeoutMs) {
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - lastActivity).count());
+            const int totalMs = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - bodyStartTime).count());
+            if (idleMs >= kBodyIdleTimeoutMs || totalMs >= kBodyTotalTimeoutMs) {
                 outStatusError = 408;
                 return false;
             }
@@ -1204,7 +1280,7 @@ bool CompanionServer::readHttpRequest(int clientFd, HttpRequest& outReq, int& ou
             }
             if (rc == 0) continue;
 
-            const size_t need = std::min(tmp.size(), contentLength - outReq.body.size());
+            const size_t need = std::min(tmp.size(), contentLength - req.body.size());
             const ssize_t n = ::recv(clientFd, tmp.data(), need, 0);
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
@@ -1212,14 +1288,17 @@ bool CompanionServer::readHttpRequest(int clientFd, HttpRequest& outReq, int& ou
             }
             if (n == 0) return false;
 
-            outReq.body.insert(outReq.body.end(), tmp.data(), tmp.data() + n);
+            req.body.insert(req.body.end(), tmp.data(), tmp.data() + n);
             lastActivity = std::chrono::steady_clock::now();
         }
-
-        if (outReq.body.size() < contentLength) return false;
+    } catch (const std::bad_alloc&) {
+        req.body.clear();
+        req.body.shrink_to_fit();
+        outStatusError = 503;
+        return false;
     }
 
-    return true;
+    return req.body.size() == contentLength;
 }
 
 bool CompanionServer::sendAll(int fd, const void* data, size_t len) {
@@ -1281,7 +1360,10 @@ bool CompanionServer::sendJson(int fd, int statusCode, const std::string& jsonBo
                        : (statusCode == 400) ? "Bad Request"
                        : (statusCode == 403) ? "Forbidden"
                        : (statusCode == 404) ? "Not Found"
+                       : (statusCode == 408) ? "Request Timeout"
                        : (statusCode == 413) ? "Payload Too Large"
+                       : (statusCode == 431) ? "Request Header Fields Too Large"
+                       : (statusCode == 503) ? "Service Unavailable"
                        : "Internal Server Error";
     return sendResponse(fd, statusCode, stText, "application/json; charset=utf-8",
                         jsonBody.data(), jsonBody.size());
@@ -1402,21 +1484,141 @@ bool CompanionServer::streamFileWithRange(int fd, const std::string& path, const
     return ok;
 }
 
+bool CompanionServer::streamCapsaMovieWithRange(int fd, const void* fileIdPtr,
+                                                const std::string& rangeHeader,
+                                                const std::string& downloadFilename, bool headOnly) {
+    if (!fileIdPtr) return false;
+    const auto& fileId = *static_cast<const CapsAlbumFileId*>(fileIdPtr);
+
+    const bool alreadyInit = serviceIsActive(capsaGetServiceSession());
+    bool openedHere = false;
+    if (!alreadyInit) {
+        if (R_FAILED(capsaInitialize())) return false;
+        openedHere = true;
+    }
+
+    u64 stream = 0;
+    Result rc = capsaOpenAlbumMovieStream(&stream, &fileId);
+    if (R_FAILED(rc) || stream == 0) {
+        if (openedHere) capsaExit();
+        return false;
+    }
+
+    u64 totalLen = 0;
+    rc = capsaGetAlbumMovieStreamSize(stream, &totalLen);
+    if (R_FAILED(rc) || totalLen == 0) {
+        capsaCloseAlbumMovieStream(stream);
+        if (openedHere) capsaExit();
+        return false;
+    }
+
+    const ByteRange range = parseHttpByteRange(rangeHeader, totalLen);
+    if (range.hasRange && range.invalid) {
+        capsaCloseAlbumMovieStream(stream);
+        if (openedHere) capsaExit();
+        const std::string extra = "Accept-Ranges: bytes\r\nContent-Range: bytes */" + std::to_string(totalLen) + "\r\n";
+        return sendResponse(fd, 416, "Range Not Satisfiable", "text/plain", "", 0, extra, headOnly);
+    }
+
+    const uint64_t start = range.hasRange ? range.start : 0ULL;
+    const uint64_t end   = range.hasRange ? range.end : (totalLen - 1ULL);
+    const uint64_t sendLen = end - start + 1ULL;
+
+    std::string extra = "Accept-Ranges: bytes\r\n";
+    if (!downloadFilename.empty()) {
+        extra += "Content-Disposition: attachment; filename=\"" + sanitizeFilenameHeader(downloadFilename) + "\"\r\n";
+    }
+    if (range.hasRange) {
+        extra += "Content-Range: bytes " + std::to_string(start) + "-" + std::to_string(end) +
+                 "/" + std::to_string(totalLen) + "\r\n";
+    }
+
+    char head[512]{};
+    const int n = std::snprintf(
+        head, sizeof(head),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: video/mp4\r\n"
+        "Content-Length: %llu\r\n"
+        "Connection: close\r\n",
+        range.hasRange ? 206 : 200,
+        range.hasRange ? "Partial Content" : "OK",
+        static_cast<unsigned long long>(sendLen));
+
+    std::string header(head, static_cast<size_t>(std::max(0, n)));
+    header += kCspHeader;
+    header += extra;
+    header += "\r\n";
+
+    bool ok = sendAll(fd, header.data(), header.size());
+    if (ok && !headOnly && sendLen > 0) {
+        std::vector<uint8_t> blkBuf(static_cast<size_t>(kCapsaBlockSize));
+        int64_t cachedBlk = -1;
+        size_t cachedBytes = 0;
+        uint64_t pos = start;
+        uint64_t remaining = sendLen;
+
+        while (remaining > 0 && !m_stop.load(std::memory_order_acquire)) {
+            const uint64_t blk = (pos / kCapsaBlockSize) * kCapsaBlockSize;
+            if (static_cast<int64_t>(blk) != cachedBlk) {
+                u64 actual = 0;
+                Result rrc = capsaReadMovieDataFromAlbumMovieReadStream(
+                    stream, static_cast<s64>(blk), blkBuf.data(), kCapsaBlockSize, &actual);
+                if (R_FAILED(rrc) || actual == 0) {
+                    ok = false;
+                    break;
+                }
+                cachedBlk = static_cast<int64_t>(blk);
+                cachedBytes = static_cast<size_t>(std::min<u64>(actual, kCapsaBlockSize));
+            }
+            const size_t offInBlk = static_cast<size_t>(pos - blk);
+            if (offInBlk >= cachedBytes) {
+                ok = false;
+                break;
+            }
+            const size_t avail = cachedBytes - offInBlk;
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
+                std::min<size_t>(avail, kStreamChunkBytes), remaining));
+            if (!sendAll(fd, blkBuf.data() + offInBlk, chunk)) {
+                ok = false;
+                break;
+            }
+            pos += chunk;
+            remaining -= chunk;
+        }
+    }
+
+    capsaCloseAlbumMovieStream(stream);
+    if (openedHere) capsaExit();
+    return ok;
+}
+
 void CompanionServer::handleClient(int clientFd) {
     HttpRequest req;
+    std::string leftover;
     int parseErr = 0;
-    if (!readHttpRequest(clientFd, req, parseErr)) {
-        if (parseErr == 413) {
-            sendJson(clientFd, 413, "{\"ok\":false,\"error\":\"Upload exceeds 12 MB limit\"}");
+    if (!readHttpHeaders(clientFd, req, leftover, parseErr)) {
+        if (parseErr == 431) {
+            sendJson(clientFd, 431, "{\"ok\":false,\"error\":\"Headers too large\"}");
         } else if (parseErr == 400) {
             sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Malformed HTTP request\"}");
         }
         return;
     }
-    dispatchRequest(clientFd, req);
+
+    size_t contentLength = 0;
+    if (auto it = req.headers.find("content-length"); it != req.headers.end()) {
+        try {
+            contentLength = static_cast<size_t>(std::stoull(it->second));
+        } catch (...) {
+            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid Content-Length\"}");
+            return;
+        }
+    }
+    dispatchRequest(clientFd, req, leftover, contentLength);
 }
 
-void CompanionServer::dispatchRequest(int clientFd, const HttpRequest& req) {
+void CompanionServer::dispatchRequest(int clientFd, HttpRequest& req,
+                                      const std::string& leftover, size_t contentLength) {
     // Allow browser favicon probe silently without counting toward invalid-token limit
     if (req.path == "/favicon.ico") {
         sendResponse(clientFd, 204, "No Content", "image/x-icon", nullptr, 0);
@@ -1429,7 +1631,7 @@ void CompanionServer::dispatchRequest(int clientFd, const HttpRequest& req) {
         expectedTok = m_status.token;
     }
 
-    // Extract first path segment: "/<token>" or "/<token>/<subpath>"
+    // Extract first path segment: "/<token>" or "/<token>/<subpath>" BEFORE reading any body (H-21)!
     std::string_view p = req.path;
     std::string_view tokSeg;
     std::string_view subPath;
@@ -1494,10 +1696,36 @@ void CompanionServer::dispatchRequest(int clientFd, const HttpRequest& req) {
         return;
     }
     if (subPath == "/api/keys" && req.method == "POST") {
+        if (contentLength > kMaxJsonBodyBytes) {
+            sendJson(clientFd, 413, "{\"ok\":false,\"error\":\"Keys payload too large\"}");
+            return;
+        }
+        int bodyErr = 0;
+        if (!readHttpBody(clientFd, req, leftover, contentLength, bodyErr)) {
+            if (bodyErr == 408) sendJson(clientFd, 408, "{\"ok\":false,\"error\":\"Request body timeout\"}");
+            else if (bodyErr == 503) sendJson(clientFd, 503, "{\"ok\":false,\"error\":\"Out of memory\"}");
+            return;
+        }
         handleApiKeys(clientFd, req);
         return;
     }
     if (subPath == "/api/upload" && req.method == "POST") {
+        if (contentLength > kMaxUploadBodyBytes) {
+            sendJson(clientFd, 413, "{\"ok\":false,\"error\":\"Upload exceeds 12 MB limit\"}");
+            return;
+        }
+        // Validate upload target query before allocating/reading up to 12 MiB (H-21).
+        const std::string target = toLowerAscii(getQueryParam(req.query, "target"));
+        if (target != "home" && target != "lock" && target != "hero" && target != "logo") {
+            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid upload target\"}");
+            return;
+        }
+        int bodyErr = 0;
+        if (!readHttpBody(clientFd, req, leftover, contentLength, bodyErr)) {
+            if (bodyErr == 408) sendJson(clientFd, 408, "{\"ok\":false,\"error\":\"Upload timed out\"}");
+            else if (bodyErr == 503) sendJson(clientFd, 503, "{\"ok\":false,\"error\":\"Out of memory\"}");
+            return;
+        }
         handleApiUpload(clientFd, req);
         return;
     }
@@ -1618,46 +1846,63 @@ void CompanionServer::handleApiUpload(int clientFd, const HttpRequest& req) {
         return;
     }
 
+    std::string baseNoExt;
     std::string dstPath;
-    std::string staleAltPath;
     CompanionEvent ev;
     ev.gameKey = activeKey;
     ev.titleId = activeTid;
     ev.gameTitle = activeTitle;
-    const char* otherExt = (std::strcmp(ext, ".png") == 0) ? ".jpg" : ".png";
 
     if (target == "home") {
-        dstPath = std::string(kWallpapersDir) + "/home_wallpaper" + ext;
-        staleAltPath = std::string(kWallpapersDir) + "/home_wallpaper" + otherExt;
+        baseNoExt = std::string(kWallpapersDir) + "/home_wallpaper";
         ev.type = CompanionEvent::Type::WallpaperUploaded;
         ev.summary = "Updated HOME wallpaper from phone";
     } else if (target == "lock") {
-        dstPath = std::string(kWallpapersDir) + "/lock_wallpaper" + ext;
-        staleAltPath = std::string(kWallpapersDir) + "/lock_wallpaper" + otherExt;
+        baseNoExt = std::string(kWallpapersDir) + "/lock_wallpaper";
         ev.type = CompanionEvent::Type::LockScreenUploaded;
         ev.summary = "Updated Lock Screen wallpaper from phone";
     } else if (target == "hero") {
-        const std::string dir = std::string(kCustomArtDir) + "/" + sanitizeKeyForFs(activeKey);
-        dstPath = dir + "/hero" + ext;
-        staleAltPath = dir + "/hero" + otherExt;
+        baseNoExt = std::string(kCustomArtDir) + "/" + sanitizeKeyForFs(activeKey) + "/hero";
         ev.type = CompanionEvent::Type::GameHeroUploaded;
         ev.summary = "Updated custom Hero for " + (activeTitle.empty() ? activeKey : activeTitle);
     } else {
-        const std::string dir = std::string(kCustomArtDir) + "/" + sanitizeKeyForFs(activeKey);
-        dstPath = dir + "/logo" + ext;
-        staleAltPath = dir + "/logo" + otherExt;
+        baseNoExt = std::string(kCustomArtDir) + "/" + sanitizeKeyForFs(activeKey) + "/logo";
         ev.type = CompanionEvent::Type::GameLogoUploaded;
         ev.summary = "Updated custom Logo for " + (activeTitle.empty() ? activeKey : activeTitle);
     }
+    dstPath = baseNoExt + ext;
 
-    if (!writeBytesAtomic(dstPath, req.body.data(), req.body.size())) {
+    std::string bakPath;
+    bool hadExisting = false;
+    if (!writeBytesAtomic(dstPath, req.body.data(), req.body.size(), &bakPath, &hadExisting)) {
         sendJson(clientFd, 500, "{\"ok\":false,\"error\":\"Failed to save image to microSD\"}");
         return;
     }
 
-    std::error_code ec;
-    if (!staleAltPath.empty()) fs::remove(staleAltPath, ec);
-    switchu::commitSdCard("companion_upload");
+    // Remove all competing art extensions (.img, .png, .jpg, .jpeg, .webp) except dstPath before commit (H-21).
+    static constexpr const char* kArtExts[] = {".img", ".png", ".jpg", ".jpeg", ".webp"};
+    for (const char* altExt : kArtExts) {
+        if (std::strcmp(altExt, ext) != 0) {
+            std::error_code rmEc;
+            fs::remove(baseNoExt + altExt, rmEc);
+        }
+    }
+
+    if (!switchu::commitSdCard("companion_upload")) {
+        std::error_code rbEc;
+        fs::remove(dstPath, rbEc);
+        if (hadExisting && !bakPath.empty()) {
+            rbEc.clear();
+            fs::rename(bakPath, dstPath, rbEc);
+        }
+        switchu::commitSdCard("companion_upload_rollback");
+        sendJson(clientFd, 500, "{\"ok\":false,\"error\":\"Failed to commit image to microSD\"}");
+        return;
+    }
+    if (hadExisting && !bakPath.empty()) {
+        std::error_code rmEc;
+        fs::remove(bakPath, rmEc);
+    }
 
     ev.savedPath = dstPath;
     const std::string msg = ev.summary;
@@ -1675,15 +1920,20 @@ void CompanionServer::ensureAlbumScanned(bool forceRefresh) {
     m_albumLoaded = true;
 
     std::function<std::vector<CompanionAlbumItem>()> customList;
+    std::function<std::vector<CompanionAlbumItem>(const std::function<bool()>&)> customListCancellable;
     {
         std::lock_guard<std::mutex> mlk(m_mutex);
         customList = m_callbacks.listAlbum;
+        customListCancellable = m_callbacks.listAlbumCancellable;
     }
 
-    if (customList) {
-        auto items = customList();
+    if (customListCancellable || customList) {
+        auto items = customListCancellable
+            ? customListCancellable([this]() { return m_stop.load(std::memory_order_acquire); })
+            : customList();
         m_album.reserve(items.size());
         for (auto& it : items) {
+            if (m_stop.load(std::memory_order_acquire)) break;
             InternalAlbumEntry e;
             e.useCustom = true;
             e.isVideo = it.isVideo;
@@ -1694,6 +1944,9 @@ void CompanionServer::ensureAlbumScanned(bool forceRefresh) {
             e.dateLabel = std::move(it.dateLabel);
             e.timeLabel = std::move(it.timeLabel);
             e.sizeBytes = it.sizeBytes;
+            if (parseCapsaUniqueKey(e.customId, e.fileId)) {
+                e.useCapsa = true;
+            }
             m_album.push_back(std::move(e));
         }
         return;
@@ -1767,45 +2020,54 @@ void CompanionServer::ensureAlbumScanned(bool forceRefresh) {
     if (m_album.empty()) {
         std::error_code ec;
         for (const auto& root : sdRoots) {
-            for (const auto& ent : fs::recursive_directory_iterator(
-                     root, fs::directory_options::skip_permission_denied, ec)) {
-                if (m_stop.load(std::memory_order_acquire) || ec) break;
+            if (m_stop.load(std::memory_order_acquire)) break;
+            ec.clear();
+            fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+            const fs::recursive_directory_iterator end;
+            while (!m_stop.load(std::memory_order_acquire) && !ec && it != end) {
+                const auto& ent = *it;
                 std::error_code iec;
-                if (!ent.is_regular_file(iec) || iec) continue;
-                const std::string ext = toLowerAscii(ent.path().extension().string());
-                bool isVid = false;
-                if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") isVid = false;
-                else if (ext == ".mp4") isVid = true;
-                else continue;
-
-                const std::string fn = ent.path().filename().string();
-                InternalAlbumEntry e;
-                e.useCapsa = false;
-                e.isVideo = isVid;
-                e.path = ent.path().string();
-                e.filename = fn;
-                e.sizeBytes = static_cast<uint64_t>(ent.file_size(iec));
-                if (fn.size() >= 14 && std::all_of(fn.begin(), fn.begin() + 14, [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
-                    e.sortKey = fn.substr(0, 14);
-                    const int yr = std::atoi(fn.substr(0, 4).c_str());
-                    const int mo = std::atoi(fn.substr(4, 2).c_str());
-                    const int dy = std::atoi(fn.substr(6, 2).c_str());
-                    const int hr = std::atoi(fn.substr(8, 2).c_str());
-                    const int mn = std::atoi(fn.substr(10, 2).c_str());
-                    char dBuf[32]{};
-                    std::snprintf(dBuf, sizeof(dBuf), "%s %d, %04d", monthShort(mo), dy, yr);
-                    e.dateLabel = dBuf;
-                    int hr12 = hr % 12;
-                    if (hr12 == 0) hr12 = 12;
-                    char tBuf[24]{};
-                    std::snprintf(tBuf, sizeof(tBuf), "%d:%02d %s", hr12, mn, (hr >= 12) ? "PM" : "AM");
-                    e.timeLabel = tBuf;
-                } else {
-                    e.sortKey = fn;
-                    e.dateLabel = isVid ? "Video" : "Capture";
+                if (ent.is_regular_file(iec) && !iec) {
+                    const std::string ext = toLowerAscii(ent.path().extension().string());
+                    bool isVid = false;
+                    bool supported = false;
+                    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") { isVid = false; supported = true; }
+                    else if (ext == ".mp4") { isVid = true; supported = true; }
+                    if (supported) {
+                        const std::string fn = ent.path().filename().string();
+                        InternalAlbumEntry e;
+                        e.useCapsa = false;
+                        e.isVideo = isVid;
+                        e.path = ent.path().string();
+                        e.filename = fn;
+                        std::error_code szEc;
+                        const uintmax_t sz = ent.file_size(szEc);
+                        e.sizeBytes = (!szEc && sz != static_cast<uintmax_t>(-1)) ? static_cast<uint64_t>(sz) : 0ULL;
+                        if (fn.size() >= 14 && std::all_of(fn.begin(), fn.begin() + 14, [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+                            e.sortKey = fn.substr(0, 14);
+                            const int yr = std::atoi(fn.substr(0, 4).c_str());
+                            const int mo = std::atoi(fn.substr(4, 2).c_str());
+                            const int dy = std::atoi(fn.substr(6, 2).c_str());
+                            const int hr = std::atoi(fn.substr(8, 2).c_str());
+                            const int mn = std::atoi(fn.substr(10, 2).c_str());
+                            char dBuf[32]{};
+                            std::snprintf(dBuf, sizeof(dBuf), "%s %d, %04d", monthShort(mo), dy, yr);
+                            e.dateLabel = dBuf;
+                            int hr12 = hr % 12;
+                            if (hr12 == 0) hr12 = 12;
+                            char tBuf[24]{};
+                            std::snprintf(tBuf, sizeof(tBuf), "%d:%02d %s", hr12, mn, (hr >= 12) ? "PM" : "AM");
+                            e.timeLabel = tBuf;
+                        } else {
+                            e.sortKey = fn;
+                            e.dateLabel = isVid ? "Video" : "Capture";
+                        }
+                        m_album.push_back(std::move(e));
+                        if (m_album.size() >= 2000) break;
+                    }
                 }
-                m_album.push_back(std::move(e));
-                if (m_album.size() >= 2000) break;
+                ec.clear();
+                it.increment(ec);
             }
             if (!m_album.empty()) break;
         }
@@ -1879,6 +2141,14 @@ void CompanionServer::handleApiAlbumThumb(int clientFd, const HttpRequest& req) 
     }
 
     const bool headOnly = (req.method == "HEAD");
+
+    // Stream direct SD image files without buffering up to 16 MiB into RAM via loadAlbumAsset (M-07).
+    if (!entry.isVideo && !entry.useCapsa && !entry.path.empty()) {
+        const std::string ext = toLowerAscii(fs::path(entry.path).extension().string());
+        const char* mime = (ext == ".png") ? "image/png" : "image/jpeg";
+        streamFileWithRange(clientFd, entry.path, mime, {}, {}, headOnly);
+        return;
+    }
 
     if (entry.useCustom) {
         std::function<bool(const std::string&, bool, std::vector<uint8_t>&, std::string&)> loader;
@@ -1980,6 +2250,13 @@ void CompanionServer::handleApiAlbumMedia(int clientFd, const HttpRequest& req) 
                          : (ext == ".png") ? "image/png" : "image/jpeg";
         streamFileWithRange(clientFd, sdPath, mime, rangeHeader, dlName, headOnly);
         return;
+    }
+
+    // 1b. Stream NAND (or unresolved SD) videos via Horizon caps:a movie stream with 206 Range (M-07)!
+    if (entry.isVideo && entry.useCapsa) {
+        if (streamCapsaMovieWithRange(clientFd, &entry.fileId, rangeHeader, dlName, headOnly)) {
+            return;
+        }
     }
 
     // 2. Custom callback loader if provided

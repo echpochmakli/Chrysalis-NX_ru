@@ -66,6 +66,11 @@ public:
     void clearUsb30RebootNeeded();
 
 private:
+    bool createBackupInternal(const std::string& label,
+                              std::string* outId,
+                              std::string* outError,
+                              bool commitSd) const;
+
     mutable std::mutex m_mutex;
     bool m_usb30RebootNeeded = false;
 };

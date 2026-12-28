@@ -3,6 +3,7 @@
 #include <switch.h>
 #endif
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -32,8 +33,8 @@ public:
         return m_lastError;
     }
 
-    void togglePause() { m_paused.store(!m_paused.load()); }
-    void setPaused(bool p) { m_paused.store(p); }
+    void togglePause();
+    void setPaused(bool p);
     void skip(float deltaSec);
     void setVolume(float vol);
     float volume() const { return m_volume.load(std::memory_order_relaxed); }
@@ -99,9 +100,13 @@ private:
     std::atomic<bool> m_audioReady{false};   // True while decoder allows mixHook to consume ring
     std::atomic<bool> m_inMixHook{false};    // Dekker handshake for race-free seek flush
 
+    mutable std::mutex m_stateMu;
+    std::condition_variable m_stateCv;
+
     std::atomic<double> m_base{0.0};
     std::atomic<uint64_t> m_heard{0};
     std::atomic<uint64_t> m_wallStart{0};
+    std::atomic<uint64_t> m_pausedAtNs{0};
 };
 
 } // namespace chrysalis

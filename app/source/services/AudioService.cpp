@@ -101,18 +101,25 @@ bool isAudioFile(const fs::path& p) {
     return ext == ".mp3" || ext == ".ogg" || ext == ".wav" || ext == ".flac" || ext == ".opus";
 }
 
-void scanMusicDir(const char* dir, std::vector<std::string>& out) {
+void scanMusicDir(const char* dir, std::vector<std::string>& out,
+                  const std::atomic<bool>* cancel = nullptr) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) return;
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return;
+    if (!fs::is_directory(dir, ec) || ec) return;
     std::vector<std::string> found;
-    auto it = fs::directory_iterator(dir, ec);
-    auto end = fs::directory_iterator();
-    for (; !ec && it != end; it.increment(ec)) {
+    auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+    const auto end = fs::directory_iterator();
+    while (!ec && it != end) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return;
         std::error_code fec;
-        if (!it->is_regular_file(fec) || fec) continue;
-        std::string fn = it->path().filename().string();
-        if (fn.empty() || fn[0] == '.') continue;
-        if (isAudioFile(it->path())) found.push_back(it->path().string());
+        if (it->is_regular_file(fec) && !fec) {
+            std::string fn = it->path().filename().string();
+            if (!fn.empty() && fn[0] != '.' && isAudioFile(it->path())) {
+                found.push_back(it->path().string());
+            }
+        }
+        ec.clear();
+        it.increment(ec);
     }
     std::sort(found.begin(), found.end());
     for (auto& s : found) {
@@ -165,8 +172,8 @@ bool openSdlMixerDevice() {
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
         return false;
     Mix_Init(MIX_INIT_MP3 | MIX_INIT_OGG | MIX_INIT_FLAC | MIX_INIT_OPUS);
-    // 48000 Hz + 4096 samples matches Switch audout native rate & CardsNX buffer size!
-    if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 4096) < 0) {
+    // 48000 Hz + 2048 samples (~42.7 ms/buf) halves audout double-buffer exit drain safely (H-03).
+    if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 2048) < 0) {
         Mix_Quit();
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         return false;
@@ -235,14 +242,15 @@ void readSfxBytesList(const std::string& overrideDir,
     }
 }
 
-void collectPlaylist(const std::string& themeBgmPath, std::vector<std::string>& out) {
+void collectPlaylist(const std::string& themeBgmPath, std::vector<std::string>& out,
+                     const std::atomic<bool>* cancel = nullptr) {
     out.clear();
     if (!themeBgmPath.empty()) {
         out.push_back(themeBgmPath);
     }
-    scanMusicDir(Config::kMusicDir, out);
-    scanMusicDir("sdmc:/switch/SwitchU/music", out);
-    scanMusicDir("sdmc:/config/SwitchU/music", out);
+    scanMusicDir(Config::kMusicDir, out, cancel);
+    scanMusicDir("sdmc:/switch/SwitchU/music", out, cancel);
+    scanMusicDir("sdmc:/config/SwitchU/music", out, cancel);
 }
 } // namespace
 
@@ -271,7 +279,7 @@ void AudioService::startAsync() {
         if (ok && !m_openCancel.load()) {
             readSfxBytesList(sfxDir, sfxPack, [this]() { return m_openCancel.load(); }, sfxBytes);
             if (!m_openCancel.load()) {
-                collectPlaylist(bgmPath, playlist);
+                collectPlaylist(bgmPath, playlist, &m_openCancel);
             }
         }
         {
@@ -332,13 +340,19 @@ bool AudioService::finishOpenOnMainThread() {
     // Always install preloaded SFX immediately so UI has instant sound on Frame 0
     applyLoadedSfxChunks(sfxBytes);
 
+    m_consecutiveBgmFailures = 0;
+    m_playlistFailedAll = false;
+    m_retryAfterMs = 0;
+
     if (m_themeDirtyWhileOpening) {
         const bool preview = m_previewPendingWhileOpening;
         m_themeDirtyWhileOpening = false;
         m_previewPendingWhileOpening = false;
         m_loadedSfxPack = -1;
         requestSfxReloadAsync(m_pendingSfxDir, m_sfxPack, preview);
-        buildPlaylist(m_pendingBgmPath);
+        m_playlist = std::move(playlist);
+        m_trackIdx = 0;
+        requestPlaylistScanAsync(m_pendingBgmPath);
     } else {
         m_loadedSfxDir = m_pendingSfxDir;
         m_loadedSfxPack = m_sfxPack;
@@ -353,7 +367,7 @@ bool AudioService::finishOpenOnMainThread() {
     if (m_sleeping.load()) {
         Mix_Pause(-1);
         SDL_PauseAudio(1);
-    } else {
+    } else if (!m_bgmScanPending) {
         playCurrentTrack(true);
     }
     return true;
@@ -376,10 +390,20 @@ bool AudioService::initialize() {
 
 void AudioService::requestStop() {
     m_openCancel.store(true);
-    m_sfxStop.store(true);
-    m_sfxGen.fetch_add(1);
+    // Lock each CV's mutex around stop/cancel flag mutations to prevent lost wakeups (C-05).
+    {
+        std::lock_guard<std::mutex> lk(m_sfxMutex);
+        m_sfxStop.store(true);
+        m_sfxGen.fetch_add(1, std::memory_order_acq_rel);
+    }
     m_sfxCv.notify_all();
-    m_bgmLoadCancel.store(true);
+    {
+        std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+        m_bgmWorkerStop.store(true);
+        m_bgmLoadCancel.store(true);
+        m_bgmGen.fetch_add(1, std::memory_order_acq_rel);
+    }
+    m_bgmLoadCv.notify_all();
 }
 
 void AudioService::shutdown() {
@@ -393,8 +417,24 @@ void AudioService::shutdown() {
         m_sfxReadyPending = false;
         m_sfxReadyPreview = false;
         for (auto& v : m_sfxPendingBytes) { v.clear(); v.shrink_to_fit(); }
+        m_sfxStop.store(false);
     }
-    m_sfxStop.store(false);
+
+    if (m_bgmLoader.joinable()) m_bgmLoader.join();
+    {
+        std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+        m_bgmJobPending = false;
+        m_bgmScanPending = false;
+        m_bgmScanReady = false;
+        m_bgmScannedPlaylist.clear();
+        m_bgmReadyPending = false;
+        m_bgmPendingBytes.clear();
+        m_bgmPendingBytes.shrink_to_fit();
+        m_bgmPendingPath.clear();
+        m_bgmLoading.store(false);
+        m_bgmLoadCancel.store(false);
+        m_bgmWorkerStop.store(false);
+    }
 
     if (!m_ready) {
         // Handle edge case where async thread opened SDL audio right before shutdown()
@@ -416,8 +456,6 @@ void AudioService::shutdown() {
         return;
     }
 
-    m_bgmLoadCancel.store(true);
-    if (m_bgmLoader.joinable()) m_bgmLoader.join();
     Mix_SetPostMix(nullptr, nullptr);
     switube::native::pcm::setOutputRate(0);
     Mix_HaltMusic();
@@ -428,12 +466,6 @@ void AudioService::shutdown() {
     if (m_bgm) { Mix_FreeMusic(m_bgm); m_bgm = nullptr; }
     m_bgmBuf.clear();
     m_bgmBuf.shrink_to_fit();
-    {
-        std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
-        m_bgmReadyPending = false;
-        m_bgmPendingBytes.clear();
-        m_bgmPendingBytes.shrink_to_fit();
-    }
     Mix_CloseAudio();
     Mix_Quit();
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -444,6 +476,9 @@ void AudioService::shutdown() {
     m_loadedSfxDir.clear();
     m_loadedSfxPack = -1;
     m_loadedTrackPath.clear();
+    m_consecutiveBgmFailures = 0;
+    m_playlistFailedAll = false;
+    m_retryAfterMs = 0;
     m_lastAudioActiveMs.store(0, std::memory_order_relaxed);
     m_fftSeq.store(0, std::memory_order_relaxed);
     m_fftReadSeq = 0;
@@ -530,9 +565,115 @@ void AudioService::requestSfxReloadAsync(const std::string& overrideDir, int pac
     m_sfxCv.notify_one();
 }
 
-void AudioService::buildPlaylist(const std::string& themeBgmPath) {
-    collectPlaylist(themeBgmPath, m_playlist);
-    m_trackIdx = 0;
+void AudioService::ensureBgmWorkerStartedLocked() {
+    if (!m_bgmLoader.joinable()) {
+        m_bgmWorkerStop.store(false);
+        m_bgmLoader = std::thread([this]() {
+            while (!m_bgmWorkerStop.load()) {
+                try {
+                    bgmWorkerLoop();
+                    break;
+                } catch (...) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+        });
+    }
+}
+
+void AudioService::bgmWorkerLoop() {
+    moveToWorkerCores();
+    while (true) {
+        bool doScan = false;
+        std::string scanThemePath;
+        uint64_t scanGen = 0;
+        bool doLoad = false;
+        std::string loadPath;
+        bool loadFadeIn = true;
+        uint64_t loadGen = 0;
+
+        {
+            std::unique_lock<std::mutex> lk(m_bgmLoadMutex);
+            m_bgmLoadCv.wait(lk, [this]() {
+                return m_bgmWorkerStop.load() || m_bgmScanPending || m_bgmJobPending;
+            });
+            if (m_bgmWorkerStop.load()) break;
+
+            if (m_bgmScanPending) {
+                doScan = true;
+                m_bgmScanPending = false;
+                scanThemePath = m_bgmScanThemePath;
+                scanGen = m_bgmScanGen;
+            } else if (m_bgmJobPending) {
+                doLoad = true;
+                m_bgmJobPending = false;
+                loadPath = m_bgmJobPath;
+                loadFadeIn = m_bgmJobFadeIn;
+                loadGen = m_bgmJobGen;
+                if (m_bgmGen.load(std::memory_order_acquire) == loadGen) {
+                    m_bgmLoadCancel.store(false, std::memory_order_release);
+                    m_bgmLoading.store(true, std::memory_order_release);
+                } else {
+                    doLoad = false;
+                }
+            }
+        }
+
+        if (doScan) {
+            std::vector<std::string> scanned;
+            collectPlaylist(scanThemePath, scanned, &m_bgmWorkerStop);
+            if (!m_bgmWorkerStop.load()) {
+                std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+                if (m_bgmScanGen == scanGen && !m_bgmWorkerStop.load()) {
+                    m_bgmScannedPlaylist = std::move(scanned);
+                    m_bgmScanReady = true;
+                }
+            }
+        }
+
+        if (doLoad) {
+            constexpr size_t kMaxRamTrackBytes = 12u * 1024u * 1024u;
+            std::vector<uint8_t> bytes;
+            if (loadPath == kAmbientDayKey) {
+                if (!m_bgmLoadCancel.load(std::memory_order_relaxed)) {
+                    bytes = synthesizeCozyAmbientBgmWav(false, 24000, m_bgmLoadCancel);
+                }
+            } else if (loadPath == kAmbientNightKey) {
+                if (!m_bgmLoadCancel.load(std::memory_order_relaxed)) {
+                    bytes = synthesizeCozyAmbientBgmWav(true, 24000, m_bgmLoadCancel);
+                }
+            } else {
+                readFilePosixCancellable(loadPath, kMaxRamTrackBytes, m_bgmLoadCancel, bytes);
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+                if (!m_bgmWorkerStop.load() && !m_bgmLoadCancel.load(std::memory_order_acquire) &&
+                    m_bgmGen.load(std::memory_order_acquire) == loadGen) {
+                    m_bgmPendingPath = std::move(loadPath);
+                    m_bgmPendingFadeIn = loadFadeIn;
+                    m_bgmPendingBytes = std::move(bytes);
+                    m_bgmReadyPending = true;
+                }
+                if (!m_bgmJobPending) {
+                    m_bgmLoading.store(false, std::memory_order_release);
+                }
+            }
+        }
+    }
+    m_bgmLoading.store(false, std::memory_order_release);
+}
+
+void AudioService::requestPlaylistScanAsync(const std::string& themeBgmPath) {
+    if (!m_ready) return;
+    {
+        std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+        ++m_bgmScanGen;
+        m_bgmScanThemePath = themeBgmPath;
+        m_bgmScanPending = true;
+        m_bgmScanReady = false;
+        ensureBgmWorkerStartedLocked();
+    }
+    m_bgmLoadCv.notify_one();
 }
 
 bool AudioService::shouldUseAmbientBgm() const {
@@ -542,7 +683,7 @@ bool AudioService::shouldUseAmbientBgm() const {
 }
 
 void AudioService::playCurrentTrack(bool fadeIn) {
-    if (!m_ready) return;
+    if (!m_ready || m_playlistFailedAll) return;
     const bool useAmbient = shouldUseAmbientBgm();
     if (!useAmbient && m_playlist.empty()) return;
     const bool canStart = m_bgmEnabled && !m_externalMusic && !m_sleeping.load();
@@ -569,49 +710,35 @@ void AudioService::playCurrentTrack(bool fadeIn) {
         return;
     }
 
-    // Don't double-spawn if already loading this exact path
-    if (m_bgmLoading.load() && m_bgmPendingPath == path) return;
-
-    m_bgmLoadCancel.store(true);
-    if (m_bgmLoader.joinable()) m_bgmLoader.join();
-
-    m_bgmLoadCancel.store(false);
-    m_bgmLoading.store(true);
+    // Queue onto persistent CV-driven BGM worker — zero UI-thread join! (H-03, M-15)
     {
         std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+        if (m_bgmLoading.load(std::memory_order_acquire) &&
+            (m_bgmJobPending ? m_bgmJobPath : m_bgmPendingPath) == path &&
+            !m_bgmLoadCancel.load(std::memory_order_acquire)) {
+            return;
+        }
+        const uint64_t gen = m_bgmGen.fetch_add(1, std::memory_order_acq_rel) + 1u;
+        m_bgmLoadCancel.store(true, std::memory_order_release);
         m_bgmReadyPending = false;
-        m_bgmPendingPath = path;
-        m_bgmPendingFadeIn = fadeIn;
         m_bgmPendingBytes.clear();
+        m_bgmPendingPath = path;
+        m_bgmJobPath = path;
+        m_bgmJobFadeIn = fadeIn;
+        m_bgmJobGen = gen;
+        m_bgmJobPending = true;
+        m_bgmLoading.store(true, std::memory_order_release);
+        ensureBgmWorkerStartedLocked();
     }
-
-    // Load file (up to 12 MiB) or synthesize seamless 16s Cozy Ambient WAV asynchronously on worker core!
-    std::string loadPath = path;
-    m_bgmLoader = std::thread([this, loadPath]() {
-        moveToWorkerCores();
-        try {
-            constexpr size_t kMaxRamTrackBytes = 12u * 1024u * 1024u;
-            std::vector<uint8_t> bytes;
-            if (loadPath == kAmbientDayKey) {
-                if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(false, 24000);
-            } else if (loadPath == kAmbientNightKey) {
-                if (!m_bgmLoadCancel.load()) bytes = synthesizeCozyAmbientBgmWav(true, 24000);
-            } else {
-                readFilePosixCancellable(loadPath, kMaxRamTrackBytes, m_bgmLoadCancel, bytes);
-            }
-            if (!m_bgmLoadCancel.load()) {
-                std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
-                m_bgmPendingBytes = std::move(bytes);
-                m_bgmReadyPending = true;
-            }
-        } catch (...) {}
-        m_bgmLoading.store(false);
-    });
+    m_bgmLoadCv.notify_one();
 }
 
 void AudioService::reloadThemeAudio(const std::string& sfxDir, const std::string& bgmPath) {
     m_pendingSfxDir = sfxDir;
     m_pendingBgmPath = bgmPath;
+    m_consecutiveBgmFailures = 0;
+    m_playlistFailedAll = false;
+    m_retryAfterMs = 0;
     if (!m_ready) {
         if (m_openStarted) m_themeDirtyWhileOpening = true;
         return;
@@ -619,13 +746,8 @@ void AudioService::reloadThemeAudio(const std::string& sfxDir, const std::string
     if (sfxDir != m_loadedSfxDir || m_sfxPack != m_loadedSfxPack) {
         requestSfxReloadAsync(sfxDir, m_sfxPack, false);
     }
-    buildPlaylist(bgmPath);
-    if (!shouldUseAmbientBgm() && m_playlist.empty()) {
-        if (Mix_PlayingMusic()) Mix_FadeOutMusic(250);
-        m_loadedTrackPath.clear();
-    } else {
-        playCurrentTrack(true);
-    }
+    // Scan music directories asynchronously on the BGM worker (M-15).
+    requestPlaylistScanAsync(bgmPath);
 }
 
 void AudioService::setSfxPack(int pack) {
@@ -663,6 +785,9 @@ void AudioService::setAmbientBgmMode(int mode) {
     m_ambientBgmMode = clamped;
     m_ambientManualOverride = false;
     m_ambientIsNight = isNightHourNow();
+    m_consecutiveBgmFailures = 0;
+    m_playlistFailedAll = false;
+    m_retryAfterMs = 0;
     if (!m_ready) return;
 
     if (shouldUseAmbientBgm()) {
@@ -673,8 +798,10 @@ void AudioService::setAmbientBgmMode(int mode) {
         // Cancel any pending ambient synthesis job so it can't start after user turned ambient Off
         {
             std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
-            if (isAmbientKey(m_bgmPendingPath)) {
-                m_bgmLoadCancel.store(true);
+            if (isAmbientKey(m_bgmPendingPath) || isAmbientKey(m_bgmJobPath)) {
+                m_bgmGen.fetch_add(1, std::memory_order_acq_rel);
+                m_bgmLoadCancel.store(true, std::memory_order_release);
+                m_bgmJobPending = false;
                 m_bgmReadyPending = false;
             }
         }
@@ -724,6 +851,31 @@ void AudioService::update() {
         }
     }
 
+    // 1b. Pick up completed async music directory scan (M-15).
+    bool scanReady = false;
+    std::vector<std::string> scannedPlaylist;
+    {
+        std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+        if (m_bgmScanReady) {
+            scanReady = true;
+            m_bgmScanReady = false;
+            scannedPlaylist = std::move(m_bgmScannedPlaylist);
+        }
+    }
+    if (scanReady) {
+        m_playlist = std::move(scannedPlaylist);
+        m_trackIdx = 0;
+        m_consecutiveBgmFailures = 0;
+        m_playlistFailedAll = false;
+        m_retryAfterMs = 0;
+        if (!shouldUseAmbientBgm() && m_playlist.empty()) {
+            if (Mix_PlayingMusic()) Mix_FadeOutMusic(250);
+            m_loadedTrackPath.clear();
+        } else {
+            playCurrentTrack(true);
+        }
+    }
+
     // 2. Pick up completed background BGM file read / Cozy Ambient synthesis on UI thread
     bool ready = false;
     bool fadeIn = true;
@@ -759,12 +911,22 @@ void AudioService::update() {
                 m_bgmBuf.shrink_to_fit();
             }
         }
-        if (!m_bgm && !isAmb) {
-            m_bgm = Mix_LoadMUS(path.c_str());
-        }
+        // Never fall back to synchronous UI-thread Mix_LoadMUS(path) (SD I/O on audout thread, M-15).
         if (!m_bgm) {
-            m_retryAfterMs = audioNowMs() + 2000ULL;
+            ++m_consecutiveBgmFailures;
+            m_loadedTrackPath.clear();
+            if (isAmb || m_playlist.empty() ||
+                m_consecutiveBgmFailures >= static_cast<int>(m_playlist.size())) {
+                // Stop retrying after 1 full failed pass (no infinite 2 s retry loop, M-15).
+                m_playlistFailedAll = true;
+                m_retryAfterMs = 0;
+            } else {
+                m_trackIdx = (m_trackIdx + 1) % static_cast<int>(m_playlist.size());
+                m_retryAfterMs = audioNowMs() + 150ULL;
+            }
         } else {
+            m_consecutiveBgmFailures = 0;
+            m_playlistFailedAll = false;
             m_retryAfterMs = 0;
             if (m_bgmEnabled && !m_externalMusic && !m_sleeping.load()) {
                 Mix_VolumeMusic(static_cast<int>(m_bgmVol * MIX_MAX_VOLUME));
@@ -776,7 +938,7 @@ void AudioService::update() {
     }
 
     const bool useAmbient = shouldUseAmbientBgm();
-    if (!m_bgmEnabled || m_externalMusic || m_sleeping.load() || m_bgmLoading.load()) return;
+    if (!m_bgmEnabled || m_externalMusic || m_sleeping.load() || m_bgmLoading.load() || m_playlistFailedAll) return;
     if (!useAmbient && m_playlist.empty()) return;
 
     const uint64_t nowMs = audioNowMs();
@@ -834,6 +996,9 @@ void AudioService::resumeFromSleep() {
 
 std::string AudioService::nextTrack() {
     if (!m_ready) return {};
+    m_consecutiveBgmFailures = 0;
+    m_playlistFailedAll = false;
+    m_retryAfterMs = 0;
     if (shouldUseAmbientBgm()) {
         m_ambientManualOverride = true;
         m_ambientIsNight = !m_ambientIsNight;
@@ -860,10 +1025,16 @@ std::string AudioService::currentTrackName() const {
 }
 
 void AudioService::setVolumes(bool sfxOn, float sfxVol, bool bgmOn, float bgmVol) {
+    const bool bgmReEnabled = (!m_bgmEnabled && bgmOn);
     m_sfxEnabled = sfxOn;
     m_sfxVol = std::clamp(sfxVol, 0.f, 1.f);
     m_bgmEnabled = bgmOn;
     m_bgmVol = std::clamp(bgmVol, 0.f, 1.f);
+    if (bgmReEnabled) {
+        m_consecutiveBgmFailures = 0;
+        m_playlistFailedAll = false;
+        m_retryAfterMs = 0;
+    }
 
     if (!m_ready) return;
     Mix_Volume(-1, static_cast<int>(m_sfxVol * MIX_MAX_VOLUME));
@@ -871,7 +1042,7 @@ void AudioService::setVolumes(bool sfxOn, float sfxVol, bool bgmOn, float bgmVol
     // P1 FIX: Do NOT couple YouTube Music / media volume to HOME bgmVolume!
     if (m_bgmEnabled && !m_externalMusic && !m_sleeping.load()) {
         if (Mix_PausedMusic()) Mix_ResumeMusic();
-        else if (!Mix_PlayingMusic()) playCurrentTrack(true);
+        else if (!Mix_PlayingMusic() && !m_playlistFailedAll) playCurrentTrack(true);
     } else if (!m_bgmEnabled && Mix_PlayingMusic()) {
         Mix_FadeOutMusic(250);
     }

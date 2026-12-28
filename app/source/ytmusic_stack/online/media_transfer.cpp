@@ -45,11 +45,16 @@ std::string trimLine(std::string s) {
 }
 
 bool fetchSimple(CURL* handle, const std::string& targetUrl,
+                 const std::atomic<bool>& cancelled,
                  std::vector<std::uint8_t>& outBytes,
                  std::size_t maxBytes,
                  long& outStatus, CURLcode& outRc) {
     outBytes.clear();
     outStatus = 0;
+    if (cancelled.load(std::memory_order_relaxed)) {
+        outRc = CURLE_ABORTED_BY_CALLBACK;
+        return false;
+    }
     curl_easy_setopt(handle, CURLOPT_URL, targetUrl.c_str());
     curl_easy_setopt(handle, CURLOPT_RANGE, static_cast<const char*>(nullptr));
 
@@ -82,7 +87,9 @@ bool fetchSimple(CURL* handle, const std::string& targetUrl,
         });
 
     auto reset = [&] { outBytes.clear(); };
-    outRc = switchu::tls::perform(handle, targetUrl, switchu::tls::kHomeCerts, reset);
+    outRc = switchu::tls::perform(
+        handle, targetUrl, switchu::tls::kHomeCerts, reset,
+        [&cancelled]() { return cancelled.load(std::memory_order_relaxed); });
     curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &outStatus);
     return (outRc == CURLE_OK && outStatus >= 200 && outStatus < 300);
 }
@@ -143,7 +150,7 @@ std::string transferHlsAudio(const std::string& manifestUrl,
     long status = 0;
     CURLcode rc = CURLE_OK;
 
-    if (!fetchSimple(handle, manifestUrl, buf, 2 * 1024 * 1024, status, rc)) {
+    if (!fetchSimple(handle, manifestUrl, cancelled, buf, 2 * 1024 * 1024, status, rc)) {
         if (cancelled) return "Audio request cancelled.";
         if (status >= 400) return "Audio playlist returned HTTP " + std::to_string(status) + ".";
         return std::string("Audio playlist failed: ") + curl_easy_strerror(rc) + ".";
@@ -153,7 +160,7 @@ std::string transferHlsAudio(const std::string& manifestUrl,
     if (playlist.find("#EXTINF:") == std::string::npos) {
         std::string audioUri = pickAudioPlaylistFromMaster(playlist);
         if (audioUri.empty()) return "No HLS audio stream found in playlist.";
-        if (!fetchSimple(handle, audioUri, buf, 2 * 1024 * 1024, status, rc)) {
+        if (!fetchSimple(handle, audioUri, cancelled, buf, 2 * 1024 * 1024, status, rc)) {
             if (cancelled) return "Audio request cancelled.";
             if (status >= 400) return "Audio variant returned HTTP " + std::to_string(status) + ".";
             return std::string("Audio variant failed: ") + curl_easy_strerror(rc) + ".";
@@ -177,7 +184,7 @@ std::string transferHlsAudio(const std::string& manifestUrl,
         bool ok = false;
         for (int attempt = 0; attempt < 2 && !cancelled; ++attempt) {
             if (attempt > 0) curl_easy_setopt(handle, CURLOPT_FRESH_CONNECT, 1L);
-            ok = fetchSimple(handle, segments[i], buf, 4 * 1024 * 1024, status, rc);
+            ok = fetchSimple(handle, segments[i], cancelled, buf, 4 * 1024 * 1024, status, rc);
             if (attempt > 0) curl_easy_setopt(handle, CURLOPT_FRESH_CONNECT, 0L);
             if (ok && !buf.empty()) break;
         }
@@ -292,7 +299,9 @@ std::string transferAudio(const std::string& url, std::uint64_t expectedBytes,
         curl_easy_setopt(handle, CURLOPT_RANGE, request.c_str());
         const auto reset = [&] { response.bytes.clear(); response.hasRange = false; };
         reset();
-        const auto rc = switchu::tls::perform(handle, url, switchu::tls::kHomeCerts, reset);
+        const auto rc = switchu::tls::perform(
+            handle, url, switchu::tls::kHomeCerts, reset,
+            [&cancelled]() { return cancelled.load(std::memory_order_relaxed); });
         long status = 0;
         curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
         if (cancelled) return "Audio request cancelled.";

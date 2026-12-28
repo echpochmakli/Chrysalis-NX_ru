@@ -163,6 +163,18 @@ class YtMusicClient {
   YtAuthConfig auth_;
   std::function<void(const YtAuthConfig&)> refreshCb_;
   std::string visitorData_;
+  std::string getVisitorData() const {
+    std::lock_guard<std::mutex> lk(authMutex_);
+    return visitorData_;
+  }
+  void setVisitorData(std::string v) {
+    std::lock_guard<std::mutex> lk(authMutex_);
+    visitorData_ = std::move(v);
+  }
+  void clearVisitorData() {
+    std::lock_guard<std::mutex> lk(authMutex_);
+    visitorData_.clear();
+  }
   void ensureVisitorData();
 
   std::string httpGetWithBearer(const std::string& url, const std::string& bearer, long* outHttpCode = nullptr);

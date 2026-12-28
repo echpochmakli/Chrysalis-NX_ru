@@ -53,9 +53,10 @@ public:
     size_t runningCount() const;
     size_t bootEnabledCount() const;
 
-    // Hard safety protect-list: refuses disabling Chrysalis/QLaunch (0100000000001000)
-    // and critical Atmosphère / Horizon OS system IDs (0100000000000000..0100000000000042,
-    // 010000000000100D).
+    // Hard safety protect-list: refuses modifying Chrysalis/QLaunch and all HOS System
+    // Applets (0100000000001000..0100000000001FFF), core HOS/Atmosphère sysmodules
+    // (0100000000000000..010000000000005F, keeping 0100000000000069 sys-dvr toggleable),
+    // and Atmosphère ams_mitm (010041544D530000).
     static bool isProtected(uint64_t tid);
 
     // Fallback friendly name for well-known Atmosphère sysmodule TIDs (empty if unknown).

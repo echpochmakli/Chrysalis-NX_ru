@@ -4,6 +4,7 @@
 #include <SDL2/SDL_mixer.h>
 #include <switch.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,7 @@ struct CapsaStreamReader {
     uint64_t size = 0;
     uint64_t pos = 0;
     int64_t cachedBlock = -1;
+    size_t cachedBytes = 0;
     std::vector<uint8_t> blockBuf;
 
     CapsaStreamReader() : blockBuf(kCapsaBlockSize) {}
@@ -56,12 +58,15 @@ struct CapsaStreamReader {
             Result rc = capsaReadMovieDataFromAlbumMovieReadStream(
                 r->stream, static_cast<s64>(blk), r->blockBuf.data(), kCapsaBlockSize, &actual);
             if (R_FAILED(rc)) return AVERROR(EIO);
+            if (actual == 0) return AVERROR_EOF;
             r->cachedBlock = static_cast<int64_t>(blk);
+            r->cachedBytes = static_cast<size_t>(std::min<u64>(actual, kCapsaBlockSize));
         }
 
         const size_t offInBlk = static_cast<size_t>(r->pos - blk);
+        if (offInBlk >= r->cachedBytes) return AVERROR_EOF;
         const uint64_t remFile = r->size - r->pos;
-        const size_t remBlk = static_cast<size_t>(kCapsaBlockSize) - offInBlk;
+        const size_t remBlk = r->cachedBytes - offInBlk;
         const size_t take = std::min<size_t>(static_cast<size_t>(bufSize),
                                              std::min<size_t>(remBlk, static_cast<size_t>(remFile)));
         if (take == 0) return AVERROR_EOF;
@@ -170,9 +175,10 @@ void VideoPlayer::pushAudioSamples(const int16_t* samples, uint32_t sampleCount)
 }
 
 void VideoPlayer::resetAudioRingSafe() {
-    // Dekker handshake: stop mixHook from reading ring, wait for any in-flight callback to exit
+    // Dekker handshake: stop mixHook from reading ring and wait unconditionally for any
+    // in-flight callback to exit so ring indices are never mutated concurrently (M-13).
     m_audioReady.store(false, std::memory_order_seq_cst);
-    while (m_inMixHook.load(std::memory_order_seq_cst) && !m_stop.load(std::memory_order_relaxed)) {
+    while (m_inMixHook.load(std::memory_order_seq_cst)) {
         napMs(1);
     }
     m_ringRead.store(0u, std::memory_order_relaxed);
@@ -180,7 +186,11 @@ void VideoPlayer::resetAudioRingSafe() {
 }
 
 void VideoPlayer::close() {
-    m_stop.store(true);
+    {
+        std::lock_guard<std::mutex> lk(m_stateMu);
+        m_stop.store(true);
+    }
+    m_stateCv.notify_all();
     m_audioReady.store(false, std::memory_order_seq_cst);
 #ifdef __SWITCH__
     if (m_nxThreadActive) {
@@ -222,9 +232,38 @@ bool VideoPlayer::takeFrame(std::vector<uint8_t>& rgba, int& w, int& h) {
     return true;
 }
 
+void VideoPlayer::togglePause() {
+    setPaused(!m_paused.load());
+}
+
+void VideoPlayer::setPaused(bool p) {
+    {
+        std::lock_guard<std::mutex> lk(m_stateMu);
+        const bool prev = m_paused.exchange(p);
+        if (prev != p) {
+            if (p) {
+                m_pausedAtNs.store(nowNs(), std::memory_order_release);
+            } else {
+                const uint64_t pAt = m_pausedAtNs.exchange(0, std::memory_order_acq_rel);
+                if (pAt != 0) {
+                    const uint64_t now = nowNs();
+                    if (now > pAt) {
+                        m_wallStart.fetch_add(now - pAt, std::memory_order_acq_rel);
+                    }
+                }
+            }
+        }
+    }
+    m_stateCv.notify_all();
+}
+
 void VideoPlayer::skip(float deltaSec) {
-    m_seekBy.store(m_seekBy.load() + deltaSec);
-    m_seekWanted.store(true);
+    {
+        std::lock_guard<std::mutex> lk(m_stateMu);
+        m_seekBy.store(m_seekBy.load() + deltaSec);
+        m_seekWanted.store(true);
+    }
+    m_stateCv.notify_all();
 }
 
 // Lock-free real-time SDL_mixer audout callback: ZERO mutexes, ZERO allocations, ZERO vector::erase!
@@ -276,13 +315,18 @@ void VideoPlayer::mixHook(void* self, uint8_t* stream, int len) {
 double VideoPlayer::clockSec() const {
     const int rate = m_rate.load(std::memory_order_relaxed);
     if (rate > 0) return m_base.load() + static_cast<double>(m_heard.load()) / rate;
-    return m_base.load() + static_cast<double>(nowNs() - m_wallStart.load()) / 1e9;
+    // Freeze wall clock while paused so audio-less videos never drift (M-13).
+    const uint64_t pAt = m_pausedAtNs.load(std::memory_order_acquire);
+    const uint64_t ref = (pAt != 0) ? pAt : nowNs();
+    const uint64_t start = m_wallStart.load(std::memory_order_acquire);
+    return m_base.load() + ((ref > start) ? static_cast<double>(ref - start) / 1e9 : 0.0);
 }
 
 bool VideoPlayer::startSource(Source src) {
     close();
     m_stop.store(false);
     m_paused.store(false);
+    m_pausedAtNs.store(0, std::memory_order_release);
     m_ended.store(false);
     m_failed.store(false);
     m_seekWanted.store(false);
@@ -524,20 +568,46 @@ void VideoPlayer::run(Source src) {
     AVFrame* aFrame = av_frame_alloc();
     std::deque<AVPacket*> videoQueue;
     const AVRational vtb = fmt->streams[vi]->time_base;
-    uint64_t pausedAt = 0;
+    const AVRational atb = (ai >= 0) ? fmt->streams[ai]->time_base : AVRational{1, 1};
     bool demuxEof = false;
     bool videoFlushed = false;
     bool audioFlushed = false;
+    bool needSeedClock = true;
+    bool needPreviewFrame = false;
+
+    auto seedClock = [&](double ptsSec) {
+        std::lock_guard<std::mutex> lk(m_stateMu);
+        const uint64_t t = nowNs();
+        m_base.store(ptsSec);
+        m_heard.store(0);
+        m_wallStart.store(t, std::memory_order_release);
+        m_pausedAtNs.store(m_paused.load() ? t : 0, std::memory_order_release);
+        needSeedClock = false;
+    };
 
     auto clearVideoQueue = [&]() {
         for (AVPacket* p : videoQueue) av_packet_free(&p);
         videoQueue.clear();
     };
 
+    auto flushSwr = [&]() {
+        if (!swr) return;
+        const int cap = 4096;
+        const size_t need = static_cast<size_t>(cap) * 2u;
+        if (swrOutBuf.size() < need) swrOutBuf.resize(need);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(swrOutBuf.data());
+        for (int i = 0; i < 8; ++i) {
+            if (swr_convert(swr, &dst, cap, nullptr, 0) <= 0) break;
+        }
+    };
+
     auto decodeAudioPacket = [&](const AVPacket* pkt) {
         if (!ac || !swr) return;
         if (avcodec_send_packet(ac, pkt) < 0) return;
         while (!m_stop.load() && avcodec_receive_frame(ac, aFrame) == 0) {
+            if (needSeedClock && aFrame->best_effort_timestamp != AV_NOPTS_VALUE) {
+                seedClock(std::max(0.0, aFrame->best_effort_timestamp * av_q2d(atb)));
+            }
             const int cap = swr_get_out_samples(swr, aFrame->nb_samples);
             if (cap > 0) {
                 const size_t need = static_cast<size_t>(cap) * 2u;
@@ -587,31 +657,49 @@ void VideoPlayer::run(Source src) {
         }
     };
 
-    // Pre-buffer initial audio chunk BEFORE enabling audio consumption so audio clock starts at 0.000s cleanly!
+    // Pre-buffer initial audio chunk BEFORE enabling audio consumption so audio clock starts cleanly!
+    {
+        std::lock_guard<std::mutex> lk(m_stateMu);
+        const uint64_t t = nowNs();
+        m_base.store(0.0);
+        m_heard.store(0);
+        m_wallStart.store(t, std::memory_order_release);
+        m_pausedAtNs.store(m_paused.load() ? t : 0, std::memory_order_release);
+    }
     pumpAudioAhead();
-    m_base.store(0.0);
-    m_heard.store(0);
-    m_wallStart.store(nowNs());
     if (m_rate.load(std::memory_order_relaxed) > 0 && m_hooked.load(std::memory_order_acquire)) {
         m_audioReady.store(true, std::memory_order_seq_cst);
     }
 
-    auto presentFrame = [&](AVFrame* f) {
+    auto presentFrame = [&](AVFrame* f, bool previewOnly) {
         const double pts = (f->best_effort_timestamp == AV_NOPTS_VALUE)
-            ? clockSec() : (f->best_effort_timestamp * av_q2d(vtb));
-        while (!m_stop.load() && !m_seekWanted.load() && (m_paused.load() || clockSec() + 0.005 < pts)) {
-            if (m_paused.load() && !pausedAt) pausedAt = nowNs();
-            pumpAudioAhead();
-            // If audio stream has completely drained at EOF, don't stall on final video frames
-            if (m_rate.load(std::memory_order_relaxed) > 0 && demuxEof && queuedAudioFrames() == 0) break;
-            napMs(4);
+            ? clockSec() : std::max(0.0, f->best_effort_timestamp * av_q2d(vtb));
+        if (needSeedClock) {
+            seedClock(pts);
         }
-        if (pausedAt && !m_paused.load()) {
-            m_wallStart.store(m_wallStart.load() + (nowNs() - pausedAt));
-            pausedAt = 0;
+        if (!previewOnly) {
+            while (!m_stop.load() && !m_seekWanted.load() && (m_paused.load() || clockSec() + 0.005 < pts)) {
+                if (m_paused.load()) {
+                    std::unique_lock<std::mutex> lk(m_stateMu);
+                    m_stateCv.wait(lk, [&]() {
+                        return m_stop.load() || m_seekWanted.load() || !m_paused.load();
+                    });
+                    continue;
+                }
+                pumpAudioAhead();
+                // If audio stream has completely drained at EOF, don't stall on final video frames
+                if (m_rate.load(std::memory_order_relaxed) > 0 && demuxEof && queuedAudioFrames() == 0) break;
+                const double remMs = (pts - clockSec()) * 1000.0;
+                if (remMs <= 2.0) break;
+                const int waitMs = std::clamp(static_cast<int>(remMs - 1.0), 1, 15);
+                std::unique_lock<std::mutex> lk(m_stateMu);
+                m_stateCv.wait_for(lk, std::chrono::milliseconds(waitMs), [&]() {
+                    return m_stop.load() || m_seekWanted.load() || m_paused.load();
+                });
+            }
+            if (m_stop.load() || m_seekWanted.load()) return;
+            if (clockSec() > pts + 0.12) return; // Late frame: drop to stay locked to audio (CardsNX!)
         }
-        if (m_stop.load() || m_seekWanted.load()) return;
-        if (clockSec() > pts + 0.12) return; // Late frame: drop to stay locked to audio (CardsNX!)
 
         int outW = f->width, outH = f->height;
         if (outW <= 0 || outH <= 0) return;
@@ -641,30 +729,48 @@ void VideoPlayer::run(Source src) {
 
     auto drainVideo = [&]() {
         while (!m_stop.load() && !m_seekWanted.load() && avcodec_receive_frame(vc, vFrame) == 0) {
-            presentFrame(vFrame);
+            const bool preview = needPreviewFrame;
+            presentFrame(vFrame, preview);
             av_frame_unref(vFrame);
+            if (preview) {
+                needPreviewFrame = false;
+                break;
+            }
         }
     };
 
     while (!m_stop.load()) {
         if (m_seekWanted.exchange(false)) {
-            const float by = m_seekBy.exchange(0.f);
+            if (m_stop.load()) break;
+            float by = 0.f;
+            {
+                std::lock_guard<std::mutex> lk(m_stateMu);
+                by = m_seekBy.exchange(0.f);
+            }
             const double target = std::clamp(clockSec() + by, 0.0,
                                              std::max(0.0, static_cast<double>(m_dur.load()) - 0.5));
             resetAudioRingSafe();
+            if (m_stop.load()) break;
             av_seek_frame(fmt, -1, static_cast<int64_t>(target * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
             clearVideoQueue();
             avcodec_flush_buffers(vc);
             if (ac) avcodec_flush_buffers(ac);
+            flushSwr();
             demuxEof = false;
             videoFlushed = false;
             audioFlushed = false;
+            needSeedClock = true;
+            needPreviewFrame = m_paused.load();
             m_ended.store(false);
-            m_base.store(target);
-            m_pos.store(static_cast<float>(target));
-            m_heard.store(0);
-            m_wallStart.store(nowNs());
-            pausedAt = m_paused.load() ? nowNs() : 0;
+            {
+                std::lock_guard<std::mutex> lk(m_stateMu);
+                const uint64_t t = nowNs();
+                m_base.store(target);
+                m_pos.store(static_cast<float>(target));
+                m_heard.store(0);
+                m_wallStart.store(t, std::memory_order_release);
+                m_pausedAtNs.store(m_paused.load() ? t : 0, std::memory_order_release);
+            }
             pumpAudioAhead();
             if (m_rate.load(std::memory_order_relaxed) > 0 && m_hooked.load(std::memory_order_acquire) &&
                 !m_stop.load()) {
@@ -672,14 +778,12 @@ void VideoPlayer::run(Source src) {
             }
             continue;
         }
-        if (m_paused.load()) {
-            if (!pausedAt) pausedAt = nowNs();
-            napMs(20);
+        if (m_paused.load() && !needPreviewFrame) {
+            std::unique_lock<std::mutex> lk(m_stateMu);
+            m_stateCv.wait(lk, [&]() {
+                return m_stop.load() || m_seekWanted.load() || !m_paused.load();
+            });
             continue;
-        }
-        if (pausedAt) {
-            m_wallStart.store(m_wallStart.load() + (nowNs() - pausedAt));
-            pausedAt = 0;
         }
 
         pumpAudioAhead();
@@ -727,15 +831,22 @@ void VideoPlayer::run(Source src) {
             videoFlushed = true;
             avcodec_send_packet(vc, nullptr);
             drainVideo();
+            needPreviewFrame = false;
             continue;
         }
 
         // Wait for remaining buffered audio to finish playing, then mark ended (stays alive for A=Replay!)
         if (m_rate.load(std::memory_order_relaxed) == 0 || queuedAudioFrames() == 0) {
             m_ended.store(true);
-            napMs(25);
+            std::unique_lock<std::mutex> lk(m_stateMu);
+            m_stateCv.wait(lk, [&]() {
+                return m_stop.load() || m_seekWanted.load();
+            });
         } else {
-            napMs(15);
+            std::unique_lock<std::mutex> lk(m_stateMu);
+            m_stateCv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
+                return m_stop.load() || m_seekWanted.load();
+            });
         }
     }
 

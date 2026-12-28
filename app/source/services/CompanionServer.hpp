@@ -61,6 +61,8 @@ struct CompanionCallbacks {
 
     // Optional override to supply album items (if unset, CompanionServer scans caps:a & SD directly)
     std::function<std::vector<CompanionAlbumItem>()> listAlbum;
+    // Optional cancellable album lister (preferred over listAlbum when provided; M-07)
+    std::function<std::vector<CompanionAlbumItem>(const std::function<bool()>& shouldStop)> listAlbumCancellable;
     // Optional override to load raw bytes for a custom album item (thumb=true for thumbnail)
     std::function<bool(const std::string& id, bool thumb,
                        std::vector<uint8_t>& outBytes, std::string& outMime)> loadAlbumAsset;
@@ -133,8 +135,11 @@ private:
 
     void serverLoop();
     void handleClient(int clientFd);
-    bool readHttpRequest(int clientFd, HttpRequest& outReq, int& outStatusError);
-    void dispatchRequest(int clientFd, const HttpRequest& req);
+    bool readHttpHeaders(int clientFd, HttpRequest& outReq, std::string& outLeftover, int& outStatusError);
+    bool readHttpBody(int clientFd, HttpRequest& req, const std::string& leftover,
+                      size_t contentLength, int& outStatusError);
+    void dispatchRequest(int clientFd, HttpRequest& req, const std::string& leftover,
+                         size_t contentLength);
 
     void handleApiStatus(int clientFd);
     void handleApiKeys(int clientFd, const HttpRequest& req);
@@ -157,6 +162,8 @@ private:
     bool streamMemoryWithRange(int fd, const uint8_t* data, size_t totalLen, const char* contentType,
                                const std::string& rangeHeader, const std::string& downloadFilename,
                                bool headOnly);
+    bool streamCapsaMovieWithRange(int fd, const void* fileIdPtr, const std::string& rangeHeader,
+                                   const std::string& downloadFilename, bool headOnly);
 
     static bool queryLanIp(std::string& outIp);
     static std::string generateToken();

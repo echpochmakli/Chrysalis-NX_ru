@@ -1,10 +1,14 @@
 #include "core/Config.hpp"
+#include "core/WorkerAffinity.hpp"
 #include <switchu/sd_commit.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -45,6 +49,117 @@ bool computeFileSig(const char* path, uint64_t& outSize, uint64_t& outHash) {
     }
     std::fclose(f);
     return true;
+}
+
+// Single coalescing background config writer (keeps fsdevCommitDevice("sdmc") off the UI thread!)
+struct AsyncConfigWriter {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable doneCv;
+    std::thread worker;
+    std::string pendingJson;
+    bool hasPending = false;
+    bool writing = false;
+    bool stop = false;
+    uint64_t lastSize = 0;
+    uint64_t lastHash = 0;
+    bool hasWrittenSig = false;
+
+    static bool writeAtomicDisk(const std::string& serialized, uint64_t& outSz, uint64_t& outHash) {
+        const std::string tmpPath = std::string(Config::kConfigPath) + ".tmp";
+        const std::string bakPath = std::string(Config::kConfigPath) + ".bak";
+        std::ofstream out(tmpPath, std::ios::trunc);
+        if (!out.is_open()) return false;
+        out << serialized << '\n';
+        out.flush();
+        const bool good = out.good();
+        out.close();
+        std::error_code ec;
+        if (!good) {
+            fs::remove(tmpPath, ec);
+            return false;
+        }
+        if (fs::exists(Config::kConfigPath, ec)) {
+            fs::remove(bakPath, ec);
+            ec.clear();
+            fs::rename(Config::kConfigPath, bakPath, ec);
+        }
+        ec.clear();
+        fs::rename(tmpPath, Config::kConfigPath, ec);
+        if (!ec) {
+            switchu::commitSdCard("chrysalis_config");
+            fs::remove(bakPath, ec);
+            computeFileSig(Config::kConfigPath, outSz, outHash);
+            return true;
+        }
+        return false;
+    }
+
+    void ensureStartedLocked() {
+        if (worker.joinable()) return;
+        stop = false;
+        worker = std::thread([this]() {
+            moveToWorkerCores();
+            while (true) {
+                std::string payload;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [this]() { return stop || hasPending; });
+                    if (!hasPending) {
+                        if (stop) break;
+                        continue;
+                    }
+                    payload = std::move(pendingJson);
+                    pendingJson.clear();
+                    hasPending = false;
+                    writing = true;
+                }
+                uint64_t sz = 0, h = 0;
+                const bool ok = writeAtomicDisk(payload, sz, h);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (ok) {
+                        lastSize = sz;
+                        lastHash = h;
+                        hasWrittenSig = true;
+                    }
+                    writing = false;
+                }
+                doneCv.notify_all();
+            }
+        });
+    }
+
+    void enqueue(std::string serialized) {
+        std::lock_guard<std::mutex> lk(mu);
+        ensureStartedLocked();
+        pendingJson = std::move(serialized);
+        hasPending = true;
+        cv.notify_one();
+    }
+
+    void flush(uint64_t& outSz, uint64_t& outHash, bool& outHasSig) {
+        std::unique_lock<std::mutex> lk(mu);
+        doneCv.wait(lk, [this]() { return !hasPending && !writing; });
+        outSz = lastSize;
+        outHash = lastHash;
+        outHasSig = hasWrittenSig;
+    }
+
+    void shutdown() {
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            doneCv.wait(lk, [this]() { return !hasPending && !writing; });
+            stop = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+};
+
+AsyncConfigWriter& cfgWriter() {
+    static AsyncConfigWriter w;
+    return w;
 }
 } // namespace
 
@@ -170,6 +285,8 @@ void Config::load() {
                 showPlatformBadges = j["show_platform_badges"].get<bool>();
             if (j.contains("show_greeting_banner") && j["show_greeting_banner"].is_boolean())
                 showGreetingBanner = j["show_greeting_banner"].get<bool>();
+            if (j.contains("music_service") && j["music_service"].is_number_integer())
+                musicService = std::clamp(j["music_service"].get<int>(), 0, 1);
 
             if (j.contains("active_theme_pack") && j["active_theme_pack"].is_string())
                 activeThemePack = j["active_theme_pack"].get<std::string>();
@@ -355,6 +472,13 @@ void Config::load() {
 }
 
 bool Config::reloadIfChangedOnDisk() {
+    uint64_t wSz = 0, wHash = 0;
+    bool wHas = false;
+    cfgWriter().flush(wSz, wHash, wHas);
+    if (wHas) {
+        m_diskSize = wSz;
+        m_diskHash = wHash;
+    }
     std::error_code ec;
     const bool hasOverride = fs::is_regular_file(kOverridePath, ec) && !ec;
     uint64_t sz = 0, h = 0;
@@ -366,128 +490,132 @@ bool Config::reloadIfChangedOnDisk() {
     return true;
 }
 
-void Config::save() const {
-    ensureDirsOnce();
+void Config::flushPendingSaves() {
+    uint64_t sz = 0, h = 0;
+    bool has = false;
+    cfgWriter().flush(sz, h, has);
+}
 
+void Config::shutdownWriter() {
+    cfgWriter().shutdown();
+}
+
+static std::string serializeConfigJson(const Config& self) {
     nlohmann::json j;
     j["config_version"]           = 4;
-    j["visual_mode"]              = static_cast<int>(visualMode);
-    j["layout_mode"]              = static_cast<int>(layoutMode);
-    j["sort_mode"]                = static_cast<int>(sortMode);
-    j["preferred_browser"]        = static_cast<int>(preferredBrowser);
-    j["shelf_rows"]               = shelfRows;
-    j["clock_24h"]                = use24HourClock;
-    j["show_homebrew_folder"]     = showHomebrewFolder;
-    j["show_ports_retro_on_home"] = showPortsRetroOnHome;
-    j["auto_fetch_sgdb"]          = autoFetchSgdb;
-    j["auto_check_updates"]       = autoCheckUpdates;
-    j["auto_day_night_theme"]     = autoDayNightTheme;
-    j["lock_screen_enabled"]      = lockScreenEnabled;
-    j["show_soc_temp_pill"]       = showSocTempPill;
-    j["hero_high_quality"]        = heroHighQuality;
-    j["gift_wrap_new_installs"]   = giftWrapNewInstalls;
-    j["enable_sfx"]               = enableSfx;
-    j["enable_bgm"]               = enableBgm;
-    j["sfx_volume"]               = sfxVolume;
-    j["bgm_volume"]               = bgmVolume;
-    j["adaptive_accent_glow"]     = adaptiveAccentGlow;
-    j["show_now_playing_pill"]    = showNowPlayingPill;
-    j["show_fft_visualizer"]      = showFftVisualizer;
-    j["zero_key_art_fallback"]    = zeroKeyArtFallback;
-    j["oled_idle_dim"]            = oledIdleDim;
-    j["media_volume"]             = mediaVolume;
-    j["custom_lock_wallpaper"]    = customLockWallpaper;
-    j["return_anim_style"]        = returnAnimStyle;
-    j["sfx_pack"]                 = std::clamp(sfxPack, 0, 5);
-    j["ambient_bgm_mode"]         = std::clamp(ambientBgmMode, 0, 2);
-    j["accent_preset"]            = std::clamp(accentPreset, 0, 5);
-    j["grid_columns"]             = std::clamp(gridColumns, 4, 7);
-    j["folder_placement"]         = std::clamp(folderPlacement, 0, 2);
-    j["show_category_pills"]      = showCategoryPills;
-    j["tactile_haptics"]          = tactileHaptics;
-    j["zl_zr_page_skip"]          = zlZrPageSkip;
-    j["folder_peek_icons"]        = folderPeekIcons;
-    j["show_platform_badges"]     = showPlatformBadges;
-    j["show_greeting_banner"]     = showGreetingBanner;
-    j["active_theme_pack"]        = activeThemePack;
-    j["sgdb_api_key"]             = sgdbApiKey;
-    j["ra_username"]              = raUsername;
-    j["ra_api_key"]               = raApiKey;
-    j["default_user_uid"]         = defaultUserUidHex;
-    j["discord_rpc_enabled"]      = discordRpcEnabled;
-    j["discord_companion_url"]    = discordCompanionUrl;
-    j["discord_webhook_url"]      = discordWebhookUrl;
-    j["discord_bot_token"]        = discordBotToken;
-    j["discord_channel_id"]       = discordChannelId;
+    j["visual_mode"]              = static_cast<int>(self.visualMode);
+    j["layout_mode"]              = static_cast<int>(self.layoutMode);
+    j["sort_mode"]                = static_cast<int>(self.sortMode);
+    j["preferred_browser"]        = static_cast<int>(self.preferredBrowser);
+    j["shelf_rows"]               = self.shelfRows;
+    j["clock_24h"]                = self.use24HourClock;
+    j["show_homebrew_folder"]     = self.showHomebrewFolder;
+    j["show_ports_retro_on_home"] = self.showPortsRetroOnHome;
+    j["auto_fetch_sgdb"]          = self.autoFetchSgdb;
+    j["auto_check_updates"]       = self.autoCheckUpdates;
+    j["auto_day_night_theme"]     = self.autoDayNightTheme;
+    j["lock_screen_enabled"]      = self.lockScreenEnabled;
+    j["show_soc_temp_pill"]       = self.showSocTempPill;
+    j["hero_high_quality"]        = self.heroHighQuality;
+    j["gift_wrap_new_installs"]   = self.giftWrapNewInstalls;
+    j["enable_sfx"]               = self.enableSfx;
+    j["enable_bgm"]               = self.enableBgm;
+    j["sfx_volume"]               = self.sfxVolume;
+    j["bgm_volume"]               = self.bgmVolume;
+    j["adaptive_accent_glow"]     = self.adaptiveAccentGlow;
+    j["show_now_playing_pill"]    = self.showNowPlayingPill;
+    j["show_fft_visualizer"]      = self.showFftVisualizer;
+    j["zero_key_art_fallback"]    = self.zeroKeyArtFallback;
+    j["oled_idle_dim"]            = self.oledIdleDim;
+    j["media_volume"]             = self.mediaVolume;
+    j["custom_lock_wallpaper"]    = self.customLockWallpaper;
+    j["return_anim_style"]        = self.returnAnimStyle;
+    j["sfx_pack"]                 = std::clamp(self.sfxPack, 0, 5);
+    j["ambient_bgm_mode"]         = std::clamp(self.ambientBgmMode, 0, 2);
+    j["accent_preset"]            = std::clamp(self.accentPreset, 0, 5);
+    j["grid_columns"]             = std::clamp(self.gridColumns, 4, 7);
+    j["folder_placement"]         = std::clamp(self.folderPlacement, 0, 2);
+    j["show_category_pills"]      = self.showCategoryPills;
+    j["tactile_haptics"]          = self.tactileHaptics;
+    j["zl_zr_page_skip"]          = self.zlZrPageSkip;
+    j["folder_peek_icons"]        = self.folderPeekIcons;
+    j["show_platform_badges"]     = self.showPlatformBadges;
+    j["show_greeting_banner"]     = self.showGreetingBanner;
+    j["music_service"]            = std::clamp(self.musicService, 0, 1);
+    j["active_theme_pack"]        = self.activeThemePack;
+    j["sgdb_api_key"]             = self.sgdbApiKey;
+    j["ra_username"]              = self.raUsername;
+    j["ra_api_key"]               = self.raApiKey;
+    j["default_user_uid"]         = self.defaultUserUidHex;
+    j["discord_rpc_enabled"]      = self.discordRpcEnabled;
+    j["discord_companion_url"]    = self.discordCompanionUrl;
+    j["discord_webhook_url"]      = self.discordWebhookUrl;
+    j["discord_bot_token"]        = self.discordBotToken;
+    j["discord_channel_id"]       = self.discordChannelId;
 
     nlohmann::json favs = nlohmann::json::array();
     char buf[20];
-    for (uint64_t tid : favoriteTitleIds) {
+    for (uint64_t tid : self.favoriteTitleIds) {
         std::snprintf(buf, sizeof(buf), "%016lX", static_cast<unsigned long>(tid));
         favs.push_back(std::string(buf));
     }
     j["favorites"]      = favs;
-    j["hidden_keys"]    = hiddenKeys;
-    j["custom_names"]   = customNames;
-    j["seen_gift_keys"] = seenGiftKeys;
+    j["hidden_keys"]    = self.hiddenKeys;
+    j["custom_names"]   = self.customNames;
+    j["seen_gift_keys"] = self.seenGiftKeys;
 
     nlohmann::json cfArr = nlohmann::json::array();
-    for (const auto& cf : customFolders) {
+    for (const auto& cf : self.customFolders) {
         cfArr.push_back({{"name", cf.name}, {"keys", cf.keys}});
     }
     j["custom_folders"] = cfArr;
-    j["custom_order"]   = customOrder;
+    j["custom_order"]   = self.customOrder;
     nlohmann::json cfoObj = nlohmann::json::object();
-    for (const auto& [fk, keys] : customFolderOrders) {
+    for (const auto& [fk, keys] : self.customFolderOrders) {
         if (!fk.empty() && !keys.empty()) cfoObj[fk] = keys;
     }
     j["custom_folder_orders"] = cfoObj;
 
     nlohmann::json hcObj = nlohmann::json::object();
-    for (const auto& [k, hc] : heroCrops) {
+    for (const auto& [k, hc] : self.heroCrops) {
         hcObj[k] = {{"panX", hc.panX}, {"panY", hc.panY}, {"zoom", hc.zoom}, {"dim", hc.dim}};
     }
     j["hero_crops"] = hcObj;
 
     nlohmann::json gsObj = nlohmann::json::object();
-    for (const auto& [k, st] : gameStatus) {
+    for (const auto& [k, st] : self.gameStatus) {
         if (!k.empty() && st >= 1 && st <= 5) {
             gsObj[k] = static_cast<int>(st);
         }
     }
     j["game_status"] = gsObj;
 
-    std::string serialized;
     try {
-        serialized = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+        return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     } catch (...) {
-        return;
+        return {};
     }
+}
 
-    const std::string tmpPath = std::string(kConfigPath) + ".tmp";
-    const std::string bakPath = std::string(kConfigPath) + ".bak";
-    std::ofstream out(tmpPath, std::ios::trunc);
-    if (!out.is_open()) return;
-    out << serialized << '\n';
-    out.flush();
-    const bool good = out.good();
-    out.close();
-    std::error_code ec;
-    if (!good) {
-        fs::remove(tmpPath, ec);
-        return;
+void Config::save() const {
+    ensureDirsOnce();
+    std::string serialized = serializeConfigJson(*this);
+    if (serialized.empty()) return;
+    cfgWriter().enqueue(std::move(serialized));
+}
+
+void Config::saveSync() const {
+    ensureDirsOnce();
+    std::string serialized = serializeConfigJson(*this);
+    if (!serialized.empty()) {
+        cfgWriter().enqueue(std::move(serialized));
     }
-    if (fs::exists(kConfigPath, ec)) {
-        fs::remove(bakPath, ec);
-        ec.clear();
-        fs::rename(kConfigPath, bakPath, ec);
-    }
-    ec.clear();
-    fs::rename(tmpPath, kConfigPath, ec);
-    if (!ec) {
-        switchu::commitSdCard("chrysalis_config");
-        fs::remove(bakPath, ec);
-        computeFileSig(kConfigPath, m_diskSize, m_diskHash);
+    uint64_t sz = 0, h = 0;
+    bool has = false;
+    cfgWriter().flush(sz, h, has);
+    if (has) {
+        m_diskSize = sz;
+        m_diskHash = h;
     }
 }
 

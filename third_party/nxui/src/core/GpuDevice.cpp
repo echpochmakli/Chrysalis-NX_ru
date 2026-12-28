@@ -264,6 +264,9 @@ int GpuDevice::beginFrame() {
     // command memory / vertex buffer before we overwrite them.
     m_frameFences[m_slot].wait();
 
+    // Reclaim any evicted texture memory whose GPU frames have finished (0 waitIdle!)
+    pumpRetiredImageMemory(false);
+
     // Reset command buffer and re-feed its memory (clear invalidates memory
     // tracking — following the deko3d sample framework pattern).
     m_cmdbuf[m_slot].clear();
@@ -522,6 +525,13 @@ dk::UniqueMemBlock GpuDevice::allocImageMemory(uint32_t size) {
     if (size == 0 || size > UINT32_MAX - (kGpuAlign - 1))
         return {};
     size = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
+    if ((size > m_imageBudget || m_imageMemUsed > m_imageBudget - size || !hasSafeProcessHeadroom(size)) &&
+        !m_retiredMemBlocks.empty()) {
+        // Reclaim deferred retired textures immediately before refusing on tight VRAM/RAM pools
+        waitForTextureUploads();
+        waitIdle();
+        pumpRetiredImageMemory(true);
+    }
     if (size > m_imageBudget || m_imageMemUsed > m_imageBudget - size) {
         GpuDevice::logGpu( "[GpuDevice] image budget exceeded (%llu + %u > %llu), skipping\n",
                      (unsigned long long)m_imageMemUsed, size,
@@ -541,6 +551,43 @@ dk::UniqueMemBlock GpuDevice::allocImageMemory(uint32_t size) {
     }
     m_imageMemUsed += size;
     return blk;
+}
+
+void GpuDevice::deferFreeImageMemory(dk::UniqueMemBlock&& block, uint32_t size) {
+    if (!block) {
+        if (size > 0) freeImageMemory(size);
+        return;
+    }
+    if (!m_queue || !m_dev) {
+        // Device already shutting down
+        block = {};
+        if (size > 0) {
+            size = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
+            m_imageMemUsed = (size <= m_imageMemUsed) ? (m_imageMemUsed - size) : 0;
+        }
+        return;
+    }
+    const uint32_t aligned = (size > 0) ? ((size + kGpuAlign - 1) & ~(kGpuAlign - 1)) : 0u;
+    m_retiredMemBlocks.push_back(RetiredMemBlock{std::move(block), aligned, m_frameCount + 4});
+}
+
+void GpuDevice::pumpRetiredImageMemory(bool forceAll) {
+    if (m_retiredMemBlocks.empty())
+        return;
+    size_t write = 0;
+    for (size_t i = 0; i < m_retiredMemBlocks.size(); ++i) {
+        auto& item = m_retiredMemBlocks[i];
+        if (forceAll || item.readyFrame <= m_frameCount) {
+            if (item.size > 0) {
+                m_imageMemUsed = (item.size <= m_imageMemUsed) ? (m_imageMemUsed - item.size) : 0;
+            }
+            item.block = {};
+        } else {
+            if (write != i) m_retiredMemBlocks[write] = std::move(item);
+            ++write;
+        }
+    }
+    m_retiredMemBlocks.resize(write);
 }
 
 void GpuDevice::freeImageMemory(uint32_t size) {
@@ -566,6 +613,11 @@ GpuDevice::ImageAlloc GpuDevice::allocImageFromPool(uint32_t size, uint32_t alig
         return {};
     if (alignment < kGpuAlign) alignment = kGpuAlign;
     size = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
+    if ((size > m_imageBudget || m_imageMemUsed > m_imageBudget - size) && !m_retiredMemBlocks.empty()) {
+        waitForTextureUploads();
+        waitIdle();
+        pumpRetiredImageMemory(true);
+    }
     if (size > m_imageBudget || m_imageMemUsed > m_imageBudget - size) {
         GpuDevice::logGpu( "[GpuDevice] pool budget exceeded (%llu + %u > %llu)\n",
                      (unsigned long long)m_imageMemUsed, size,
@@ -588,6 +640,11 @@ GpuDevice::ImageAlloc GpuDevice::allocImageFromPool(uint32_t size, uint32_t alig
     uint32_t chunkSize = std::max(kImageChunkSize, size);
     chunkSize = (chunkSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
 
+    if (!hasSafeProcessHeadroom(chunkSize) && !m_retiredMemBlocks.empty()) {
+        waitForTextureUploads();
+        waitIdle();
+        pumpRetiredImageMemory(true);
+    }
     if (!hasSafeProcessHeadroom(chunkSize)) {
         GpuDevice::logGpu("[GpuDevice] pool refusing %u chunk bytes (low process/heap headroom)\n", chunkSize);
         return {};
@@ -826,6 +883,7 @@ void GpuDevice::shutdown() {
         endTextureUploadBatch();
     waitForTextureUploads();
     if (m_queue) m_queue.waitIdle();
+    pumpRetiredImageMemory(true);
     m_swapchain    = {};
     for (int i = 0; i < NUM_FB; ++i)
         m_cmdbuf[i] = {};

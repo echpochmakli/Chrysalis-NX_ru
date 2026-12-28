@@ -150,6 +150,10 @@ public:
     void resetImagePool();
     dk::UniqueMemBlock allocImageMemory(uint32_t size);
     void freeImageMemory(uint32_t size);
+    // Defer destruction of a texture's dk::MemBlock by 4 frames so evictions
+    // and Hero/Logo swaps NEVER stall the UI thread with gpu.waitIdle().
+    void deferFreeImageMemory(dk::UniqueMemBlock&& block, uint32_t size);
+    void pumpRetiredImageMemory(bool forceAll = false);
 
     // Dynamic image cache budget scales cleanly with available process heap
     // (QLaunch runs with 96–288 MiB heap; standalone NRO with 208 MiB) while
@@ -301,6 +305,13 @@ private:
         uint32_t used = 0;
     };
     std::vector<ImagePoolChunk> m_imageChunks;
+
+    struct RetiredMemBlock {
+        dk::UniqueMemBlock block;
+        uint32_t size = 0;
+        uint64_t readyFrame = 0;
+    };
+    std::vector<RetiredMemBlock> m_retiredMemBlocks;
 #else
     SDL_Window*   m_sdlWindow   = nullptr;
     SDL_Renderer* m_sdlRenderer = nullptr;

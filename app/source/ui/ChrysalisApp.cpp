@@ -250,6 +250,10 @@ bool ChrysalisApp::onCreate() {
     m_social.initialize(m_cfg);
     m_updater.initialize(!m_safeModeRecovery && m_cfg.autoCheckUpdates);
     m_hbUpdater.initialize();
+    m_musicService = std::clamp(m_cfg.musicService, 0, 1);
+    if (!m_safeModeRecovery) {
+        m_spotify.initialize();
+    }
     if (!m_safeModeRecovery && m_discord.hasSavedAccount()) {
         m_discord.activate();
     }
@@ -310,7 +314,10 @@ void ChrysalisApp::onDestroy() {
     syncExternalConfigAfterMtp(false);
     m_discord.beginShutdown();
     m_ytMusic.shutdown();
-    m_cfg.save();
+    m_spotify.shutdown();
+    m_spotifyCoverTex = nxui::Texture{};
+    m_cfg.saveSync();
+    Config::shutdownWriter();
     m_sgdb.shutdown();
     m_ra.shutdown();
     m_social.shutdown();
@@ -387,6 +394,7 @@ bool ChrysalisApp::wantsActiveFrameRate() const {
     const float artOp = m_sgdb.artworkOpacity();
     if (artOp > 0.005f && artOp < 0.995f) return true;
     if (m_artPickerOpen && (m_sgdb.candidateSearchLoading() || m_sgdb.hasPendingThumbs())) return true;
+    if (m_musicOpen && m_musicService == 1 && m_spotifySnap.now.active && m_spotifySnap.now.playing) return true;
 
     // Live FFT spectrum visualizer whenever visible & audio is active
     // (HOME mini-FFT drops to Calm/Deep Idle after 25s untouched so battery stays great!)
@@ -1487,7 +1495,8 @@ void ChrysalisApp::enterSleepState() {
     syncExternalConfigAfterMtp(false);
     m_audio.pauseForSleep();
     m_discord.sleep();
-    m_cfg.save();
+    m_spotify.setSleeping(true);
+    m_cfg.saveSync();
 }
 
 void ChrysalisApp::wakeFromSleepState() {
@@ -1506,6 +1515,7 @@ void ChrysalisApp::wakeFromSleepState() {
         m_ytMusic.setPaused(false);
     }
     m_discord.wake();
+    m_spotify.setSleeping(false);
     if (m_cfg.lockScreenEnabled) {
         m_lockScreenOpen = true;
         m_lockUnlockTaps = 0;
@@ -2103,6 +2113,30 @@ void ChrysalisApp::onUpdate(float dt) {
         m_audio.startAsync();
     }
     m_ytMusic.update();
+    m_spotify.setWatching((m_musicOpen && m_musicService == 1) ||
+                          (m_overlay == OverlayScreen::QuickDrawer && m_spotify.signedIn()));
+    if (m_spotify.signedIn() || (m_musicOpen && m_musicService == 1)) {
+        const uint64_t prevSpRev = m_spotifySnapRev;
+        m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
+        if (m_spotifySnapRev != prevSpRev) {
+            app().requestRedraw();
+        }
+        img::DecodedImage spCov;
+        if (m_spotify.takeDecodedCover(spCov) && spCov.valid()) {
+            m_spotifyCoverTex.loadFromPixels(gpu, ren, spCov.rgba.data(), spCov.width, spCov.height);
+            app().requestRedraw();
+        }
+        if (std::string spErr = m_spotify.takeError(); !spErr.empty()) {
+            showToast(spErr, 3.0f);
+        }
+    }
+    if (m_spotifyVolPending >= 0) {
+        m_spotifyVolSendTimer -= dt;
+        if (m_spotifyVolSendTimer <= 0.f) {
+            m_spotify.setVolume(m_spotifyVolPending);
+            m_spotifyVolPending = -1;
+        }
+    }
     m_audio.setExternalMusicActive(m_ytMusic.isActive() || m_snapshotsVideoOpen);
     m_audio.update();
 
@@ -3098,11 +3132,18 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
                 return;
             }
         }
-        // Floating Now Playing Pill tap -> YouTube Music (if active) or Quick Drawer (if HOME BGM)
+        // Floating Now Playing Pill tap -> YouTube Music / Spotify (if active) or Quick Drawer (if HOME BGM)
         if (m_nowPlayingPillRect.width > 10.f && m_nowPlayingPillRect.expanded(4.f).contains(tx, ty)) {
             resetHoldState();
-            if (m_ytMusic.isActive()) openMusicOverlay();
-            else openQuickDrawer();
+            if (m_ytMusic.isActive()) {
+                m_musicService = 0;
+                openMusicOverlay();
+            } else if (m_spotifySnap.signedIn && m_spotifySnap.now.active) {
+                m_musicService = 1;
+                openMusicOverlay();
+            } else {
+                openQuickDrawer();
+            }
             return;
         }
         // Per-Game Screenshot Quick-Badge tap -> jumps straight to Snapshots at that game's newest shot!
@@ -4050,18 +4091,22 @@ void ChrysalisApp::renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget
         return;
     }
     const bool ytActive = m_ytMusic.isActive();
+    const bool spActive = !ytActive && m_spotifySnap.signedIn && m_spotifySnap.now.active && !m_spotifySnap.now.track.empty();
     std::string trackLabel;
     if (ytActive) {
         const auto yt = m_ytMusic.nowPlayingSummary();
         trackLabel = yt.title.empty() ? "YouTube Music" : yt.title;
         if (!yt.artist.empty()) trackLabel += " • " + yt.artist;
+    } else if (spActive) {
+        trackLabel = m_spotifySnap.now.track;
+        if (!m_spotifySnap.now.artist.empty()) trackLabel += " • " + m_spotifySnap.now.artist;
     } else if (m_cfg.enableBgm && !m_safeModeRecovery && m_audio.isReady()) {
         trackLabel = m_audio.currentTrackName();
     }
     if (trackLabel.empty()) return;
 
     const auto& pal = m_theme.palette();
-    const bool showMiniFft = m_cfg.showFftVisualizer && m_fftActive;
+    const bool showMiniFft = m_cfg.showFftVisualizer && m_fftActive && !spActive;
     const float fftW = showMiniFft ? 48.f : 0.f;
     const std::string ell = draw::ellipsize(trackLabel, m_fonts.micro, showMiniFft ? 190.f : 230.f);
     const nxui::Vec2 tsz = m_fonts.micro.measure(ell);
@@ -4084,7 +4129,8 @@ void ChrysalisApp::renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget
 
     const nxui::Color pillBg = pal.isDark ? nxui::Color(0x161B24DCu) : pal.surfacePill;
     draw::drawSurface(ren, pill, pillH * 0.5f, pal, glassTarget, pal.useLiquidGlass ? nullptr : &pillBg);
-    const nxui::Color accent = ytActive ? nxui::Color(0xFF4258FFu) : pal.accentMint;
+    const nxui::Color accent = ytActive ? nxui::Color(0xFF4258FFu)
+                             : (spActive ? nxui::Color(0x1ED760FFu) : pal.accentMint);
     ren.drawRoundedRectOutline(pill, accent.withAlpha(0.70f), pillH * 0.5f, 1.3f);
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
@@ -6351,6 +6397,10 @@ void ChrysalisApp::handleQuickDrawerInput(const NavDirs& nav, float dt) {
             if (col == 0)      { m_ytMusic.prev(); m_audio.play(SoundId::Tab); }
             else if (col == 1) { m_ytMusic.togglePause(); m_audio.play(SoundId::Select); }
             else               { m_ytMusic.next(); m_audio.play(SoundId::Tab); }
+        } else if (m_spotifySnap.signedIn && m_spotifySnap.now.active) {
+            if (col == 0)      { m_spotify.prevTrack(); m_audio.play(SoundId::Tab); }
+            else if (col == 1) { m_spotify.togglePlayPause(); m_audio.play(SoundId::Select); }
+            else               { m_spotify.nextTrack(); m_audio.play(SoundId::Tab); }
         } else {
             if (col == 1) {
                 m_cfg.enableBgm = !m_cfg.enableBgm;
@@ -6744,12 +6794,16 @@ void ChrysalisApp::renderQuickDrawer(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(npBox, npFoc ? pal.accentMint.withAlpha(0.8f) : pal.cardDivider, 18.f, npFoc ? 1.5f : 1.0f);
 
     const bool ytAct = m_ytMusic.isActive();
+    const bool spAct = !ytAct && m_spotifySnap.signedIn && m_spotifySnap.now.active;
     std::string npTitle = "No Music Playing";
     bool npPaused = false;
     if (ytAct) {
         const auto yt = m_ytMusic.nowPlayingSummary();
         npTitle = yt.title.empty() ? "YouTube Music" : yt.title;
         npPaused = yt.paused;
+    } else if (spAct) {
+        npTitle = m_spotifySnap.now.track.empty() ? "Spotify Connect" : m_spotifySnap.now.track;
+        npPaused = !m_spotifySnap.now.playing;
     } else if (m_cfg.enableBgm && !m_safeModeRecovery) {
         std::string tr = m_audio.currentTrackName();
         if (!tr.empty()) npTitle = tr;
@@ -6759,7 +6813,8 @@ void ChrysalisApp::renderQuickDrawer(nxui::Renderer& ren) {
     }
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
                             {npBox.x + 18.f, npBox.y + 20.f},
-                            ytAct ? nxui::Color(0xFF4258FFu) : pal.accentMint, 17.f);
+                            ytAct ? nxui::Color(0xFF4258FFu)
+                                  : (spAct ? nxui::Color(0x1ED760FFu) : pal.accentMint), 17.f);
     ren.drawText(draw::ellipsize(npTitle, m_fonts.small, npBox.width - 116.f),
                  {npBox.x + 32.f, npBox.y + 11.f}, &m_fonts.small, pal.textPrimary);
     if (m_cfg.showFftVisualizer && m_fftActive) {

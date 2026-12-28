@@ -60,30 +60,110 @@ bool playlistHasTrack(const YtSavedPlaylist& pl, const std::string& trackId) {
 }
 } // namespace
 
+void ChrysalisApp::switchMusicService(int service) {
+    const int target = std::clamp(service, 0, 1);
+    if (target == m_musicService) return;
+    if (m_musicService == 1 && m_spotifySnap.loginState == SpotifyLoginState::Waiting) {
+        m_spotify.cancelQrLogin();
+    }
+    m_musicService = target;
+    m_cfg.musicService = target;
+    m_cfg.save();
+    m_playlistPickerOpen = false;
+    if (m_musicService == 0) {
+        if (!m_musicFeedLoaded) {
+            m_musicFeedLoaded = true;
+            m_ytMusic.requestHomeFeed();
+        }
+        showToast("Switched to YouTube Music", 1.5f);
+    } else {
+        m_spotify.initialize();
+        m_spotify.setWatching(true);
+        m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
+        if (!m_spotifySnap.signedIn) {
+            m_spotifyTab = 4;
+            m_spotifyCursor = 0;
+        }
+        showToast("Switched to Spotify Connect", 1.5f);
+    }
+    m_audio.play(SoundId::Tab);
+    triggerHapticTick(0.05f, 10);
+    app().requestRedraw();
+}
+
+void ChrysalisApp::drawMusicServiceSwitcher(nxui::Renderer& ren, const nxui::Rect& leftCard) {
+    const auto& pal = m_theme.palette();
+    const nxui::Rect wrap{leftCard.x + 18.f, leftCard.y + 18.f, 248.f, 34.f};
+    ren.drawRoundedRect(wrap, pal.isDark ? nxui::Color(0x13171FFFu) : pal.cardSubtle, 17.f);
+    ren.drawRoundedRectOutline(wrap, pal.cardDivider, 17.f, 1.0f);
+
+    draw::drawButtonChip(ren, wrap.x + 14.f, wrap.center().y, "L", pal, m_fonts);
+
+    const nxui::Rect ytRect{wrap.x + 34.f, wrap.y + 3.f, 104.f, wrap.height - 6.f};
+    const nxui::Rect spRect{wrap.x + 141.f, wrap.y + 3.f, 104.f, wrap.height - 6.f};
+    m_musicServicePillRects[0] = ytRect;
+    m_musicServicePillRects[1] = spRect;
+
+    const bool ytAct = (m_musicService == 0);
+    const nxui::Color ytCol(0xFF4258FFu);
+    const nxui::Color spCol(0x1ED760FFu);
+
+    if (ytAct) {
+        ren.drawRoundedRect(ytRect, ytCol, 14.f);
+    } else {
+        ren.drawRoundedRect(spRect, spCol, 14.f);
+    }
+
+    const nxui::Vec2 ysz = m_fonts.small.measure("YT Music");
+    ren.drawText("YT Music",
+                 {ytRect.center().x - ysz.x * 0.5f, ytRect.center().y - ysz.y * 0.5f - 0.5f},
+                 &m_fonts.small, ytAct ? nxui::Color::white() : pal.textSecondary);
+
+    const nxui::Vec2 ssz = m_fonts.small.measure("Spotify");
+    ren.drawText("Spotify",
+                 {spRect.center().x - ssz.x * 0.5f, spRect.center().y - ssz.y * 0.5f - 0.5f},
+                 &m_fonts.small, ytAct ? pal.textSecondary : nxui::Color(0x07130BFFu));
+}
+
 void ChrysalisApp::openMusicOverlay() {
     m_audioStartTriggered = true;
     m_audio.ensureReadyNow();
     m_audio.setMediaVolume(m_cfg.mediaVolume);
     m_musicOpen = true;
+    m_musicService = std::clamp(m_cfg.musicService, 0, 1);
     m_musicTab = 0;
     m_musicOpenPlaylist = -1;
     m_musicSpeedDialFocused = false;
     m_playlistPickerOpen = false;
-    if (!m_musicFeedLoaded) {
-        m_musicFeedLoaded = true;
-        m_ytMusic.requestHomeFeed();
-    }
-    m_ytMusic.refreshSnapshot(m_musicSnapCache, m_musicSnapRev);
-    const auto& snap = m_musicSnapCache;
-    if (!m_musicAccountAutoSynced && snap.account.signedIn) {
-        m_musicAccountAutoSynced = true;
-        m_ytMusic.requestAutoSyncAccount();
+    if (m_musicService == 0) {
+        if (!m_musicFeedLoaded) {
+            m_musicFeedLoaded = true;
+            m_ytMusic.requestHomeFeed();
+        }
+        m_ytMusic.refreshSnapshot(m_musicSnapCache, m_musicSnapRev);
+        const auto& snap = m_musicSnapCache;
+        if (!m_musicAccountAutoSynced && snap.account.signedIn) {
+            m_musicAccountAutoSynced = true;
+            m_ytMusic.requestAutoSyncAccount();
+        }
+    } else {
+        m_spotify.initialize();
+        m_spotify.setWatching(true);
+        m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
+        if (!m_spotifySnap.signedIn) {
+            m_spotifyTab = 4;
+            m_spotifyCursor = 0;
+        }
     }
     m_audio.play(SoundId::OpenModal);
     triggerHapticTick(0.06f, 12);
 }
 
 void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
+    if (m_musicService == 1) {
+        handleSpotifyInput(nav, dt);
+        return;
+    }
     auto& in = app().input();
     m_ytMusic.refreshSnapshot(m_musicSnapCache, m_musicSnapRev);
     const auto& snap = m_musicSnapCache;
@@ -317,11 +397,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     if (!speedDialShown) m_musicSpeedDialFocused = false;
 
     if (in.isDown(nxui::Button::L)) {
-        m_musicTab = (m_musicTab + 1) % 5;
-        m_musicCursor = 0;
-        m_musicOpenPlaylist = -1;
-        m_musicSpeedDialFocused = false;
-        m_audio.play(SoundId::Tab);
+        switchMusicService(1);
         return;
     }
     // When focused on Speed Dial strip at top of Home Feed, Left/Right/A/Down control Speed Dial!
@@ -681,6 +757,15 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     // Touch controls (C8 FIX: exact cached rects, zero overlap!)
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
+        // Top Music Service Switcher pill (YT Music | Spotify)
+        if (m_musicServicePillRects[0].contains(tx, ty)) {
+            switchMusicService(0);
+            return;
+        }
+        if (m_musicServicePillRects[1].contains(tx, ty)) {
+            switchMusicService(1);
+            return;
+        }
         // Media Volume slider tap / commit (decoupled from HOME BGM!)
         if (m_musicVolBarRect.width > 20.f &&
             tx >= m_musicVolBarRect.x - 8.f && tx <= m_musicVolBarRect.right() + 8.f &&
@@ -887,6 +972,10 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
 }
 
 void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
+    if (m_musicService == 1) {
+        renderSpotifyOverlay(ren);
+        return;
+    }
     const auto& pal = m_theme.palette();
     m_ytMusic.refreshSnapshot(m_musicSnapCache, m_musicSnapRev);
     const auto& snap = m_musicSnapCache;
@@ -901,10 +990,8 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRect(leftCard, pal.cardBg, 28.f);
     ren.drawRoundedRectOutline(leftCard, nxui::Color(0xFF4258AAu), 28.f, 1.5f);
 
-    // Header badge
-    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
-                            {leftCard.x + 34.f, leftCard.y + 36.f}, nxui::Color(0xFF4258FFu), 24.f);
-    ren.drawText("YouTube Music", {leftCard.x + 54.f, leftCard.y + 24.f}, &m_fonts.heading, pal.textPrimary);
+    // Header: YT Music | Spotify Switcher + Status Badge
+    drawMusicServiceSwitcher(ren, leftCard);
     std::string stateBadge = snap.loadingPlay ? "Buffering..."
                            : (snap.playing ? (snap.paused ? "Paused" : (snap.offline ? "Offline SD" : "Live Stream")) : "Idle");
     nxui::Vec2 sbsz = m_fonts.micro.measure(stateBadge);
@@ -1703,6 +1790,704 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
         ren.drawText("A / Tap: Add Song   •   B: Cancel",
                      {card.x + 28.f, card.bottom() - 28.f}, &m_fonts.micro, pal.textMuted);
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SPOTIFY CONNECT REMOTE — INPUT & RENDERER
+// ═════════════════════════════════════════════════════════════════════════════
+
+void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
+    auto& in = app().input();
+    m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
+    const auto& sp = m_spotifySnap;
+
+    // Right-Stick horizontal smoothly adjusts Spotify active device volume (debounced 0.28s)
+    if (sp.signedIn && sp.now.active) {
+        const float rx = in.rightStickX();
+        if (std::abs(rx) > 0.35f) {
+            int curVol = (m_spotifyVolPending >= 0) ? m_spotifyVolPending
+                                                    : (sp.now.volume >= 0 ? sp.now.volume : 50);
+            int delta = static_cast<int>(std::round(rx * dt * 80.f));
+            if (delta == 0) delta = (rx > 0.f) ? 1 : -1;
+            int nextVol = std::clamp(curVol + delta, 0, 100);
+            if (nextVol != curVol) {
+                m_spotifyVolPending = nextVol;
+                m_spotifyVolSendTimer = 0.28f;
+                app().requestRedraw();
+            }
+        }
+    }
+
+    if (in.isDown(nxui::Button::B)) {
+        if (sp.loginState == SpotifyLoginState::Waiting) {
+            m_spotify.cancelQrLogin();
+            showToast("Cancelled Spotify QR Sign In", 1.8f);
+            m_audio.play(SoundId::Back);
+        } else {
+            m_musicOpen = false;
+            m_cfg.save();
+            m_audio.play(SoundId::Back);
+        }
+        return;
+    }
+
+    if (in.isDown(nxui::Button::L)) {
+        switchMusicService(0);
+        return;
+    }
+
+    // [Y] Search Spotify tracks (when signed in)
+    if (in.isDown(nxui::Button::Y)) {
+        if (!sp.signedIn) {
+            showToast("Sign in to Spotify first!", 2.0f);
+            return;
+        }
+        openKeyboard("Search Spotify tracks...", [this](const std::string& q) {
+            m_spotifyTab = 2;
+            m_spotifyCursor = 0;
+            m_spotify.requestSearch(q);
+            showToast("Searching Spotify: " + q, 2.0f);
+        });
+        return;
+    }
+
+    // Transport controls
+    if (in.isDown(nxui::Button::X) && sp.signedIn) {
+        m_spotify.togglePlayPause();
+        m_audio.play(SoundId::Select);
+        return;
+    }
+    if (in.isDown(nxui::Button::ZL) && sp.signedIn) {
+        m_spotify.prevTrack();
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (in.isDown(nxui::Button::ZR) && sp.signedIn) {
+        m_spotify.nextTrack();
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (in.isDown(nxui::Button::LStick) && sp.signedIn) {
+        m_spotify.cycleRepeat();
+        m_audio.play(SoundId::ToggleOn);
+        return;
+    }
+    if (in.isDown(nxui::Button::R) && sp.signedIn) {
+        m_spotify.requestRefreshAll();
+        showToast("Refreshing Spotify playback & devices...", 1.8f);
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+
+    // Tab switching with D-Left / D-Right
+    if (nav.right) {
+        m_spotifyTab = (m_spotifyTab + 1) % 5;
+        m_spotifyCursor = 0;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    if (nav.left) {
+        m_spotifyTab = (m_spotifyTab + 4) % 5;
+        m_spotifyCursor = 0;
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+
+    auto startQrFlow = [this]() {
+        std::string err;
+        std::string url = m_spotify.beginQrLogin(err);
+        if (url.empty()) {
+            showToast(err.empty() ? "Could not start Spotify login server" : err, 2.8f);
+        } else {
+            m_spotifyTab = 4;
+            m_spotifyCursor = 0;
+            showToast("Scan QR on phone to connect Spotify!", 2.4f);
+        }
+        m_audio.play(SoundId::Select);
+    };
+
+    auto promptClientId = [this, &sp]() {
+        openKeyboard("Spotify App Client ID (32 hex chars)...", [this](const std::string& cid) {
+            if (cid.empty()) return;
+            m_spotify.setClientId(cid);
+            showToast("Saved Spotify Client ID — start QR Sign In!", 2.4f);
+        });
+        m_kbdText = sp.clientId;
+    };
+
+    auto promptCallbackUrl = [this]() {
+        openKeyboard("Paste http://127.0.0.1:8955/callback?code=... URL...", [this](const std::string& raw) {
+            if (raw.empty()) return;
+            m_spotify.submitCallbackInput(raw);
+            showToast("Connecting Spotify...", 2.2f);
+        });
+    };
+
+    const bool showQrView = (!sp.signedIn || m_spotifyTab == 4) &&
+                            (sp.loginState == SpotifyLoginState::Waiting ||
+                             sp.loginState == SpotifyLoginState::Exchanging);
+    const bool showAccountMenu = (!sp.signedIn || m_spotifyTab == 4) && !showQrView;
+
+    int n = 0;
+    if (showQrView) n = 2; // 0 = Paste Callback URL on Switch, 1 = Cancel
+    else if (showAccountMenu) n = sp.signedIn ? 4 : 3;
+    else if (m_spotifyTab == 0) n = static_cast<int>(sp.playlists.size());
+    else if (m_spotifyTab == 1) n = static_cast<int>(sp.recent.size());
+    else if (m_spotifyTab == 2) n = static_cast<int>(sp.searchResults.size());
+    else if (m_spotifyTab == 3) n = static_cast<int>(sp.devices.size());
+
+    auto activateRow = [&](int idx) {
+        if (idx < 0 || idx >= n) return;
+        if (showQrView) {
+            if (idx == 0) promptCallbackUrl();
+            else {
+                m_spotify.cancelQrLogin();
+                m_audio.play(SoundId::Back);
+            }
+            return;
+        }
+        if (showAccountMenu) {
+            if (!sp.signedIn) {
+                if (idx == 0) startQrFlow();
+                else if (idx == 1) promptClientId();
+                else if (idx == 2) switchMusicService(0);
+            } else {
+                if (idx == 0) {
+                    m_spotify.requestRefreshAll();
+                    showToast("Refreshing Spotify...", 1.8f);
+                    m_audio.play(SoundId::Select);
+                } else if (idx == 1) {
+                    startQrFlow();
+                } else if (idx == 2) {
+                    promptClientId();
+                } else if (idx == 3) {
+                    m_spotify.signOut();
+                    m_spotifyCoverTex = nxui::Texture{};
+                    showToast("Signed out of Spotify", 2.0f);
+                    m_audio.play(SoundId::Back);
+                }
+            }
+            return;
+        }
+        if (m_spotifyTab == 0) {
+            const auto& pl = sp.playlists[idx];
+            m_spotify.playContextUri(pl.uri);
+            showToast("Playing playlist: " + pl.name, 2.0f);
+            m_audio.play(SoundId::Select);
+        } else if (m_spotifyTab == 1) {
+            const auto& tr = sp.recent[idx];
+            m_spotify.playTrackUri(tr.uri);
+            showToast("Playing: " + tr.title, 2.0f);
+            m_audio.play(SoundId::Select);
+        } else if (m_spotifyTab == 2) {
+            const auto& tr = sp.searchResults[idx];
+            m_spotify.playTrackUri(tr.uri);
+            showToast("Playing: " + tr.title, 2.0f);
+            m_audio.play(SoundId::Select);
+        } else if (m_spotifyTab == 3) {
+            const auto& dev = sp.devices[idx];
+            m_spotify.transferToDevice(dev.id);
+            showToast("Switching Spotify to " + dev.name, 2.2f);
+            m_audio.play(SoundId::Select);
+        }
+    };
+
+    if (n > 0) {
+        m_spotifyCursor = std::clamp(m_spotifyCursor, 0, n - 1);
+        if (nav.up && m_spotifyCursor > 0) {
+            --m_spotifyCursor;
+            m_audio.play(SoundId::Move);
+        } else if (nav.down && m_spotifyCursor + 1 < n) {
+            ++m_spotifyCursor;
+            m_audio.play(SoundId::Move);
+        }
+        if (in.isDown(nxui::Button::A)) {
+            activateRow(m_spotifyCursor);
+            return;
+        }
+    }
+
+    // Touch controls
+    if (in.touchUp() && in.touchDuration() < 0.35f) {
+        const float tx = in.touchX(), ty = in.touchY();
+        if (m_musicServicePillRects[0].contains(tx, ty)) {
+            switchMusicService(0);
+            return;
+        }
+        if (m_musicServicePillRects[1].contains(tx, ty)) {
+            switchMusicService(1);
+            return;
+        }
+        if (sp.signedIn && sp.now.active && m_musicVolBarRect.width > 20.f &&
+            tx >= m_musicVolBarRect.x - 8.f && tx <= m_musicVolBarRect.right() + 8.f &&
+            ty >= m_musicVolBarRect.y - 10.f && ty <= m_musicVolBarRect.bottom() + 10.f) {
+            const float trackX = m_musicVolBarRect.x + 9.f;
+            const float trackW = std::max(24.f, m_musicVolBarRect.width - 74.f);
+            const int nv = std::clamp(static_cast<int>(std::round(((tx - trackX) / trackW) * 100.f)), 0, 100);
+            m_spotifyVolPending = -1;
+            m_spotify.setVolume(nv);
+            m_audio.play(SoundId::SliderUp);
+            return;
+        }
+        if (sp.signedIn && sp.now.active && sp.now.durationMs > 0 && m_musicProgBarRect.width > 10.f &&
+            tx >= m_musicProgBarRect.x && tx <= m_musicProgBarRect.right() &&
+            ty >= m_musicProgBarRect.y - 12.f && ty <= m_musicProgBarRect.bottom() + 12.f) {
+            const float frac = std::clamp((tx - m_musicProgBarRect.x) / m_musicProgBarRect.width, 0.f, 0.99f);
+            m_spotify.seekTo(static_cast<uint32_t>(frac * static_cast<float>(sp.now.durationMs)));
+            m_audio.play(SoundId::Tab);
+            return;
+        }
+        if (sp.signedIn) {
+            if (m_musicTransportRects[0].contains(tx, ty)) { m_spotify.prevTrack(); m_audio.play(SoundId::Tab); return; }
+            if (m_musicTransportRects[1].contains(tx, ty)) { m_spotify.togglePlayPause(); m_audio.play(SoundId::Select); return; }
+            if (m_musicTransportRects[2].contains(tx, ty)) { m_spotify.nextTrack(); m_audio.play(SoundId::Tab); return; }
+            if (m_musicRepBtnRect.contains(tx, ty))       { m_spotify.cycleRepeat(); m_audio.play(SoundId::ToggleOn); return; }
+            if (m_musicShuffleBtnRect.contains(tx, ty))   { m_spotify.toggleShuffle(); m_audio.play(SoundId::ToggleOn); return; }
+            if (m_musicSaveNowRect.contains(tx, ty))      { m_spotify.requestRefreshAll(); showToast("Refreshing Spotify...", 1.6f); m_audio.play(SoundId::Tab); return; }
+        }
+        // Right search bar tap
+        if (sp.signedIn && tx >= 510.f && tx <= 1244.f && ty >= 24.f && ty <= 82.f) {
+            openKeyboard("Search Spotify tracks...", [this](const std::string& q) {
+                m_spotifyTab = 2;
+                m_spotifyCursor = 0;
+                m_spotify.requestSearch(q);
+                showToast("Searching Spotify: " + q, 2.0f);
+            });
+            return;
+        }
+        for (int t = 0; t < 5; ++t) {
+            if (m_spotifyTabRects[t].width > 0.f && m_spotifyTabRects[t].contains(tx, ty)) {
+                m_spotifyTab = t;
+                m_spotifyCursor = 0;
+                m_audio.play(SoundId::Tab);
+                return;
+            }
+        }
+        if (showQrView || showAccountMenu) {
+            for (int r = 0; r < 4; ++r) {
+                if (m_spotifyActionRects[r].width > 0.f && m_spotifyActionRects[r].contains(tx, ty)) {
+                    m_spotifyCursor = r;
+                    activateRow(r);
+                    return;
+                }
+            }
+        } else if (n > 0) {
+            constexpr int kMaxVis = 7;
+            const int startIdx = std::clamp(m_spotifyCursor - kMaxVis + 2, 0, std::max(0, n - kMaxVis));
+            for (int v = 0; v < kMaxVis; ++v) {
+                if (m_spotifyRowRects[v].width > 0.f && m_spotifyRowRects[v].contains(tx, ty)) {
+                    const int idx = startIdx + v;
+                    if (idx >= 0 && idx < n) {
+                        m_spotifyCursor = idx;
+                        activateRow(idx);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
+    const auto& sp = m_spotifySnap;
+    const nxui::Color spGreen(0x1ED760FFu);
+
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.54f * m_musicSlide));
+    const float offset = (1.f - m_musicSlide) * 140.f;
+
+    // ── Left Card: Spotify Connect Now Playing & Remote Controls ──────────────
+    const nxui::Rect leftCard{20.f - offset, 18.f, 456.f, kScreenH - 36.f};
+    draw::drawShadow(ren, leftCard, 28.f, 0.32f * m_musicSlide);
+    ren.drawRoundedRect(leftCard, pal.cardBg, 28.f);
+    ren.drawRoundedRectOutline(leftCard, spGreen.withAlpha(0.75f), 28.f, 1.5f);
+
+    drawMusicServiceSwitcher(ren, leftCard);
+    std::string badge = !sp.signedIn ? "Premium Req."
+                      : (sp.now.active ? (sp.now.playing ? "Playing" : "Paused") : "Connected");
+    nxui::Vec2 bsz = m_fonts.micro.measure(badge);
+    const nxui::Rect bPill{leftCard.right() - bsz.x - 36.f, leftCard.y + 22.f, bsz.x + 20.f, 26.f};
+    const nxui::Color spAmber(0xF5B942FFu);
+    ren.drawRoundedRect(bPill,
+                        !sp.signedIn ? spAmber.withAlpha(0.18f)
+                                     : ((sp.now.playing) ? spGreen.withAlpha(0.24f) : pal.cardSubtle),
+                        13.f);
+    ren.drawText(badge, {bPill.center().x - bsz.x * 0.5f, bPill.center().y - bsz.y * 0.5f},
+                 &m_fonts.micro,
+                 !sp.signedIn ? spAmber : ((sp.now.playing) ? spGreen : pal.textMuted));
+
+    // Album Art
+    const float artSz = 196.f;
+    const nxui::Rect artRect{leftCard.center().x - artSz * 0.5f, leftCard.y + 64.f, artSz, artSz};
+    draw::drawShadow(ren, artRect, 24.f, 0.28f);
+    if (m_spotifyCoverTex.valid() && sp.signedIn && sp.now.active) {
+        draw::drawTextureCoverRounded(ren, &m_spotifyCoverTex, artRect, 22.f);
+    } else {
+        ren.drawGradientRect(artRect, nxui::Color(0x1ED760DDu), nxui::Color(0x0E3A24EEu));
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic, artRect.center(),
+                                nxui::Color::white(), 60.f);
+    }
+    ren.drawRoundedRectOutline(artRect, spGreen.withAlpha(0.45f), 22.f, 1.5f);
+
+    // Track Title, Artist & Active Connect Device pill
+    float infoY = artRect.bottom() + 14.f;
+    std::string title = !sp.signedIn ? "Connect Spotify"
+                      : (sp.now.active && !sp.now.track.empty() ? sp.now.track : "Nothing Playing");
+    std::string artist = !sp.signedIn ? "Spotify Premium required for playback"
+                       : (sp.now.active && !sp.now.artist.empty()
+                              ? sp.now.artist
+                              : "Start Spotify on your phone, PC, or speaker");
+    title  = draw::ellipsize(title, m_fonts.heading, leftCard.width - 48.f);
+    artist = draw::ellipsize(artist, m_fonts.small, leftCard.width - 48.f);
+    nxui::Vec2 tsz = m_fonts.heading.measure(title);
+    nxui::Vec2 asz = m_fonts.small.measure(artist);
+    ren.drawText(title, {leftCard.center().x - tsz.x * 0.5f, infoY}, &m_fonts.heading, pal.textPrimary);
+    ren.drawText(artist, {leftCard.center().x - asz.x * 0.5f, infoY + 27.f}, &m_fonts.small,
+                 !sp.signedIn ? spAmber : pal.textSecondary);
+
+    // Device pill
+    std::string devText = (sp.now.active && !sp.now.deviceName.empty())
+                              ? ("Spotify Connect • " + sp.now.deviceName)
+                              : "Spotify Connect • Premium Req. (YT Music is Free)";
+    devText = draw::ellipsize(devText, m_fonts.micro, leftCard.width - 68.f);
+    nxui::Vec2 dvsz = m_fonts.micro.measure(devText);
+    const nxui::Rect devPill{leftCard.center().x - (dvsz.x + 30.f) * 0.5f, infoY + 52.f, dvsz.x + 30.f, 24.f};
+    ren.drawRoundedRect(devPill, sp.now.active ? spGreen.withAlpha(0.16f) : pal.cardSubtle, 12.f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kCast,
+                            {devPill.x + 13.f, devPill.center().y}, sp.now.active ? spGreen : pal.textMuted, 14.f);
+    ren.drawText(devText, {devPill.x + 24.f, devPill.center().y - dvsz.y * 0.5f - 0.5f},
+                 &m_fonts.micro, sp.now.active ? spGreen : pal.textMuted);
+
+    // Smoothly interpolated Progress Bar (touchable to seek)
+    const float barY = devPill.bottom() + 18.f;
+    const nxui::Rect progBg{leftCard.x + 28.f, barY, leftCard.width - 56.f, 8.f};
+    m_musicProgBarRect = progBg;
+    ren.drawRoundedRect(progBg, pal.cardSubtle, 4.f);
+    const uint32_t curMs = sp.now.interpolatedProgressMs(SpotifyService::steadyNowMs());
+    const float frac = (sp.now.active && sp.now.durationMs > 0)
+                           ? std::clamp(static_cast<float>(curMs) / static_cast<float>(sp.now.durationMs), 0.f, 1.f)
+                           : 0.f;
+    if (frac > 0.005f) {
+        const float fw = std::max(8.f, progBg.width * frac);
+        ren.drawRoundedRect({progBg.x, progBg.y, fw, progBg.height}, spGreen, 4.f);
+        ren.drawCircle({progBg.x + fw, progBg.center().y}, 6.5f, nxui::Color::white());
+        ren.drawCircle({progBg.x + fw, progBg.center().y}, 4.5f, spGreen);
+    }
+    ren.drawText(fmtMs(curMs), {progBg.x, progBg.bottom() + 8.f}, &m_fonts.micro, pal.textMuted);
+    const std::string durStr = fmtMs(sp.now.durationMs);
+    nxui::Vec2 dsz = m_fonts.micro.measure(durStr);
+    ren.drawText(durStr, {progBg.right() - dsz.x, progBg.bottom() + 8.f}, &m_fonts.micro, pal.textMuted);
+
+    // Transport Row: ZL Prev | X Play/Pause | ZR Next
+    const float ctrlY = progBg.bottom() + 30.f;
+    const float btnW = (leftCard.width - 76.f) / 3.f;
+    const char* labels[3] = {
+        "ZL  Prev",
+        (sp.now.active && sp.now.playing) ? "X  Pause" : "X  Play",
+        "ZR  Next",
+    };
+    for (int i = 0; i < 3; ++i) {
+        const nxui::Rect br{leftCard.x + 28.f + i * (btnW + 10.f), ctrlY, btnW, 44.f};
+        m_musicTransportRects[i] = br;
+        ren.drawRoundedRect(br, (i == 1) ? spGreen : pal.cardSubtle, 22.f);
+        nxui::Vec2 lsz = m_fonts.small.measure(labels[i]);
+        ren.drawText(labels[i], {br.center().x - lsz.x * 0.5f, br.center().y - lsz.y * 0.5f - 0.5f},
+                     &m_fonts.small, (i == 1) ? nxui::Color(0x07130BFFu) : pal.textPrimary);
+    }
+
+    // Secondary Row: L3 Repeat | Shuffle | R Refresh
+    const float secY = ctrlY + 54.f;
+    const float secW = (leftCard.width - 72.f) / 3.f;
+    m_musicRepBtnRect     = {leftCard.x + 28.f, secY, secW, 38.f};
+    m_musicShuffleBtnRect = {m_musicRepBtnRect.right() + 8.f, secY, secW, 38.f};
+    m_musicSaveNowRect    = {m_musicShuffleBtnRect.right() + 8.f, secY, secW, 38.f};
+
+    const bool repOn = sp.now.repeat > 0;
+    ren.drawRoundedRect(m_musicRepBtnRect, repOn ? spGreen.withAlpha(0.20f) : pal.cardSubtle, 19.f);
+    ren.drawRoundedRectOutline(m_musicRepBtnRect, repOn ? spGreen : pal.cardDivider, 19.f, repOn ? 1.5f : 1.0f);
+    draw::drawGlyphCentered(ren, m_fonts.icons,
+                            sp.now.repeat == 2 ? draw::icon::kRepeatOne : draw::icon::kRepeat,
+                            {m_musicRepBtnRect.x + 17.f, m_musicRepBtnRect.center().y},
+                            repOn ? spGreen : pal.textSecondary, 16.f);
+    const char* repTxt = (sp.now.repeat == 2) ? "Rep: 1" : (sp.now.repeat == 1 ? "Rep: All" : "Rep: Off");
+    ren.drawText(repTxt, {m_musicRepBtnRect.x + 31.f, m_musicRepBtnRect.center().y - 7.5f},
+                 &m_fonts.small, repOn ? spGreen : pal.textSecondary);
+
+    const bool shufOn = sp.now.shuffle;
+    ren.drawRoundedRect(m_musicShuffleBtnRect, shufOn ? spGreen.withAlpha(0.20f) : pal.cardSubtle, 19.f);
+    ren.drawRoundedRectOutline(m_musicShuffleBtnRect, shufOn ? spGreen : pal.cardDivider, 19.f, shufOn ? 1.5f : 1.0f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kShuffle,
+                            {m_musicShuffleBtnRect.x + 18.f, m_musicShuffleBtnRect.center().y},
+                            shufOn ? spGreen : pal.textSecondary, 16.f);
+    ren.drawText(shufOn ? "Shuf: On" : "Shuffle",
+                 {m_musicShuffleBtnRect.x + 33.f, m_musicShuffleBtnRect.center().y - 7.5f},
+                 &m_fonts.small, shufOn ? spGreen : pal.textSecondary);
+
+    ren.drawRoundedRect(m_musicSaveNowRect, pal.cardSubtle, 19.f);
+    ren.drawRoundedRectOutline(m_musicSaveNowRect, pal.cardDivider, 19.f, 1.0f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRefresh,
+                            {m_musicSaveNowRect.x + 18.f, m_musicSaveNowRect.center().y}, spGreen, 16.f);
+    ren.drawText("R Sync", {m_musicSaveNowRect.x + 33.f, m_musicSaveNowRect.center().y - 7.5f},
+                 &m_fonts.small, pal.textPrimary);
+
+    // Device Volume Slider (R-Stick / touch -> active Spotify Connect device volume)
+    const float volY = secY + 50.f;
+    const nxui::Rect volCard{leftCard.x + 28.f, volY, leftCard.width - 56.f, 36.f};
+    ren.drawRoundedRect(volCard, pal.cardSubtle.withAlpha(0.72f), 18.f);
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kVolume,
+                            {volCard.x + 18.f, volCard.center().y}, spGreen, 17.f);
+    ren.drawText("Device", {volCard.x + 32.f, volCard.center().y - 7.5f}, &m_fonts.micro, pal.textSecondary);
+    m_musicVolBarRect = {volCard.x + 80.f, volCard.y + 4.f, volCard.width - 88.f, volCard.height - 8.f};
+    const int dispVol = (m_spotifyVolPending >= 0) ? m_spotifyVolPending
+                                                   : (sp.now.volume >= 0 ? sp.now.volume : 50);
+    draw::drawSliderBar(ren, m_fonts.micro, m_theme, m_musicVolBarRect,
+                        static_cast<float>(dispVol) / 100.f, nullptr, false);
+
+    // Footer status / error
+    std::string foot = !sp.errorText.empty() ? sp.errorText
+                     : (!sp.statusText.empty() ? sp.statusText
+                     : "L: Switch to YT Music  •  R-Stick: Device Vol  •  B: Hide");
+    foot = draw::ellipsize(foot, m_fonts.micro, leftCard.width - 40.f);
+    nxui::Vec2 fsz = m_fonts.micro.measure(foot);
+    ren.drawText(foot, {leftCard.center().x - fsz.x * 0.5f, leftCard.bottom() - 22.f},
+                 &m_fonts.micro, !sp.errorText.empty() ? nxui::Color(0xF25C68FFu) : pal.textMuted);
+
+    // ── Right Card: Playlists, Recent, Search, Devices & Account / QR Sign In ─
+    const nxui::Rect rightCard{492.f + offset, 18.f, 768.f, kScreenH - 36.f};
+    draw::drawShadow(ren, rightCard, 28.f, 0.32f * m_musicSlide);
+    ren.drawRoundedRect(rightCard, pal.cardBg, 28.f);
+    ren.drawRoundedRectOutline(rightCard, pal.surfacePillBorder, 28.f, 1.4f);
+
+    // Top Search Pill
+    const nxui::Rect searchPill{rightCard.x + 18.f, rightCard.y + 16.f, rightCard.width - 36.f, 48.f};
+    ren.drawRoundedRect(searchPill, pal.cardSubtle, 24.f);
+    ren.drawRoundedRectOutline(searchPill, pal.cardDivider, 24.f, 1.2f);
+    draw::drawButtonChip(ren, searchPill.x + 14.f, searchPill.center().y, "Y", pal, m_fonts);
+    std::string spSearchLbl = sp.searchQuery.empty()
+                                  ? "Search Spotify tracks to play on your active device..."
+                                  : ("Spotify Search: " + sp.searchQuery);
+    ren.drawText(draw::ellipsize(spSearchLbl, m_fonts.body, searchPill.width - 76.f),
+                 {searchPill.x + 52.f, searchPill.center().y - 9.5f}, &m_fonts.body, pal.textSecondary);
+
+    // 5-Tab Switcher
+    const float tabY = searchPill.bottom() + 12.f;
+    const float tabX0 = rightCard.x + 18.f;
+    const float tabW = (rightCard.width - 36.f - 4.f * 8.f) / 5.f;
+    const std::string tabNames[5] = {
+        "Playlists (" + std::to_string(sp.playlists.size()) + ")",
+        "Recent (" + std::to_string(sp.recent.size()) + ")",
+        "Search (" + std::to_string(sp.searchResults.size()) + ")",
+        "Devices (" + std::to_string(sp.devices.size()) + ")",
+        sp.signedIn ? "Connected" : "Sign In",
+    };
+    for (int t = 0; t < 5; ++t) {
+        m_spotifyTabRects[t] = {tabX0 + t * (tabW + 8.f), tabY, tabW, 38.f};
+        const bool act = (m_spotifyTab == t);
+        ren.drawRoundedRect(m_spotifyTabRects[t], act ? spGreen : pal.cardSubtle, 19.f);
+        if (!act && t == 4 && sp.signedIn) {
+            ren.drawRoundedRectOutline(m_spotifyTabRects[t], spGreen.withAlpha(0.65f), 19.f, 1.2f);
+        }
+        std::string ell = draw::ellipsize(tabNames[t], m_fonts.small, tabW - 16.f);
+        nxui::Vec2 tms = m_fonts.small.measure(ell);
+        ren.drawText(ell, {m_spotifyTabRects[t].center().x - tms.x * 0.5f,
+                           m_spotifyTabRects[t].center().y - tms.y * 0.5f - 0.5f},
+                     &m_fonts.small, act ? nxui::Color(0x07130BFFu) : pal.textPrimary);
+    }
+
+    const nxui::Rect listBox{rightCard.x + 18.f, tabY + 48.f, rightCard.width - 36.f, rightCard.height - 160.f};
+    ren.drawRoundedRect(listBox, pal.isDark ? nxui::Color(0x1B1E24FFu) : nxui::Color(0xF5F7FAFFu), 20.f);
+    ren.drawRoundedRectOutline(listBox, pal.cardDivider, 20.f, 1.f);
+
+    for (auto& r : m_spotifyRowRects) r = {};
+    for (auto& r : m_spotifyActionRects) r = {};
+
+    const bool showQrView = (!sp.signedIn || m_spotifyTab == 4) &&
+                            (sp.loginState == SpotifyLoginState::Waiting ||
+                             sp.loginState == SpotifyLoginState::Exchanging);
+    const bool showAccountMenu = (!sp.signedIn || m_spotifyTab == 4) && !showQrView;
+
+    if (showQrView) {
+        // Encode QR once per URL
+        if (!sp.loginUrl.empty() && sp.loginUrl != m_cachedSpQrUrl) {
+            m_cachedSpQrUrl = sp.loginUrl;
+            m_cachedSpQrModules.clear();
+            m_cachedSpQrSize = 0;
+            try {
+                auto qr = qrcodegen::QrCode::encodeText(sp.loginUrl.c_str(), qrcodegen::QrCode::Ecc::LOW);
+                m_cachedSpQrSize = qr.getSize();
+                m_cachedSpQrModules.resize(static_cast<size_t>(m_cachedSpQrSize * m_cachedSpQrSize), 0);
+                for (int y = 0; y < m_cachedSpQrSize; ++y) {
+                    for (int x = 0; x < m_cachedSpQrSize; ++x) {
+                        m_cachedSpQrModules[static_cast<size_t>(y * m_cachedSpQrSize + x)] =
+                            qr.getModule(x, y) ? 1 : 0;
+                    }
+                }
+            } catch (...) {}
+        }
+
+        const nxui::Rect qrBox{listBox.x + 24.f, listBox.y + 34.f, 224.f, 224.f};
+        ren.drawRoundedRect(qrBox, nxui::Color::white(), 16.f);
+        if (m_cachedSpQrSize > 0) {
+            const float pad = 14.f;
+            const float cell = (qrBox.width - pad * 2.f) / static_cast<float>(m_cachedSpQrSize);
+            for (int y = 0; y < m_cachedSpQrSize; ++y) {
+                for (int x = 0; x < m_cachedSpQrSize; ++x) {
+                    if (m_cachedSpQrModules[static_cast<size_t>(y * m_cachedSpQrSize + x)]) {
+                        ren.drawRect({qrBox.x + pad + x * cell, qrBox.y + pad + y * cell,
+                                      cell + 0.35f, cell + 0.35f},
+                                     nxui::Color(0x0B0F14FFu));
+                    }
+                }
+            }
+        }
+
+        const float rx = qrBox.right() + 24.f;
+        const float rw = listBox.right() - rx - 20.f;
+        ren.drawText("Scan QR on Phone (Same Wi-Fi)", {rx, listBox.y + 32.f}, &m_fonts.heading, spGreen);
+        ren.drawText(draw::ellipsize(sp.loginUrl, m_fonts.body, rw), {rx, listBox.y + 66.f}, &m_fonts.body, pal.textPrimary);
+        ren.drawText("1. Open developer.spotify.com/dashboard -> Create App", {rx, listBox.y + 106.f}, &m_fonts.small, pal.textSecondary);
+        ren.drawText("2. Redirect URI: http://127.0.0.1:8955/callback", {rx, listBox.y + 130.f}, &m_fonts.small, pal.accentMint);
+        ren.drawText("3. Paste Client ID on phone -> Authorize -> Paste URL", {rx, listBox.y + 154.f}, &m_fonts.small, pal.textSecondary);
+        ren.drawText("Note: Spotify Premium required for playback (Free = view-only).", {rx, listBox.y + 180.f}, &m_fonts.small, spAmber);
+        if (!sp.loginStatus.empty()) {
+            ren.drawText(draw::ellipsize(sp.loginStatus, m_fonts.small, rw),
+                         {rx, listBox.y + 206.f}, &m_fonts.small, spGreen);
+        }
+        if (!sp.loginError.empty()) {
+            ren.drawText(draw::ellipsize(sp.loginError, m_fonts.small, rw),
+                         {rx, listBox.y + 230.f}, &m_fonts.small, nxui::Color(0xF25C68FFu));
+        }
+
+        const char* actLbls[2] = {"Paste Callback URL on Switch", "Cancel QR Sign In"};
+        for (int i = 0; i < 2; ++i) {
+            const nxui::Rect br{listBox.x + 24.f + i * 336.f, listBox.bottom() - 70.f, 320.f, 46.f};
+            m_spotifyActionRects[i] = br;
+            const bool sel = (m_spotifyCursor == i);
+            ren.drawRoundedRect(br, sel ? spGreen.withAlpha(0.22f) : pal.cardSubtle, 16.f);
+            ren.drawRoundedRectOutline(br, sel ? spGreen : pal.cardDivider, 16.f, sel ? 1.8f : 1.0f);
+            nxui::Vec2 lsz = m_fonts.small.measure(actLbls[i]);
+            ren.drawText(actLbls[i], {br.center().x - lsz.x * 0.5f, br.center().y - lsz.y * 0.5f},
+                         &m_fonts.small, sel ? spGreen : pal.textPrimary);
+        }
+    } else if (showAccountMenu) {
+        const float px = listBox.x + 22.f;
+        const float pw = listBox.width - 44.f;
+        ren.drawText(sp.signedIn ? "Spotify Connect — Signed In" : "Connect Spotify (Requires Spotify Premium)",
+                     {px, listBox.y + 20.f}, &m_fonts.heading, sp.signedIn ? spGreen : pal.textPrimary);
+        std::string sub = sp.signedIn
+            ? ("Spotify Connect Remote (Premium required for playback) • Client ID: " +
+               (sp.clientId.size() >= 8 ? (sp.clientId.substr(0, 8) + "...") : sp.clientId))
+            : "Not free: Spotify blocks playback control on Free accounts (view-only).";
+        ren.drawText(draw::ellipsize(sub, m_fonts.small, pw), {px, listBox.y + 52.f}, &m_fonts.small,
+                     sp.signedIn ? pal.textSecondary : spAmber);
+        if (!sp.loginError.empty()) {
+            ren.drawText(draw::ellipsize(sp.loginError, m_fonts.small, pw),
+                         {px, listBox.y + 76.f}, &m_fonts.small, nxui::Color(0xF25C68FFu));
+        } else if (!sp.signedIn) {
+            ren.drawText(draw::ellipsize("Want free music on Switch? Press L to switch to YouTube Music!", m_fonts.small, pw),
+                         {px, listBox.y + 76.f}, &m_fonts.small, pal.textSecondary);
+        }
+
+        struct ActRow { const char* title; const char* desc; uint32_t glyph; };
+        std::vector<ActRow> rows;
+        if (!sp.signedIn) {
+            rows.push_back({"Sign In with Phone QR Code", "Starts local Switch page (port 8955) for 1-minute Spotify PKCE setup", draw::icon::kCast});
+            rows.push_back({"Enter Spotify Client ID on Switch", sp.clientId.empty() ? "Not set yet (32-char ID from developer.spotify.com/dashboard)" : "Client ID saved — tap to change", draw::icon::kKey});
+            rows.push_back({"Switch to YouTube Music", "Free native on-console streaming & offline downloads (no DRM)", draw::icon::kMusic});
+        } else {
+            rows.push_back({"Refresh Playback, Playlists & Devices", "Sync latest Spotify Connect state now", draw::icon::kRefresh});
+            rows.push_back({"Re-Authorize via Phone QR Code", "Re-run Spotify PKCE sign-in if permissions changed", draw::icon::kCast});
+            rows.push_back({"Change Spotify Client ID", "Update your Spotify Developer App Client ID", draw::icon::kKey});
+            rows.push_back({"Sign Out of Spotify", "Clears saved tokens from sdmc:/switch/ChrysalisNX/spotify.json", draw::icon::kClose});
+        }
+
+        const float rowY0 = listBox.y + 108.f;
+        for (size_t i = 0; i < rows.size() && i < 4; ++i) {
+            const nxui::Rect rr{px, rowY0 + static_cast<float>(i) * 76.f, pw, 66.f};
+            m_spotifyActionRects[i] = rr;
+            const bool sel = (m_spotifyCursor == static_cast<int>(i));
+            ren.drawRoundedRect(rr, sel ? spGreen.withAlpha(0.18f) : pal.cardBg, 16.f);
+            ren.drawRoundedRectOutline(rr, sel ? spGreen : pal.cardDivider, 16.f, sel ? 1.8f : 1.0f);
+            draw::drawGlyphCentered(ren, m_fonts.icons, rows[i].glyph,
+                                    {rr.x + 28.f, rr.center().y}, sel ? spGreen : pal.textSecondary, 24.f);
+            ren.drawText(rows[i].title, {rr.x + 56.f, rr.y + 12.f}, &m_fonts.body, pal.textPrimary);
+            ren.drawText(draw::ellipsize(rows[i].desc, m_fonts.small, rr.width - 74.f),
+                         {rr.x + 56.f, rr.y + 38.f}, &m_fonts.small, pal.textMuted);
+        }
+    } else {
+        // Tab 0: Playlists | Tab 1: Recent | Tab 2: Search | Tab 3: Devices
+        int total = 0;
+        if (m_spotifyTab == 0) total = static_cast<int>(sp.playlists.size());
+        else if (m_spotifyTab == 1) total = static_cast<int>(sp.recent.size());
+        else if (m_spotifyTab == 2) total = static_cast<int>(sp.searchResults.size());
+        else if (m_spotifyTab == 3) total = static_cast<int>(sp.devices.size());
+
+        if (total == 0) {
+            const char* titleTxt = (m_spotifyTab == 0) ? (sp.libraryLoading ? "Loading Playlists..." : "No Playlists Yet")
+                                 : (m_spotifyTab == 1) ? (sp.libraryLoading ? "Loading Recently Played..." : "No Recently Played Tracks")
+                                 : (m_spotifyTab == 2) ? (sp.searchLoading ? "Searching Spotify..." : "Search Spotify")
+                                                       : "No Spotify Devices Found";
+            const char* bodyTxt  = (m_spotifyTab == 2) ? "Press Y or tap the Search bar above to find songs."
+                                 : (m_spotifyTab == 3) ? "Open Spotify on your phone, PC, or speaker, then press R to refresh."
+                                                       : "Press R to sync from your Spotify account.";
+            draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
+                                     {listBox.x + 54.f, listBox.y + 96.f, listBox.width - 108.f, 220.f},
+                                     titleTxt, bodyTxt, "R  Refresh");
+        } else {
+            constexpr int kMaxVis = 7;
+            constexpr float rowH = 68.f;
+            const int startIdx = std::clamp(m_spotifyCursor - kMaxVis + 2, 0, std::max(0, total - kMaxVis));
+            for (int v = 0; v < kMaxVis; ++v) {
+                const int idx = startIdx + v;
+                if (idx >= total) break;
+                const nxui::Rect rr{listBox.x + 12.f, listBox.y + 12.f + v * rowH, listBox.width - 24.f, rowH - 8.f};
+                m_spotifyRowRects[v] = rr;
+                const bool sel = (idx == m_spotifyCursor);
+
+                ren.drawRoundedRect(rr, sel ? spGreen.withAlpha(0.18f) : pal.cardBg.withAlpha(0.86f), 14.f);
+                ren.drawRoundedRectOutline(rr, sel ? spGreen : pal.cardDivider, 14.f, sel ? 1.8f : 1.0f);
+
+                std::string mainLbl, subLbl, rightLbl;
+                uint32_t glyph = draw::icon::kMusic;
+                bool activeMark = false;
+                if (m_spotifyTab == 0) {
+                    const auto& pl = sp.playlists[idx];
+                    mainLbl = pl.name;
+                    subLbl  = pl.owner.empty() ? "Spotify Playlist" : ("By " + pl.owner);
+                    rightLbl = std::to_string(pl.trackCount) + " tracks";
+                    glyph = draw::icon::kQueueMusic;
+                } else if (m_spotifyTab == 1 || m_spotifyTab == 2) {
+                    const auto& tr = (m_spotifyTab == 1) ? sp.recent[idx] : sp.searchResults[idx];
+                    mainLbl = tr.title;
+                    subLbl  = tr.artist + (tr.album.empty() ? "" : ("  •  " + tr.album));
+                    rightLbl = fmtMs(tr.durationMs);
+                } else {
+                    const auto& dev = sp.devices[idx];
+                    mainLbl = dev.name;
+                    subLbl  = dev.type.empty() ? "Spotify Connect Device" : dev.type;
+                    rightLbl = dev.active ? "Active" : (dev.volume >= 0 ? (std::to_string(dev.volume) + "%") : "Select");
+                    glyph = draw::icon::kCast;
+                    activeMark = dev.active;
+                }
+
+                draw::drawGlyphCentered(ren, m_fonts.icons, glyph,
+                                        {rr.x + 26.f, rr.center().y},
+                                        (sel || activeMark) ? spGreen : pal.textSecondary, 22.f);
+                ren.drawText(draw::ellipsize(mainLbl, m_fonts.body, rr.width - 170.f),
+                             {rr.x + 52.f, rr.y + 10.f}, &m_fonts.body, pal.textPrimary);
+                ren.drawText(draw::ellipsize(subLbl, m_fonts.small, rr.width - 170.f),
+                             {rr.x + 52.f, rr.y + 34.f}, &m_fonts.small, pal.textSecondary);
+                nxui::Vec2 rsz = m_fonts.small.measure(rightLbl);
+                ren.drawText(rightLbl, {rr.right() - rsz.x - 16.f, rr.center().y - rsz.y * 0.5f},
+                             &m_fonts.small, activeMark ? spGreen : pal.textMuted);
+            }
+        }
+    }
+
+    // Bottom hint strip
+    ren.drawText("A / Tap: Play or Switch Device   •   D-Left/Right: Tabs   •   L: YT Music   •   Y: Search",
+                 {rightCard.x + 24.f, rightCard.bottom() - 26.f}, &m_fonts.micro, pal.textMuted);
 }
 
 } // namespace chrysalis

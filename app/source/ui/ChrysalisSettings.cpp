@@ -495,7 +495,7 @@ void ChrysalisApp::prepareForSleep() {
     const bool alreadySleeping = m_sleeping;
     enterSleepState();
     if (alreadySleeping) {
-        m_cfg.save();
+        m_cfg.saveSync();
     }
     switchu::commitSdCard("chrysalis-sleep");
 }
@@ -561,7 +561,7 @@ void ChrysalisApp::prepareSafePowerAction() {
     m_ytMusic.stop();
     closeSnapshotsVideo();
     triggerTestRumble(-1);
-    m_cfg.save();
+    m_cfg.saveSync();
     switchu::commitSdCard("chrysalis-power-action");
     if (DaemonBridge::isQLaunchBuild()) {
         m_daemon.notifyMenuClosing();

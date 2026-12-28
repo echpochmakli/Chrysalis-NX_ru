@@ -1804,7 +1804,8 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
                              [](const LibraryEntry* a, const LibraryEntry* b) {
                                  return a->iconLastUsed < b->iconLastUsed;
                              });
-            gpu.waitIdle();
+            // Texture::~Texture() now defers GPU memory + descriptor retirement
+            // by 4 frames — no synchronous gpu.waitIdle() stall during scrolling!
             for (size_t i = 0; i < needEvict; ++i) {
                 liveIcons[i]->iconTex.reset();
                 liveIcons[i]->iconRequested = false;

@@ -11,6 +11,7 @@
 #include "services/MtpService.hpp"
 #include "services/RetroAchievementsClient.hpp"
 #include "services/SocialClient.hpp"
+#include "services/SpotifyService.hpp"
 #include "services/SteamGridDbClient.hpp"
 #include "services/SysmoduleManager.hpp"
 #include "services/SystemInfo.hpp"
@@ -169,6 +170,8 @@ private:
     void handleSettingsInput(const NavDirs& nav, float dt);
     void handleSocialInput(const NavDirs& nav, float dt);
     void handleMusicInput(const NavDirs& nav, float dt);
+    void handleSpotifyInput(const NavDirs& nav, float dt);
+    void switchMusicService(int service);
     void handleKeyboardInput(const NavDirs& nav, float dt);
     void handleControllerTesterInput(float dt);
     void handleDetailsManageInput(const NavDirs& nav, const LibraryEntry* sel);
@@ -307,6 +310,8 @@ private:
     void renderSocialDrawer(nxui::Renderer& ren);
     void renderDiscordChatPane(nxui::Renderer& ren, float slide);
     void renderMusicOverlay(nxui::Renderer& ren);
+    void renderSpotifyOverlay(nxui::Renderer& ren);
+    void drawMusicServiceSwitcher(nxui::Renderer& ren, const nxui::Rect& leftCard);
     void renderKeyboardOverlay(nxui::Renderer& ren);
     void renderDiscordAlertBanner(nxui::Renderer& ren);
     void renderSettingsDrawer(nxui::Renderer& ren);
@@ -351,6 +356,7 @@ private:
     SocialClient            m_social;
     DiscordService          m_discord;
     YtMusicService          m_ytMusic;
+    SpotifyService          m_spotify;
     AlbumManager            m_album;
     UpdaterService          m_updater;
 
@@ -700,8 +706,9 @@ private:
     bool                    m_kbdSymbols = false;
     bool                    m_kbdAllowEmpty = false;
 
-    // Chrysalis YouTube Music Overlay (Switube / CardsNX InnerTube + FFmpeg streaming)
+    // Chrysalis Music Overlay (YouTube Music + Spotify Connect Remote Switcher)
     bool                    m_musicOpen = false;
+    int                     m_musicService = 0; // 0 = YouTube Music, 1 = Spotify
     int                     m_musicTab = 0; // 0 = Browse / Search, 1 = Up Next, 2 = Recent, 3 = Playlists, 4 = Account
     int                     m_musicCursor = 0;
     int                     m_musicOpenPlaylist = -1; // -1 = Playlists root, >= 0 = viewing saved playlist
@@ -713,6 +720,22 @@ private:
     int                     m_musicSpeedDialCursor = 0;
     YtMusicSnapshot         m_musicSnapCache;
     uint64_t                m_musicSnapRev = 0;
+    nxui::Rect              m_musicServicePillRects[2]{};
+
+    // Spotify Connect Remote UI state
+    int                     m_spotifyTab = 0; // 0 = Playlists, 1 = Recent, 2 = Search, 3 = Devices, 4 = Account
+    int                     m_spotifyCursor = 0;
+    SpotifySnapshot         m_spotifySnap;
+    uint64_t                m_spotifySnapRev = 0;
+    nxui::Texture           m_spotifyCoverTex;
+    std::string             m_cachedSpQrUrl;
+    int                     m_cachedSpQrSize = 0;
+    std::vector<uint8_t>    m_cachedSpQrModules;
+    nxui::Rect              m_spotifyTabRects[5]{};
+    nxui::Rect              m_spotifyRowRects[8]{};
+    nxui::Rect              m_spotifyActionRects[4]{};
+    float                   m_spotifyVolSendTimer = 0.f;
+    int                     m_spotifyVolPending = -1;
 
     // Cached YouTube OAuth QR matrix (encoded once per URL)
     std::string             m_cachedYtQrUrl;

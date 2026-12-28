@@ -69,13 +69,14 @@ void Texture::retireGpuResources() {
     const bool holdsMemory = m_gpu && m_mem && m_allocSize > 0;
     if (m_slot < 0 && !holdsMemory)
         return;
-    if (m_gpu)
-        m_gpu->waitIdle();
+    // Defer both descriptor slot and dk::MemBlock release by 4 frames so
+    // texture evictions & Hero/Logo swaps NEVER stall the UI thread with gpu.waitIdle()!
     if (m_renderer && m_slot >= 0)
         m_renderer->releaseTextureSlot(m_slot);
     m_slot = -1;
     if (holdsMemory)
-        m_gpu->freeImageMemory(m_allocSize);
+        m_gpu->deferFreeImageMemory(std::move(m_mem), m_allocSize);
+    m_mem = nullptr;
     m_allocSize = 0;
     m_valid = false;
 }
@@ -101,22 +102,17 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
         return false;
     }
 
+    // Retire any live descriptor slot + MemBlock into the 4-frame deferred queue
+    // (ZERO gpu.waitIdle() stall while scrolling HOME!).
+    if (m_slot >= 0 || m_mem) {
+        retireGpuResources();
+    }
+
     m_gpu = &gpu;
     m_renderer = &ren;
-    int oldSlot = m_slot;
-    uint32_t oldAllocSize = m_allocSize;
-
-    // Reloading in place is the same hazard as destruction: below, the old
-    // MemBlock is dropped when a bigger one is needed, and the descriptor at
-    // oldSlot is rewritten to point at the new image. Both belong to the frame
-    // in flight until the GPU says otherwise.
-    if (oldSlot >= 0 || m_mem)
-        gpu.waitIdle();
-
     m_valid = false;
     m_slot  = -1;
     m_allocSize = 0;
-
     m_width  = w;
     m_height = h;
 
@@ -127,78 +123,42 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
         .setDimensions(w, h)
         .initialize(layout);
 
-    uint32_t needed = layout.getSize();
-    uint32_t alignedNeeded = (needed + kGpuAlign - 1) & ~(kGpuAlign - 1);
-    uint32_t alignedOld    = (oldAllocSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
-
-    if (m_mem && alignedOld >= alignedNeeded) {
-        // Reuse existing MemBlock — avoids kernel free+alloc round-trip.
-        // Keep the original allocSize so the budget stays accurate.
-        m_allocSize = oldAllocSize;
-    } else {
-        // Need a bigger block — release the old MemBlock BEFORE allocating
-        // the new one so we don't transiently hold both in process memory.
-        if (m_mem && oldAllocSize > 0)
-            gpu.freeImageMemory(oldAllocSize);
-        m_mem = nullptr;
-
-        m_mem = gpu.allocImageMemory(needed);
-        if (!m_mem) {
-            if (oldSlot >= 0)
-                ren.releaseTextureSlot(oldSlot);
-            std::printf("[Texture] allocImageMemory FAILED (%dx%d) — GPU budget exhausted\n", w, h);
-            // Two things had to be put right here, and both of them showed up
-            // as a crash rather than as a missing texture.
-            //
-            // The old block is gone: it was destroyed above, and freeImageMemory
-            // already gave its bytes back. m_image still described it, and
-            // m_valid still said true from the load that succeeded before, so
-            // the next frame drew a texture whose memory no longer existed --
-            // deko3d answers that with svcBreak, which is the User Break in the
-            // crash reports.
-            //
-            // m_allocSize still held the old size too, so the next attempt
-            // would hand those same bytes back a second time. The budget walks
-            // downwards from there and stops bounding anything, which is how a
-            // console with enough icons reaches real exhaustion.
-            m_valid = false;
-            m_slot = -1;
-            m_allocSize = 0;
-            m_width = m_height = 0;
-            return false;
-        }
-        m_allocSize = needed;
+    const uint32_t needed = layout.getSize();
+    m_mem = gpu.allocImageMemory(needed);
+    if (!m_mem) {
+        std::printf("[Texture] allocImageMemory FAILED (%dx%d) — GPU budget exhausted\n", w, h);
+        m_valid = false;
+        m_slot = -1;
+        m_allocSize = 0;
+        m_width = m_height = 0;
+        return false;
     }
+    m_allocSize = needed;
 
     m_image.initialize(layout, m_mem, 0);
 
     const uint64_t byteSize64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
     if (byteSize64 > UINT32_MAX ||
         !gpu.uploadTexture(m_image, rgba, static_cast<uint32_t>(byteSize64), w, h)) {
-        m_slot = oldSlot;
         std::printf("[Texture] uploadTexture FAILED (%dx%d)\n", w, h);
-        // Half a texture is worse than none: retire both memory and slot cleanly.
         retireGpuResources();
-        m_mem = nullptr;
         m_width = m_height = 0;
         return false;
     }
 
     dk::ImageView view{m_image};
-    if (oldSlot >= 0) {
-        // Reuse the same descriptor slot — avoids slot exhaustion
-        ren.updateTexture(oldSlot, view);
-        m_slot = oldSlot;
-    } else {
+    m_slot = ren.registerTexture(view);
+    if (m_slot < 0) {
+        // Emergency reclaim of deferred descriptor slots if all 2048 were burst-allocated
+        gpu.waitIdle();
+        ren.reclaimReleasedTextureSlotsAfterIdle();
         m_slot = ren.registerTexture(view);
-        if (m_slot < 0) {
-            std::printf("[Texture] registerTexture FAILED (%dx%d) — descriptor pool full\n", w, h);
-            // Half a texture is worse than none: retire newly allocated memory cleanly.
-            retireGpuResources();
-            m_mem = nullptr;
-            m_width = m_height = 0;
-            return false;
-        }
+    }
+    if (m_slot < 0) {
+        std::printf("[Texture] registerTexture FAILED (%dx%d) — descriptor pool full\n", w, h);
+        retireGpuResources();
+        m_width = m_height = 0;
+        return false;
     }
     m_valid = true;
     return true;

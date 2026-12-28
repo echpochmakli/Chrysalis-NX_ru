@@ -101,6 +101,7 @@ struct Config {
     bool folderPeekIcons = true;      // Wii U/3DS-style 2x2 mini-thumbnail peek inside folder tiles
     bool showPlatformBadges = true;   // iiSU corner system/platform badges on game tiles
     bool showGreetingBanner = true;   // Cozy boot/wake time-of-day greeting pill
+    int  musicService = 0;            // 0=YouTube Music, 1=Spotify Connect Remote
 
     std::string activeThemePack;  // folder name under sdmc:/switch/ChrysalisNX/themes/
     std::string sgdbApiKey;
@@ -146,7 +147,10 @@ struct Config {
     mutable uint64_t m_diskHash = 0;
 
     void load();
-    void save() const;
+    void save() const;         // Non-blocking async disk commit (zero UI-thread SD freezes!)
+    void saveSync() const;     // Blocking disk commit (used on sleep/shutdown/reboot)
+    static void flushPendingSaves();
+    static void shutdownWriter();
     bool reloadIfChangedOnDisk();
     void rebuildLookupSets();
     bool isFavorite(uint64_t tid) const;

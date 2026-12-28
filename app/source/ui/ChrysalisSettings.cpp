@@ -6,6 +6,7 @@
 #include <switchu/find_controllers.hpp>
 #include <switchu/hekate_rtc.hpp>
 #include <switchu/sd_commit.hpp>
+#include <malloc.h>
 #include <sys/statvfs.h>
 #include <algorithm>
 #include <atomic>
@@ -588,7 +589,7 @@ void ChrysalisApp::rebootToHekateStandalone() {
     if (payloadPath) {
         constexpr size_t kPayloadSize = 0x24000u;
         std::unique_ptr<u8, decltype(&std::free)> payload(
-            static_cast<u8*>(std::aligned_alloc(0x1000u, kPayloadSize)), &std::free);
+            static_cast<u8*>(::memalign(0x1000u, kPayloadSize)), &std::free);
         if (!payload) {
             showToast("Low memory — unable to load Hekate payload", 3.0f);
             return;
@@ -1833,6 +1834,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_cfg.customLockWallpaper.clear();
                 clearLockWallpaper();
                 m_cfg.save();
+                invalidateSettingsRowsCache();
                 m_audio.play(SoundId::ToggleOff);
                 triggerHapticTick();
                 showToast("Lock Screen Wallpaper cleared", 2.0f);
@@ -1843,6 +1845,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_settingsSearchQuery.clear();
             m_settingsCursor = 0;
             m_settingsScroll = 0;
+            invalidateSettingsRowsCache();
             m_audio.play(SoundId::Back);
             return;
         }

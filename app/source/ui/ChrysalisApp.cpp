@@ -1949,6 +1949,7 @@ void ChrysalisApp::processDaemonNotifications() {
                     m_categoryBarFocused = false;
                     m_settingsOpen = false;
                     m_socialOpen = false;
+                    resetDiscordSessionUiState();
                     m_musicOpen = false;
                     m_screen = ActiveScreen::Home;
                     const bool filterReset = (!m_activeFolder.empty() || !m_searchQuery.empty() ||
@@ -7610,7 +7611,9 @@ void ChrysalisApp::handleQuickActionsInput(const NavDirs& nav) {
                         }
                     }
                 }
-                beginMoveSelectedIcon();
+                if (selectedEntry() && selectedEntry()->key == targetKey) {
+                    beginMoveSelectedIcon();
+                }
                 break;
             }
             case 5: // Add to Folder
@@ -7620,14 +7623,22 @@ void ChrysalisApp::handleQuickActionsInput(const NavDirs& nav) {
             case 6: { // Game Details
                 const std::string targetKey = ent->key;
                 closeQuickActions(true);
+                bool found = false;
                 for (size_t i = 0; i < m_visible.size(); ++i) {
                     if (m_visible[i] && m_visible[i]->key == targetKey) {
                         m_selectedIndex = static_cast<int>(i);
                         updateHomeScrollTargets();
+                        found = true;
                         break;
                     }
                 }
-                openDetailsForSelected(DetailsTab::Info, false);
+                if (!found && m_categoryFilter != CategoryFilter::All) {
+                    m_categoryFilter = CategoryFilter::All;
+                    rebuildVisibleList(true, targetKey);
+                }
+                if (selectedEntry() && selectedEntry()->key == targetKey) {
+                    openDetailsForSelected(DetailsTab::Info, false);
+                }
                 break;
             }
             case 7: // Sort Mode

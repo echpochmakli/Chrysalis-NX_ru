@@ -308,7 +308,6 @@ private:
     void renderCategoryPillsBar(nxui::Renderer& ren, float y, int glassTarget);
     void renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget);
     void renderGreetingPill(nxui::Renderer& ren, int glassTarget);
-    void renderAlphaScrubber(nxui::Renderer& ren, float topY, float botY, int glassTarget);
     void renderReturnCaptureOverlay(nxui::Renderer& ren);
     void renderOledIdleDimOverlay(nxui::Renderer& ren);
 
@@ -946,11 +945,7 @@ private:
     nxui::Rect              m_gridZoomInRect{};
     nxui::Rect              m_jumpBackInRect{};
     nxui::Rect              m_heroShotsPillRect{};
-    nxui::Rect              m_alphaStripRect{};
     float                   m_rStickZoomCooldown = 0.f;
-    bool                    m_alphaScrubbing = false;
-    char                    m_alphaBubbleChar = 0;
-    float                   m_alphaBubbleTimer = 0.f;
 
     // Seamless Return-from-Game Capture (transient 320ms texture, freed immediately -> 0 persistent VRAM)
     std::unique_ptr<nxui::Texture> m_returnCapTex;

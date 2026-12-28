@@ -506,7 +506,7 @@ bool ChrysalisApp::wantsActiveFrameRate() const {
 
     // Active temporary banners, move mode bob, charge rings, haptic pulse
     if (m_toastTimer > 0.f || m_greetingTimer > 0.f || m_discordAlertTimer > 0.f ||
-        m_alphaBubbleTimer > 0.f || m_companionEventFlash > 0.f ||
+        m_companionEventFlash > 0.f ||
         m_movingIcon || m_holdAActive || m_touchHoldTileIdx >= 0 ||
         m_hapticTimer > 0.f || m_ctrlRumbleTimer > 0.f) {
         return true;
@@ -2821,7 +2821,6 @@ void ChrysalisApp::onUpdate(float dt) {
     if (m_toastTimer > 0.f) m_toastTimer = std::max(0.f, m_toastTimer - dt);
     if (m_greetingTimer > 0.f) m_greetingTimer = std::max(0.f, m_greetingTimer - dt);
     if (m_discordAlertTimer > 0.f) m_discordAlertTimer = std::max(0.f, m_discordAlertTimer - dt);
-    if (m_alphaBubbleTimer > 0.f) m_alphaBubbleTimer = std::max(0.f, m_alphaBubbleTimer - dt);
     if (m_companionEventFlash > 0.f) m_companionEventFlash = std::max(0.f, m_companionEventFlash - dt);
     if (m_rStickZoomCooldown > 0.f) m_rStickZoomCooldown = std::max(0.f, m_rStickZoomCooldown - dt);
 
@@ -2839,7 +2838,6 @@ void ChrysalisApp::onUpdate(float dt) {
         m_touchHoldTileIdx = -1;
         m_touchHoldTimer = 0.f;
         m_moveTouchDragging = false;
-        m_alphaScrubbing = false;
     }
     if (m_lockScreenOpen) {
         handleLockScreenInput(dt);
@@ -3368,58 +3366,6 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
         m_touchHoldTileIdx = -1;
         m_touchHoldTimer = 0.f;
     };
-
-    // ── A-Z Alpha Scrubber Touch Drag (Alphabetical sort with >24 items) ─────
-    const bool alphaActive = (m_cfg.sortMode == SortMode::Alphabetical && m_visible.size() > 24);
-    auto jumpToAlphaAtY = [&](float ty) {
-        if (!alphaActive || m_alphaStripRect.height <= 10.f) return;
-        const float frac = std::clamp((ty - m_alphaStripRect.y) / m_alphaStripRect.height, 0.f, 0.999f);
-        const int slot = static_cast<int>(frac * 27.f); // 0 = '#', 1..26 = 'A'..'Z'
-        const char ch = (slot == 0) ? '#' : static_cast<char>('A' + slot - 1);
-        int bestIdx = -1;
-        for (int i = 0; i < static_cast<int>(m_visible.size()); ++i) {
-            if (!m_visible[i] || m_visible[i]->kind == EntryKind::Folder) continue;
-            const std::string t = LibraryManager::displayTitle(*m_visible[i], m_cfg);
-            if (t.empty()) continue;
-            unsigned char fc = static_cast<unsigned char>(t[0]);
-            char cUp = std::isalpha(fc) ? static_cast<char>(std::toupper(fc)) : '#';
-            if ((ch == '#' && cUp == '#') || (ch != '#' && cUp >= ch)) {
-                bestIdx = i;
-                break;
-            }
-        }
-        if (bestIdx < 0 && !m_visible.empty()) bestIdx = static_cast<int>(m_visible.size()) - 1;
-        if (ch != m_alphaBubbleChar) {
-            m_alphaBubbleChar = ch;
-            m_audio.play(SoundId::Move);
-        }
-        m_alphaBubbleTimer = 0.70f;
-        if (bestIdx >= 0 && bestIdx != m_selectedIndex) {
-            m_dockFocused = false;
-            m_categoryBarFocused = false;
-            m_selectedIndex = bestIdx;
-        }
-    };
-    if (alphaActive && m_alphaStripRect.width > 4.f) {
-        const nxui::Rect alphaHit{m_alphaStripRect.x - 8.f, m_alphaStripRect.y - 4.f,
-                                  m_alphaStripRect.width + 16.f, m_alphaStripRect.height + 8.f};
-        if (in.touchDown() && alphaHit.contains(in.touchX(), in.touchY())) {
-            resetHoldState();
-            m_alphaScrubbing = true;
-            jumpToAlphaAtY(in.touchY());
-            return;
-        }
-        if (m_alphaScrubbing) {
-            if (in.isTouching()) {
-                jumpToAlphaAtY(in.touchY());
-            } else {
-                m_alphaScrubbing = false;
-            }
-            return;
-        }
-    } else {
-        m_alphaScrubbing = false;
-    }
 
     // ── Full Grid 3DS-Style Live Zoom via Right Stick Up/Down ────────────────
     if (m_cfg.layoutMode == HomeLayoutMode::FullGrid && !m_dockFocused && m_rStickZoomCooldown <= 0.f) {
@@ -4464,7 +4410,6 @@ void ChrysalisApp::onRender(nxui::Renderer& ren) {
     m_gridZoomOutRect    = {};
     m_gridZoomInRect     = {};
     m_jumpBackInRect     = {};
-    m_alphaStripRect     = {};
     for (auto& r : m_categoryPillRects) r = {};
 
     switch (m_screen) {
@@ -4717,56 +4662,6 @@ void ChrysalisApp::renderGreetingPill(nxui::Renderer& ren, int glassTarget) {
                             {pill.x + 21.f, pill.center().y}, pal.accentMint.withAlpha(alpha), 17.f);
     ren.drawText(txt, {pill.x + 36.f, pill.center().y - tsz.y * 0.5f - 0.5f},
                  &m_fonts.small, pal.textPrimary.withAlpha(alpha));
-}
-
-void ChrysalisApp::renderAlphaScrubber(nxui::Renderer& ren, float topY, float botY, int glassTarget) {
-    if (m_cfg.sortMode != SortMode::Alphabetical || m_visible.size() <= 24 || m_movingIcon) {
-        return;
-    }
-    const auto& pal = m_theme.palette();
-    const float stripH = std::max(180.f, botY - topY);
-    const nxui::Rect strip{kScreenW - 26.f, topY, 22.f, stripH};
-    m_alphaStripRect = strip;
-
-    const nxui::Color bg = pal.isDark ? nxui::Color(0x141820C8u) : nxui::Color(0xFAFCFED8u);
-    draw::drawSurface(ren, strip, 11.f, pal, glassTarget, pal.useLiquidGlass ? nullptr : &bg);
-
-    char activeCh = 0;
-    if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
-        const std::string t = LibraryManager::displayTitle(*sel, m_cfg);
-        if (!t.empty()) {
-            unsigned char fc = static_cast<unsigned char>(t[0]);
-            activeCh = std::isalpha(fc) ? static_cast<char>(std::toupper(fc)) : '#';
-        }
-    }
-
-    const float step = stripH / 27.f;
-    for (int i = 0; i < 27; ++i) {
-        const char ch = (i == 0) ? '#' : static_cast<char>('A' + i - 1);
-        char s[2] = {ch, '\0'};
-        const bool isAct = (ch == activeCh);
-        const nxui::Vec2 lsz = m_fonts.micro.measure(s);
-        const float sc = std::min(0.88f, (step - 1.f) / std::max(1.f, lsz.y));
-        const float cy = strip.y + (static_cast<float>(i) + 0.5f) * step;
-        if (isAct) {
-            ren.drawCircle({strip.center().x, cy}, 7.5f, pal.accentMint);
-        }
-        ren.drawText(s, {strip.center().x - (lsz.x * sc) * 0.5f, cy - (lsz.y * sc) * 0.5f - 0.5f},
-                     &m_fonts.micro, isAct ? nxui::Color::white() : pal.textMuted, sc);
-    }
-
-    // Floating centered letter bubble while scrubbing A-Z
-    if (m_alphaBubbleTimer > 0.f && m_alphaBubbleChar != 0) {
-        const float a = std::clamp(m_alphaBubbleTimer * 3.0f, 0.f, 1.f);
-        const nxui::Rect bub{kScreenW * 0.5f - 42.f, kScreenH * 0.5f - 42.f, 84.f, 84.f};
-        draw::drawShadow(ren, bub, 24.f, 0.30f * a);
-        ren.drawRoundedRect(bub, nxui::Color(0x141822E4u).withAlpha(0.92f * a), 24.f);
-        ren.drawRoundedRectOutline(bub, pal.accentMint.withAlpha(0.90f * a), 24.f, 2.2f);
-        char s[2] = {m_alphaBubbleChar, '\0'};
-        const nxui::Vec2 bsz = m_fonts.title.measure(s);
-        ren.drawText(s, {bub.center().x - bsz.x * 0.65f, bub.center().y - bsz.y * 0.65f},
-                     &m_fonts.title, pal.accentMint.withAlpha(a), 1.3f);
-    }
 }
 
 void ChrysalisApp::renderReturnCaptureOverlay(nxui::Renderer& ren) {
@@ -5185,8 +5080,6 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
         ren.drawText(s, {(kScreenW - sz.x) * 0.5f, shelfY + 95.f}, &m_fonts.body, pal.textSecondary);
     }
 
-    renderAlphaScrubber(ren, shelfY + 14.f, kScreenH - 76.f, glassTarget);
-
     const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
                          m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
@@ -5449,13 +5342,10 @@ void ChrysalisApp::renderFullGridHome(nxui::Renderer& ren) {
 
     ren.popClipRect();
 
-    // Vertical scrollbar inside tray right edge (when alpha scrubber isn't occupying that edge)
-    const bool showAlpha = (m_cfg.sortMode == SortMode::Alphabetical && m_visible.size() > 24 && !m_movingIcon);
-    if (!showAlpha && maxScrollY > 2.f && contentH > 1.f) {
+    // Vertical scrollbar inside tray right edge
+    if (maxScrollY > 2.f && contentH > 1.f) {
         const nxui::Rect sbTrack{tray.right() - 10.f, tray.y + 18.f, 5.f, tray.height - 36.f};
         draw::drawScrollbar(ren, m_theme, sbTrack, m_gridScrollY / maxScrollY, viewH / contentH);
-    } else if (showAlpha) {
-        renderAlphaScrubber(ren, trayTop + 10.f, trayBot - 10.f, glassTarget);
     }
 
     // Draw lifted moving tile UNCLIPPED above grid so golden glow, badge & arrows pop cleanly!
@@ -5711,8 +5601,6 @@ void ChrysalisApp::renderCinemaCoversHome(nxui::Renderer& ren) {
         draw::drawButtonHintPill(ren, m_fonts.small, pal, infoBar.right() - 294.f + rw1 + 8.f, hy, "-", "Actions", &rw2);
         draw::drawButtonHintPill(ren, m_fonts.small, pal, infoBar.right() - 294.f + rw1 + rw2 + 16.f, hy, "Y", "Info");
     }
-
-    renderAlphaScrubber(ren, 110.f, 506.f, glassTarget);
 
     const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
@@ -6137,8 +6025,6 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
                          &m_fonts.micro, pal.textSecondary);
         }
     }
-
-    renderAlphaScrubber(ren, railY + 142.f, 500.f, glassTarget);
 
     // Bottom Dock tucked cleanly at y ≈ 650px with compact pill button hints
     const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();

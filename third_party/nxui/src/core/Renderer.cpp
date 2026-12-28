@@ -273,6 +273,8 @@ void Renderer::resetTextureSlots() {
     m_boundTexSlot = -1;
     m_freeDescSlots.clear();
     m_deferredDescSlots.clear();
+    for (int i = 0; i < GpuDevice::NUM_OFFSCREEN; ++i)
+        m_offscreenBlurred[i] = false;
 
     if (m_gpu.offscreenReady()) {
         for (int i = 0; i < GpuDevice::NUM_OFFSCREEN; ++i) {
@@ -340,8 +342,6 @@ void Renderer::beginFrame() {
     m_gpu.resetFsUboRing(slot);
     m_clipStack.clear();
     m_reusableOffscreenCaptureValid = false;
-    for (int i = 0; i < GpuDevice::NUM_OFFSCREEN; ++i)
-        m_offscreenBlurred[i] = false;
 
     auto cmd = m_gpu.cmdBuf();
 

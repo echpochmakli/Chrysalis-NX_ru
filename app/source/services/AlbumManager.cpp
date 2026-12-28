@@ -262,9 +262,17 @@ void AlbumManager::startScan() {
         // Avoids the 1.1–3.65 s uninterruptible capsaGetAlbumFileList() IPC whenever counts match!
         u64 sdCount = 0;
         u64 nandCount = 0;
-        const Result rcSd   = capsaGetAlbumFileCount(CapsAlbumStorage_Sd, &sdCount);
+        Result rcSd = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        {
+            std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+            rcSd = capsaGetAlbumFileCount(CapsAlbumStorage_Sd, &sdCount);
+        }
         if (m_stop.load()) return;
-        const Result rcNand = capsaGetAlbumFileCount(CapsAlbumStorage_Nand, &nandCount);
+        Result rcNand = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        {
+            std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+            rcNand = capsaGetAlbumFileCount(CapsAlbumStorage_Nand, &nandCount);
+        }
         if (m_stop.load()) return;
 
         const bool sdOk = R_SUCCEEDED(rcSd);
@@ -369,7 +377,12 @@ void AlbumManager::startScan() {
                 continue;
             }
             u64 outCount = 0;
-            if (R_SUCCEEDED(capsaGetAlbumFileList(stor, &outCount, entries.data(), fetchCap))) {
+            Result listRc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+            {
+                std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+                listRc = capsaGetAlbumFileList(stor, &outCount, entries.data(), fetchCap);
+            }
+            if (R_SUCCEEDED(listRc)) {
                 found.reserve(found.size() + static_cast<size_t>(outCount));
                 for (u64 i = 0; i < outCount && !m_stop.load(); ++i) {
                     const u8 c = entries[i].file_id.content;
@@ -530,7 +543,11 @@ std::string AlbumManager::deleteShot(int index) {
     }
 
     if (target.useCapsa) {
-        Result rc = capsaDeleteAlbumFile(&target.fileId);
+        Result rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        {
+            std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+            rc = capsaDeleteAlbumFile(&target.fileId);
+        }
         if (R_FAILED(rc)) {
             char buf[64]{};
             std::snprintf(buf, sizeof(buf), "Delete failed (0x%08X)", rc);
@@ -618,25 +635,57 @@ void AlbumManager::workerLoop() {
 
         img::DecodedImage decoded;
         if (job.useCapsa) {
-            constexpr size_t kMaxCapsaImageBytes = 4u * 1024u * 1024u; // P1 FIX: 4 MiB cap for high-res/custom PNGs
+            constexpr size_t kMaxCapsaImageBytes = 4u * 1024u * 1024u; // 4 MiB cap for high-res/custom PNGs
+            constexpr size_t kFallbackCapsaBytes = 512u * 1024u;
             const bool wantThumbOnly = (job.isVideo || job.maxSide <= 640);
-            const size_t needBuf = wantThumbOnly ? (256u * 1024u) : kMaxCapsaImageBytes;
-            if (capsaBuf.size() < needBuf) capsaBuf.resize(needBuf);
+
+            auto loadFullViaCapsa = [&](u64& outSize) -> Result {
+                u64 fileSize = 0;
+                Result szRc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+                {
+                    std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+                    szRc = capsaGetAlbumFileSize(&job.fileId, &fileSize);
+                }
+                const bool knownSize = R_SUCCEEDED(szRc) && fileSize > 32 && fileSize <= kMaxCapsaImageBytes;
+                const size_t needBuf = knownSize ? static_cast<size_t>(fileSize) : kFallbackCapsaBytes;
+                if (capsaBuf.size() < needBuf) capsaBuf.resize(needBuf);
+
+                Result loadRc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+                {
+                    std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+                    loadRc = capsaLoadAlbumFile(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
+                }
+                if ((R_FAILED(loadRc) || outSize <= 32) && !knownSize && capsaBuf.size() < kMaxCapsaImageBytes) {
+                    capsaBuf.resize(kMaxCapsaImageBytes);
+                    outSize = 0;
+                    std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+                    loadRc = capsaLoadAlbumFile(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
+                }
+                return loadRc;
+            };
 
             u64 outSize = 0;
             Result rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
             if (wantThumbOnly) {
                 // Fast Horizon native thumbnail (~12 KB, 15x faster than full 1280x720 decode!)
-                rc = capsaLoadAlbumFileThumbnail(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
+                constexpr size_t kThumbBufBytes = 256u * 1024u;
+                if (capsaBuf.size() < kThumbBufBytes) capsaBuf.resize(kThumbBufBytes);
+                {
+                    std::lock_guard<std::mutex> capsaLk(m_capsaMutex);
+                    rc = capsaLoadAlbumFileThumbnail(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
+                }
                 if ((R_FAILED(rc) || outSize <= 32) && !job.isVideo) {
-                    if (capsaBuf.size() < kMaxCapsaImageBytes) capsaBuf.resize(kMaxCapsaImageBytes);
-                    rc = capsaLoadAlbumFile(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
+                    outSize = 0;
+                    rc = loadFullViaCapsa(outSize);
                 }
             } else {
-                rc = capsaLoadAlbumFile(&job.fileId, &outSize, capsaBuf.data(), capsaBuf.size());
+                rc = loadFullViaCapsa(outSize);
             }
             if (R_SUCCEEDED(rc) && outSize > 32 && outSize <= capsaBuf.size()) {
                 decoded = img::decodeMemory(capsaBuf.data(), static_cast<size_t>(outSize), job.maxSide);
+            }
+            if (capsaBuf.capacity() > kFallbackCapsaBytes) {
+                std::vector<uint8_t>().swap(capsaBuf);
             }
         } else if (!job.isVideo) {
             decoded = img::decodeFile(job.path, job.maxSide);
@@ -644,28 +693,32 @@ void AlbumManager::workerLoop() {
 
         {
             std::lock_guard<std::mutex> lk(m_mutex);
+            const bool isFull = (job.maxSide > 640);
             if (decoded.valid() && !m_stop.load()) {
-                m_ready.push_back({job.key, job.maxSide > 640, std::move(decoded)});
+                m_ready.push_back({job.key, isFull, std::move(decoded), 0});
             } else {
                 m_inFlight.erase(job.key);
                 if (!m_stop.load()) {
-                    m_failedUntil[job.key] = albumNowSec() + 300; // 5 min backoff on broken/unsupported media
+                    // Never ban full-res for 5 minutes: short 5s backoff allows quick recovery from transient errors.
+                    m_failedUntil[job.key] = albumNowSec() + (isFull ? 5 : 300);
                 }
             }
         }
         } catch (const std::bad_alloc&) {
             std::vector<uint8_t>().swap(capsaBuf);
             if (!job.key.empty()) {
+                const bool isFull = (job.maxSide > 640);
                 std::lock_guard<std::mutex> lk(m_mutex);
                 m_inFlight.erase(job.key);
-                m_failedUntil[job.key] = albumNowSec() + 15;
+                m_failedUntil[job.key] = albumNowSec() + (isFull ? 3 : 15);
             }
             svcSleepThread(50'000'000ULL);
         } catch (...) {
             if (!job.key.empty()) {
+                const bool isFull = (job.maxSide > 640);
                 std::lock_guard<std::mutex> lk(m_mutex);
                 m_inFlight.erase(job.key);
-                m_failedUntil[job.key] = albumNowSec() + 30;
+                m_failedUntil[job.key] = albumNowSec() + (isFull ? 5 : 30);
             }
             svcSleepThread(20'000'000ULL);
         }
@@ -680,15 +733,54 @@ void AlbumManager::pumpUploads(nxui::GpuDevice& gpu, nxui::Renderer& ren, int ma
             if (m_ready.empty()) break;
             item = std::move(m_ready.front());
             m_ready.pop_front();
-            m_inFlight.erase(item.key);
+            // Keep m_inFlight[item.key] active while deferred for retry; erase on upload or final drop.
+        }
+
+        if (item.fullRes) {
+            // Evict older full-res textures BEFORE uploading so deko3d VRAM headroom is freed first.
+            while (m_fullLru.size() > kMaxFullCached - 1) {
+                m_fullMap.erase(m_fullLru.back().key);
+                m_fullLru.pop_back();
+            }
         }
 
         auto tex = std::make_unique<nxui::Texture>();
         if (!tex->loadFromPixels(gpu, ren, item.img.rgba.data(), item.img.width, item.img.height)) {
-            // Back off 30s on VRAM exhaustion so failed uploads don't trigger 60 FPS decode storms (M-04).
+            if (item.fullRes) {
+                m_fullMap.clear();
+                m_fullLru.clear();
+                if (item.key.size() > 2 && item.key[0] == 'F' && item.key[1] == ':') {
+                    const std::string keepPreview = "P:" + item.key.substr(2);
+                    if (auto pit = m_previewMap.find(keepPreview); pit != m_previewMap.end()) {
+                        m_previewLru.splice(m_previewLru.begin(), m_previewLru, pit->second);
+                    }
+                }
+                while (m_previewLru.size() > 8) {
+                    m_previewMap.erase(m_previewLru.back().key);
+                    m_previewLru.pop_back();
+                }
+                if (item.uploadRetries < 3) {
+                    ++item.uploadRetries;
+                    std::lock_guard<std::mutex> lk(m_mutex);
+                    m_ready.push_front(std::move(item));
+                    // Break so deko3d finishes the frame and retires freed MemBlocks before retrying next frame.
+                    break;
+                }
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_inFlight.erase(item.key);
+                m_failedUntil[item.key] = albumNowSec() + 3;
+                continue;
+            }
+            // Back off 30s on preview VRAM exhaustion so failed uploads don't trigger 60 FPS decode storms (M-04).
             std::lock_guard<std::mutex> lk(m_mutex);
+            m_inFlight.erase(item.key);
             m_failedUntil[item.key] = albumNowSec() + 30;
             continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_inFlight.erase(item.key);
         }
 
         auto& lru = item.fullRes ? m_fullLru : m_previewLru;
@@ -710,6 +802,37 @@ void AlbumManager::pumpUploads(nxui::GpuDevice& gpu, nxui::Renderer& ren, int ma
     }
 }
 
+void AlbumManager::prioritizeFullscreen(int index) {
+    bool wakeDecode = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (index < 0 || index >= static_cast<int>(m_shots.size())) return;
+        const std::string fKey = "F:" + m_shots[index].uniqueKey;
+        m_failedUntil.erase(fKey);
+
+        for (auto it = m_jobs.begin(); it != m_jobs.end();) {
+            if (it->key.rfind("F:", 0) == 0 && it->key != fKey) {
+                m_inFlight.erase(it->key);
+                it = m_jobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = m_jobs.begin(); it != m_jobs.end(); ++it) {
+            if (it->key == fKey) {
+                if (it != m_jobs.begin()) {
+                    DecodeJob promoted = std::move(*it);
+                    m_jobs.erase(it);
+                    m_jobs.push_front(std::move(promoted));
+                    wakeDecode = true;
+                }
+                break;
+            }
+        }
+    }
+    if (wakeDecode) m_decodeCv.notify_one();
+}
+
 const nxui::Texture* AlbumManager::getTexture(int index, bool fullRes) {
     AlbumShot shot;
     if (!getShot(index, shot)) return nullptr;
@@ -729,30 +852,71 @@ const nxui::Texture* AlbumManager::getTexture(int index, bool fullRes) {
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         const int64_t nowSec = albumNowSec();
-        auto enqueuePriority = [&](const std::string& jkey, int jmax) {
+        auto evictOneQueuedLocked = [&](bool allowEvictFull) -> bool {
+            // Evict the oldest "P:" thumbnail job first so active "F:" jobs are never dropped behind previews.
+            for (auto rit = m_jobs.rbegin(); rit != m_jobs.rend(); ++rit) {
+                if (rit->key.rfind("P:", 0) == 0) {
+                    auto fwd = std::next(rit).base();
+                    m_inFlight.erase(fwd->key);
+                    m_jobs.erase(fwd);
+                    return true;
+                }
+            }
+            if (allowEvictFull && !m_jobs.empty()) {
+                m_inFlight.erase(m_jobs.back().key);
+                m_jobs.pop_back();
+                return true;
+            }
+            return false;
+        };
+
+        auto enqueuePriority = [&](const std::string& jkey, int jmax, bool placeBehindFull) {
             if (auto fit = m_failedUntil.find(jkey); fit != m_failedUntil.end()) {
                 if (nowSec < fit->second) return;
                 m_failedUntil.erase(fit);
             }
             if (m_inFlight.find(jkey) != m_inFlight.end()) {
+                if (jmax > 640) {
+                    for (auto jit = m_jobs.begin(); jit != m_jobs.end(); ++jit) {
+                        if (jit->key == jkey) {
+                            if (jit != m_jobs.begin()) {
+                                DecodeJob promoted = std::move(*jit);
+                                m_jobs.erase(jit);
+                                m_jobs.push_front(std::move(promoted));
+                                wakeDecode = true;
+                            }
+                            break;
+                        }
+                    }
+                }
                 return;
             }
             if (m_jobs.size() >= 10) {
-                // Drop oldest off-screen queued item so current visible capture decodes immediately!
-                m_inFlight.erase(m_jobs.back().key);
-                m_jobs.pop_back();
+                if (!evictOneQueuedLocked(jmax > 640)) {
+                    return;
+                }
             }
             m_inFlight[jkey] = true;
-            m_jobs.push_front({jkey, shot.useCapsa, shot.isVideo, shot.fileId, shot.path, jmax});
+            DecodeJob job{jkey, shot.useCapsa, shot.isVideo, shot.fileId, shot.path, jmax};
+            if (placeBehindFull) {
+                auto insPos = m_jobs.begin();
+                while (insPos != m_jobs.end() && insPos->key.rfind("F:", 0) == 0) {
+                    ++insPos;
+                }
+                m_jobs.insert(insPos, std::move(job));
+            } else {
+                m_jobs.push_front(std::move(job));
+            }
             wakeDecode = true;
         };
-        enqueuePriority(key, maxSide);
-        // When requesting full-res and preview isn't cached yet, queue the 15x faster thumbnail ON TOP
-        // so the capture appears instantaneously while full-res sharpens right behind it!
+
+        enqueuePriority(key, maxSide, !fullRes);
+        // When requesting full-res and preview isn't cached yet, queue preview BEHIND full-res
+        // so full-res decodes immediately and never gets evicted behind thumbnails.
         if (fullRes) {
             const std::string pKey = "P:" + shot.uniqueKey;
             if (m_previewMap.find(pKey) == m_previewMap.end()) {
-                enqueuePriority(pKey, 640);
+                enqueuePriority(pKey, 640, true);
             }
         }
     }

@@ -344,6 +344,7 @@ bool AudioService::finishOpenOnMainThread() {
     m_playlistFailedAll = false;
     m_retryAfterMs = 0;
 
+    bool startedScan = false;
     if (m_themeDirtyWhileOpening) {
         const bool preview = m_previewPendingWhileOpening;
         m_themeDirtyWhileOpening = false;
@@ -353,6 +354,7 @@ bool AudioService::finishOpenOnMainThread() {
         m_playlist = std::move(playlist);
         m_trackIdx = 0;
         requestPlaylistScanAsync(m_pendingBgmPath);
+        startedScan = true;
     } else {
         m_loadedSfxDir = m_pendingSfxDir;
         m_loadedSfxPack = m_sfxPack;
@@ -367,8 +369,15 @@ bool AudioService::finishOpenOnMainThread() {
     if (m_sleeping.load()) {
         Mix_Pause(-1);
         SDL_PauseAudio(1);
-    } else if (!m_bgmScanPending) {
-        playCurrentTrack(true);
+    } else {
+        bool scanPending = startedScan;
+        if (!scanPending) {
+            std::lock_guard<std::mutex> lk(m_bgmLoadMutex);
+            scanPending = m_bgmScanPending;
+        }
+        if (!scanPending) {
+            playCurrentTrack(true);
+        }
     }
     return true;
 }

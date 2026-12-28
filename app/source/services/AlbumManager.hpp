@@ -50,6 +50,7 @@ public:
 
     // Request/get texture for global shot index (returns preview fallback while fullRes decodes)
     const nxui::Texture* getTexture(int index, bool fullRes = false);
+    void prioritizeFullscreen(int index);
     bool getShot(int index, AlbumShot& out) const;
 
     // Delete screenshot/video from Horizon Album (or filesystem fallback)
@@ -73,6 +74,7 @@ private:
         std::string key;
         bool fullRes = false;
         img::DecodedImage img;
+        uint8_t uploadRetries = 0;
     };
 
     void workerLoop();
@@ -81,6 +83,7 @@ private:
     static AlbumShot makeCapsaShot(const CapsAlbumEntry& ent, bool isVideo);
 
     mutable std::mutex m_mutex;
+    mutable std::mutex m_capsaMutex; // Serializes all caps:a IPC calls; NEVER acquire while holding m_mutex!
     std::condition_variable m_decodeCv;
     std::vector<AlbumShot> m_shots;
     std::unordered_map<uint64_t, std::vector<int>> m_byTitleId;
@@ -104,7 +107,7 @@ private:
         std::unique_ptr<nxui::Texture> tex;
     };
     static constexpr size_t kMaxPreviewCached = 24;
-    static constexpr size_t kMaxFullCached    = 3;
+    static constexpr size_t kMaxFullCached    = 2;
     std::list<LruEntry> m_previewLru;
     std::unordered_map<std::string, std::list<LruEntry>::iterator> m_previewMap;
     std::list<LruEntry> m_fullLru;

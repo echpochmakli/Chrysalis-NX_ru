@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b> · <b>v2.1.1</b></i><br/>
+  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b> · <b>v2.2.0</b></i><br/>
   <i>Independent custom HOME menu built with gratitude to <b>SwitchU</b>, <b>CardsNX / HomeNX</b>, <b>HeliumNX</b>, <b>Sphaira</b>, <b>uLaunch</b>, <b>Switube</b>, <b>SwitchCord</b> &amp; <b>Tico</b>.</i>
 </p>
 
@@ -32,6 +32,15 @@
 | Complete System Settings & USB MTP | Snapshots Media Gallery & Video Player |
 | :---: | :---: |
 | ![Chrysalis System Settings](assets/screenshots/settings.jpg) | ![Chrysalis Snapshots Gallery](assets/screenshots/snapshots-gallery.jpg) |
+
+---
+
+## What's New in v2.2.0
+
+- **Rock-Solid QLaunch Daemon, Sleep/Wake & Zero-Crash Stability** — Eliminated detached-thread lifetime hazards (`0` `pthread_detach` across all 5 Switch binaries), hardened QLaunch `AppletApplication` worker teardown and heap bounds, fixed sleep/wake UI soft-locks, and added adaptive `apm` performance-mode management while HOME is idle.
+- **Smoother 60 FPS UI & Hardware-Accelerated Rendering** — Cached blurred hero targets across static frames, optimized hot-path icon/grid/widget rendering and glyph/texture pipelines, improved `deko3d` memory & shader lifecycle hygiene, and added `audout`-only audio enforcement (`0` `audren` symbols across all binaries).
+- **Hardened Networking, TLS & Media Stack** — Upgraded TLS verification & strict certificate handling across Discord, SteamGridDB, YouTube Music, and Spotify Connect (zero insecure `VERIFYPEER=0` Bearer fallbacks), improved Discord gateway inflation/dispatch/caching, fixed YouTube Music retry/seek/shutdown edges, and hardened LAN Companion & Spotify OAuth endpoints.
+- **Safer OTA & Homebrew Updates + Atomic Caches** — Added magic/SHA-256/free-space checks, `exefs.nsp` overwrite protection, and `.bak` rollback for OTA & HB App Store updates, plus atomic `.tmp -> .bak` binary caches for play-time stats, Snapshots album index, and RetroAchievements.
 
 ---
 
@@ -114,8 +123,8 @@ cd Chrysalis-NX
 # Build all Switch binaries inside the devkitPro Switch container (Podman or Docker):
 podman run --rm -v "$PWD":/work:Z -w /work ghcr.io/autorunhq/switch-dev:2026.10.05 ./build.sh
 
-# Package drop-in SD card release ZIP (dist/Chrysalis-NX-v2.0.0.zip):
-./scripts/package_release.sh 2.0.0
+# Package drop-in SD card release ZIP (dist/Chrysalis-NX-v2.2.0.zip):
+./scripts/package_release.sh 2.2.0
 ```
 
 ---

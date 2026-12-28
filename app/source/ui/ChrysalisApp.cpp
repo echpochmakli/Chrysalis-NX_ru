@@ -2137,6 +2137,9 @@ void ChrysalisApp::openSnapshots(int startIndex, bool fullscreen) {
         m_snapshotsIndex = std::clamp(m_snapshotsIndex, 0, std::max(0, n - 1));
     }
     m_snapshotsFullscreen = fullscreen;
+    if (m_snapshotsFullscreen) {
+        m_album.prioritizeFullscreen(m_snapshotsIndex);
+    }
     m_screen = ActiveScreen::Snapshots;
     m_audio.play(SoundId::OpenModal);
 }
@@ -4224,6 +4227,9 @@ void ChrysalisApp::handleSnapshotsInput(const NavDirs& nav, float dt) {
             }
         } else {
             m_snapshotsFullscreen = !m_snapshotsFullscreen;
+            if (m_snapshotsFullscreen) {
+                m_album.prioritizeFullscreen(m_snapshotsIndex);
+            }
             m_audio.play(SoundId::Select);
         }
     };
@@ -4231,9 +4237,11 @@ void ChrysalisApp::handleSnapshotsInput(const NavDirs& nav, float dt) {
     if (count > 0) {
         if (nav.left || in.isDown(nxui::Button::L)) {
             m_snapshotsIndex = (m_snapshotsIndex - 1 + count) % count;
+            if (m_snapshotsFullscreen) m_album.prioritizeFullscreen(m_snapshotsIndex);
             m_audio.play(SoundId::Move);
         } else if (nav.right || in.isDown(nxui::Button::R)) {
             m_snapshotsIndex = (m_snapshotsIndex + 1) % count;
+            if (m_snapshotsFullscreen) m_album.prioritizeFullscreen(m_snapshotsIndex);
             m_audio.play(SoundId::Move);
         } else if (in.isDown(nxui::Button::A)) {
             openCurrentCapture();
@@ -4262,7 +4270,11 @@ void ChrysalisApp::handleSnapshotsInput(const NavDirs& nav, float dt) {
                         m_cachedDetailsShotsAlbumTotal = -1;
                         int rem = m_album.totalCount();
                         m_snapshotsIndex = std::clamp(m_snapshotsIndex, 0, std::max(0, rem - 1));
-                        if (rem == 0) m_snapshotsFullscreen = false;
+                        if (rem == 0) {
+                            m_snapshotsFullscreen = false;
+                        } else if (m_snapshotsFullscreen) {
+                            m_album.prioritizeFullscreen(m_snapshotsIndex);
+                        }
                         showToast("Capture deleted", 1.8f);
                     } else {
                         showToast(err, 2.6f);
@@ -4291,9 +4303,11 @@ void ChrysalisApp::handleSnapshotsInput(const NavDirs& nav, float dt) {
         if (count > 0) {
             if (tx > 860.f) {
                 m_snapshotsIndex = (m_snapshotsIndex + 1) % count;
+                if (m_snapshotsFullscreen) m_album.prioritizeFullscreen(m_snapshotsIndex);
                 m_audio.play(SoundId::Move);
             } else if (tx < 320.f) {
                 m_snapshotsIndex = (m_snapshotsIndex - 1 + count) % count;
+                if (m_snapshotsFullscreen) m_album.prioritizeFullscreen(m_snapshotsIndex);
                 m_audio.play(SoundId::Move);
             } else {
                 openCurrentCapture();

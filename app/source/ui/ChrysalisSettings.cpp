@@ -12,8 +12,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <unordered_set>
 #include <vector>
 
@@ -26,8 +28,7 @@ constexpr float kScreenW  = 1280.f;
 constexpr float kScreenH  = 720.f;
 constexpr int   kTabCount = 7;
 
-// Cached non-blocking storage scan & lock-wallpaper list (zero 60 FPS disk I/O!)
-std::atomic<uint64_t>    s_pendingGamesBytes{0};
+// Cached non-blocking lock-wallpaper list & hit rects (zero 60 FPS disk I/O!)
 std::vector<std::string> s_lockWallCandidates;
 std::vector<nxui::Rect>  s_sliderTrackRects;
 nxui::Rect               s_searchClearRect{};
@@ -198,9 +199,16 @@ std::string toLowerAsciiSet(std::string s) {
     return s;
 }
 
-bool containsCaseInsensitive(const std::string& haystack, const std::string& needleLower) {
+bool containsCaseInsensitive(std::string_view haystack, std::string_view needleLower) {
     if (needleLower.empty()) return true;
-    return toLowerAsciiSet(haystack).find(needleLower) != std::string::npos;
+    if (haystack.size() < needleLower.size()) return false;
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needleLower.begin(), needleLower.end(),
+        [](char a, char b) {
+            return static_cast<char>(std::tolower(static_cast<unsigned char>(a))) == b;
+        });
+    return it != haystack.end();
 }
 
 bool isWallpaperImage(const std::string& p) {
@@ -213,14 +221,22 @@ void refreshLockWallpaperCandidates() {
     std::unordered_set<std::string> seen;
     auto scan = [&](const char* dir) {
         std::error_code ec;
-        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
-        for (const auto& ent : fs::recursive_directory_iterator(
-                 dir, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec || s_lockWallCandidates.size() >= 64) break;
-            if (!ent.is_regular_file(ec)) continue;
-            std::string p = ent.path().string();
-            if (!isWallpaperImage(p)) continue;
-            if (seen.insert(p).second) s_lockWallCandidates.push_back(std::move(p));
+        if (!fs::exists(dir, ec) || ec || !fs::is_directory(dir, ec) || ec) return;
+        auto it = fs::recursive_directory_iterator(
+            dir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) return;
+        const fs::recursive_directory_iterator end;
+        while (it != end && s_lockWallCandidates.size() < 64) {
+            std::error_code fEc;
+            if (it->is_regular_file(fEc) && !fEc) {
+                std::string p = it->path().string();
+                if (isWallpaperImage(p) && seen.insert(p).second) {
+                    s_lockWallCandidates.push_back(std::move(p));
+                }
+            }
+            ec.clear();
+            it.increment(ec);
+            if (ec) { ec.clear(); break; }
         }
     };
     scan(Config::kWallpapersDir);
@@ -345,30 +361,48 @@ const char* modelLabel(SetSysProductModel m) {
 uint64_t directorySizeBytes(const std::string& path, const std::atomic<bool>& stop) {
     uint64_t total = 0;
     std::error_code ec;
-    if (!fs::exists(path, ec)) return 0;
-    for (const auto& entry : fs::recursive_directory_iterator(
-             path, fs::directory_options::skip_permission_denied, ec)) {
-        if (stop.load() || ec) break;
-        if (entry.is_regular_file(ec)) {
-            total += static_cast<uint64_t>(entry.file_size(ec));
+    if (!fs::exists(path, ec) || ec || !fs::is_directory(path, ec) || ec) return 0;
+    auto it = fs::recursive_directory_iterator(
+        path, fs::directory_options::skip_permission_denied, ec);
+    if (ec) return 0;
+    const fs::recursive_directory_iterator end;
+    while (it != end && !stop.load(std::memory_order_relaxed)) {
+        std::error_code fEc;
+        if (it->is_regular_file(fEc) && !fEc) {
+            fEc.clear();
+            const uintmax_t sz = it->file_size(fEc);
+            if (!fEc && sz != static_cast<uintmax_t>(-1)) {
+                total += static_cast<uint64_t>(sz);
+            }
         }
+        ec.clear();
+        it.increment(ec);
+        if (ec) { ec.clear(); break; }
     }
     return total;
 }
 
 uint64_t scanMultiRootBytes(const char* directDir, const char* emuSubpath, const std::atomic<bool>& stop) {
     uint64_t total = directorySizeBytes(directDir, stop);
-    if (stop.load()) return total;
+    if (stop.load(std::memory_order_relaxed)) return total;
     std::error_code ec;
     const char* emuRoot = "sdmc:/emuMMC";
-    if (fs::exists(emuRoot, ec) && fs::is_directory(emuRoot, ec)) {
-        for (const auto& sub : fs::directory_iterator(emuRoot, ec)) {
-            if (stop.load() || ec) break;
-            if (!sub.is_directory(ec)) continue;
-            fs::path cand = sub.path() / emuSubpath;
-            if (fs::exists(cand, ec)) {
-                total += directorySizeBytes(cand.string(), stop);
+    if (fs::exists(emuRoot, ec) && !ec && fs::is_directory(emuRoot, ec) && !ec) {
+        auto it = fs::directory_iterator(emuRoot, fs::directory_options::skip_permission_denied, ec);
+        if (ec) return total;
+        const fs::directory_iterator end;
+        while (it != end && !stop.load(std::memory_order_relaxed)) {
+            std::error_code dEc;
+            if (it->is_directory(dEc) && !dEc) {
+                fs::path cand = it->path() / emuSubpath;
+                dEc.clear();
+                if (fs::exists(cand, dEc) && !dEc) {
+                    total += directorySizeBytes(cand.string(), stop);
+                }
             }
+            ec.clear();
+            it.increment(ec);
+            if (ec) { ec.clear(); break; }
         }
     }
     return total;
@@ -467,19 +501,42 @@ uint32_t updaterIcon(const UpdateSnapshot& up) {
 // ASYNC SYSTEM UTILITIES & SAFE POWER SHUTDOWN (SPLIT m_cacheScanBusy + SLEEP FIX)
 // ═════════════════════════════════════════════════════════════════════════════
 
+void ChrysalisApp::invalidateSettingsRowsCache() {
+    ++m_settingsRowsDirtyGen;
+}
+
+bool ChrysalisApp::hasActiveCriticalSdWrite() const {
+    return m_lib.moveStatus().active || m_updater.isInstalling() || m_hbUpdater.isBusy();
+}
+
 bool ChrysalisApp::syncExternalConfigAfterMtp(bool restartServices) {
     if (!m_cfg.reloadIfChangedOnDisk()) return false;
     if (restartServices) {
+        m_theme.scanPacks();
+        m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
+        updateDynamicAccent(1.0f);
+        m_heroBlurCacheValid = false;
+        ++m_heroReloadGen;
+        m_sgdb.reloadGameOverrides();
         m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
         m_sgdb.setHighQuality(m_cfg.heroHighQuality);
         m_sgdb.setZeroKeyFallback(m_cfg.zeroKeyArtFallback);
         applyAudioSettings();
-        loadLockWallpaper();
+        m_daemon.setLockScreenConfig(m_cfg.lockScreenEnabled);
+        if (m_lockScreenOpen && !m_cfg.customLockWallpaper.empty()) {
+            loadLockWallpaper();
+        } else {
+            clearLockWallpaper();
+        }
         m_ra.shutdown();
         m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
         m_social.updateConfig(m_cfg);
+        m_cachedPillRaRev = ~0ULL;
         m_cachedDetailsRaRev = ~0ULL;
         m_cachedGlobalRaRev = ~0ULL;
+        m_cachedPillKey.clear();
+        invalidateSettingsRowsCache();
+        rebuildVisibleList(true);
     }
     return true;
 }
@@ -488,6 +545,10 @@ void ChrysalisApp::prepareForSleep() {
     if (m_movingIcon) cancelMoveIcon(true);
     m_holdAActive = false;
     m_touchHoldTileIdx = -1;
+    if (m_sysSet.btAudioDiscovering && DaemonBridge::isQLaunchBuild()) {
+        m_daemon.setBluetoothAudioDiscovering(false);
+        m_sysSet.btAudioDiscovering = false;
+    }
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
     closeSnapshotsVideo();
@@ -502,7 +563,10 @@ void ChrysalisApp::prepareForSleep() {
 
 void ChrysalisApp::rebootToHekateStandalone() {
     SetSysProductModel model = SetSysProductModel_Invalid;
-    setsysGetProductModel(&model);
+    if (R_FAILED(setsysGetProductModel(&model)) || model == SetSysProductModel_Invalid) {
+        showToast("Unable to detect console model — Hekate reboot cancelled", 3.0f);
+        return;
+    }
     if (model != SetSysProductModel_Nx) {
         switchu::hekate_rtc::requestMenuOnNextBoot();
         spsmShutdown(true);
@@ -511,21 +575,33 @@ void ChrysalisApp::rebootToHekateStandalone() {
     const char* payloadPath = nullptr;
     std::error_code ec;
     for (const char* cand : {"sdmc:/bootloader/update.bin", "sdmc:/atmosphere/reboot_payload.bin"}) {
-        if (fs::is_regular_file(cand, ec) && fs::file_size(cand, ec) <= 0x24000) {
-            payloadPath = cand;
-            break;
+        ec.clear();
+        if (fs::is_regular_file(cand, ec) && !ec) {
+            ec.clear();
+            const uintmax_t sz = fs::file_size(cand, ec);
+            if (!ec && sz > 0 && sz != static_cast<uintmax_t>(-1) && sz <= 0x24000u) {
+                payloadPath = cand;
+                break;
+            }
         }
     }
     if (payloadPath) {
-        alignas(0x1000) static u8 payload[0x24000]{};
-        std::memset(payload, 0, sizeof(payload));
+        constexpr size_t kPayloadSize = 0x24000u;
+        std::unique_ptr<u8, decltype(&std::free)> payload(
+            static_cast<u8*>(std::aligned_alloc(0x1000u, kPayloadSize)), &std::free);
+        if (!payload) {
+            showToast("Low memory — unable to load Hekate payload", 3.0f);
+            return;
+        }
+        std::memset(payload.get(), 0, kPayloadSize);
         if (FILE* f = std::fopen(payloadPath, "rb")) {
-            size_t got = std::fread(payload, 1, sizeof(payload), f);
+            size_t got = std::fread(payload.get(), 1, kPayloadSize, f);
             std::fclose(f);
             if (got > 0) {
-                if (got > 0x98 && !payload[0x94] && !payload[0x95] && !payload[0x96] && !payload[0x97]) {
-                    payload[0x94] = 0x01;
-                    payload[0x95] = 0x00;
+                u8* buf = payload.get();
+                if (got > 0x98 && !buf[0x94] && !buf[0x95] && !buf[0x96] && !buf[0x97]) {
+                    buf[0x94] = 0x01;
+                    buf[0x95] = 0x00;
                 }
                 Handle port = 0;
                 Result rc = svcConnectToNamedPort(&port, "bpc:ams");
@@ -534,7 +610,7 @@ void ChrysalisApp::rebootToHekateStandalone() {
                     serviceCreate(&bpcAms, port);
                     rc = serviceDispatch(&bpcAms, 65001,
                         .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias },
-                        .buffers = { { payload, sizeof(payload) } });
+                        .buffers = { { buf, kPayloadSize } });
                     serviceClose(&bpcAms);
                 }
                 if (R_SUCCEEDED(rc) && R_SUCCEEDED(bpcInitialize())) {
@@ -548,12 +624,26 @@ void ChrysalisApp::rebootToHekateStandalone() {
     showToast("Hekate payload missing (check sdmc:/bootloader/update.bin)", 3.0f);
 }
 
-void ChrysalisApp::prepareSafePowerAction() {
+bool ChrysalisApp::prepareSafePowerAction() {
+    // V1-H26: NEVER reboot/power-off while OTA install or title storage transfer is actively writing!
+    if (m_updater.isInstalling() || m_lib.moveStatus().active) {
+        showToast("Wait for active transfer/update to finish first!", 2.6f);
+        m_audio.play(SoundId::Back);
+        return false;
+    }
+    if (m_sysSet.btAudioDiscovering && DaemonBridge::isQLaunchBuild()) {
+        m_daemon.setBluetoothAudioDiscovering(false);
+        m_sysSet.btAudioDiscovering = false;
+    }
     m_companion.stop();
+    m_hbUpdater.cancel();
+    m_hbUpdater.shutdown();
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
     m_updater.cancelDownload();
     m_sgdb.cancelFetchAll();
+    m_lockWallGen.fetch_add(1);
+    if (m_lockWallThread.joinable()) m_lockWallThread.join();
     m_utilStop.store(true);
     if (m_utilThread.joinable()) m_utilThread.join();
     if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
@@ -566,23 +656,36 @@ void ChrysalisApp::prepareSafePowerAction() {
     if (DaemonBridge::isQLaunchBuild()) {
         m_daemon.notifyMenuClosing();
     }
+    return true;
 }
 
 void ChrysalisApp::startAsyncCacheSizeScan() {
-    // #234 P1 Fix: Dedicated m_cacheScanBusy/m_cacheScanThread — NEVER collides with Ping/SD Bench/Clock Sync!
+    // V1-C09: Dedicated m_cacheScanBusy/m_cacheScanThread with generation guard & noexcept wrapper!
     if (m_cacheScanBusy.exchange(true)) return;
     if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
+    uint64_t scanGen = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_utilMutex);
+        scanGen = ++m_cacheScanGen;
+    }
     m_sysSet.sgdbCacheScanning = true;
-    m_cacheScanThread = std::thread([this]() {
-        const uint64_t sgdbBytes  = directorySizeBytes(Config::kSgdbCacheDir, m_utilStop);
-        const uint64_t albumBytes = scanMultiRootBytes("sdmc:/Nintendo/Album", "Nintendo/Album", m_utilStop);
-        const uint64_t gamesBytes = scanMultiRootBytes("sdmc:/Nintendo/Contents", "Nintendo/Contents", m_utilStop);
-        s_pendingGamesBytes.store(gamesBytes, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingCacheBytes = sgdbBytes;
-            m_pendingAlbumBytes = albumBytes;
-            m_pendingCacheReady = true;
+    invalidateSettingsRowsCache();
+    m_cacheScanThread = std::thread([this, scanGen]() {
+        try {
+            const uint64_t sgdbBytes  = directorySizeBytes(Config::kSgdbCacheDir, m_utilStop);
+            const uint64_t albumBytes = scanMultiRootBytes("sdmc:/Nintendo/Album", "Nintendo/Album", m_utilStop);
+            const uint64_t gamesBytes = scanMultiRootBytes("sdmc:/Nintendo/Contents", "Nintendo/Contents", m_utilStop);
+            if (!m_utilStop.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> lk(m_utilMutex);
+                if (scanGen == m_cacheScanGen) {
+                    m_pendingCacheBytes = sgdbBytes;
+                    m_pendingAlbumBytes = albumBytes;
+                    m_pendingGamesBytes = gamesBytes;
+                    m_pendingCacheGen   = scanGen;
+                    m_pendingCacheReady = true;
+                }
+            }
+        } catch (...) {
         }
         m_cacheScanBusy.store(false);
     });
@@ -595,12 +698,19 @@ void ChrysalisApp::startAsyncPingTest() {
     }
     if (m_utilThread.joinable()) m_utilThread.join();
     m_sysSet.pingTestResult = "Testing...";
+    invalidateSettingsRowsCache();
     m_utilThread = std::thread([this]() {
-        std::string res = SystemInfo::runPingTest(&m_utilStop);
-        {
+        try {
+            std::string res = SystemInfo::runPingTest(&m_utilStop);
+            {
+                std::lock_guard<std::mutex> lk(m_utilMutex);
+                m_pendingPingResult = res;
+                m_pendingUtilToast = "Internet Ping: " + res;
+            }
+        } catch (...) {
             std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingPingResult = res;
-            m_pendingUtilToast = "Internet Ping: " + res;
+            m_pendingPingResult = "Error";
+            m_pendingUtilToast = "Internet Ping failed";
         }
         m_utilBusy.store(false);
     });
@@ -613,12 +723,19 @@ void ChrysalisApp::startAsyncSdBench() {
     }
     if (m_utilThread.joinable()) m_utilThread.join();
     m_sysSet.sdBenchResult = "Benchmarking 8 MiB...";
+    invalidateSettingsRowsCache();
     m_utilThread = std::thread([this]() {
-        std::string res = SystemInfo::runSdBenchmark(&m_utilStop);
-        {
+        try {
+            std::string res = SystemInfo::runSdBenchmark(&m_utilStop);
+            {
+                std::lock_guard<std::mutex> lk(m_utilMutex);
+                m_pendingSdBenchResult = res;
+                m_pendingUtilToast = "microSD Speed: " + res;
+            }
+        } catch (...) {
             std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingSdBenchResult = res;
-            m_pendingUtilToast = "microSD Speed: " + res;
+            m_pendingSdBenchResult = "Error";
+            m_pendingUtilToast = "microSD Benchmark failed";
         }
         m_utilBusy.store(false);
     });
@@ -632,11 +749,16 @@ void ChrysalisApp::startAsyncClockSync() {
     if (m_utilThread.joinable()) m_utilThread.join();
     showToast("Syncing clock via HTTPS...", 2.0f);
     m_utilThread = std::thread([this]() {
-        std::string msg;
-        SystemInfo::syncClockFromHttps(msg, &m_utilStop);
-        {
+        try {
+            std::string msg;
+            SystemInfo::syncClockFromHttps(msg, &m_utilStop);
+            {
+                std::lock_guard<std::mutex> lk(m_utilMutex);
+                m_pendingUtilToast = msg;
+            }
+        } catch (...) {
             std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingUtilToast = msg;
+            m_pendingUtilToast = "HTTPS clock sync failed";
         }
         m_utilBusy.store(false);
     });
@@ -736,20 +858,17 @@ void ChrysalisApp::refreshSystemSettingsCache() {
         s.ipAddress = "Not Connected";
     }
 
-    // 4. Display & Audio
+    // 4. Display & Audio (V1-H25: Burn-In Reduction = bit 3 [0x8], HDMI-CEC TV Power = bit 2 [0x4] in SetSysTvSettings.flags!)
     if (R_SUCCEEDED(lblInitialize())) {
         if (R_SUCCEEDED(lblIsAutoBrightnessControlEnabled(&flag))) s.autoBrightness = flag;
         lblExit();
     }
-    SetSysBacklightSettings bl{};
-    if (R_SUCCEEDED(setsysGetBacklightSettings(&bl))) {
-        s.burnInReduction = (bl.auto_brightness_flags & 1u) != 0;
-    }
     SetSysTvSettings tv{};
     if (R_SUCCEEDED(setsysGetTvSettings(&tv))) {
-        s.tvResolution = std::clamp(static_cast<int>(tv.tv_resolution), 0, 3);
-        s.rgbRange     = std::clamp(static_cast<int>(tv.rgb_range), 0, 2);
-        s.tvMatchPower = (tv.flags & 1u) != 0;
+        s.tvResolution    = std::clamp(static_cast<int>(tv.tv_resolution), 0, 3);
+        s.rgbRange        = std::clamp(static_cast<int>(tv.rgb_range), 0, 2);
+        s.tvMatchPower    = (tv.flags & 0x4u) != 0; // AllowsCec
+        s.burnInReduction = (tv.flags & 0x8u) != 0; // PreventsScreenBurnIn
     }
     uint32_t us = 0;
     if (chrysalis::display::readTvUnderscan(us)) {
@@ -792,6 +911,7 @@ void ChrysalisApp::refreshSystemSettingsCache() {
     s.hasExefsNsp    = hasInstalledExefsNsp();
     s.usb30Enabled   = m_backup.isUsb30Enabled();
     s.usb30ActiveHos = m_backup.isUsb30ActiveInHos();
+    invalidateSettingsRowsCache();
     startAsyncCacheSizeScan();
 }
 
@@ -804,11 +924,10 @@ static std::vector<SettingRow> buildTabSettingsRows(
     const SteamGridDbClient& sgdb,
     const LibraryManager& lib,
     const SystemSettingsCache& ss,
-    const UpdaterService& updater,
+    const UpdateSnapshot& upSnap,
     const BackupService& backup)
 {
     std::vector<SettingRow> rows;
-    const auto upSnap = updater.snapshot();
     const bool upHighlight = (upSnap.state == UpdateState::UpdateAvailable ||
                               upSnap.state == UpdateState::Downloading ||
                               upSnap.state == UpdateState::Installing ||
@@ -1291,9 +1410,49 @@ static std::vector<SettingRow> buildTabSettingsRows(
     return rows;
 }
 
-static std::vector<SettingRow> buildActiveSettingsRows(
+namespace {
+struct SettingsSectionSpan {
+    const char* title = "";
+    int firstRow = 0;
+    int count = 0;
+    float y = 0.f;
+    float height = 0.f;
+};
+
+struct CachedSettingsView {
+    int tab = -1;
+    std::string searchQuery;
+    uint64_t dirtyGen = ~0ULL;
+    uint64_t updaterRev = ~0ULL;
+    bool mtpActive = false;
+    bool mtpUsb = false;
+    int mtpOp = 0;
+    uint64_t mtpDone = 0;
+    bool bulkActive = false;
+    int bulkDone = 0;
+    int bulkDownloaded = 0;
+    bool cacheScanning = false;
+    uint64_t cacheBytes = 0;
+    std::string pingRes;
+    std::string sdRes;
+    int brightPct = -1;
+    bool wifiConn = false;
+    std::string ipAddr;
+    int libSwitch = -1;
+    int libTico = -1;
+    int libHb = -1;
+    bool usb30Reboot = false;
+
+    std::vector<SettingRow> rows;
+    std::vector<SettingsSectionSpan> sections;
+    std::vector<float> rowVirtY;
+    float totalContentH = 0.f;
+};
+
+const CachedSettingsView& getCachedActiveSettingsView(
     int activeTab,
     const std::string& searchQuery,
+    uint64_t dirtyGen,
     const Config& cfg,
     const ChrysalisTheme& theme,
     const SystemInfo& sys,
@@ -1304,26 +1463,136 @@ static std::vector<SettingRow> buildActiveSettingsRows(
     const UpdaterService& updater,
     const BackupService& backup)
 {
-    if (searchQuery.empty()) {
-        return buildTabSettingsRows(activeTab, cfg, theme, sys, mtp, sgdb, lib, ss, updater, backup);
+    static CachedSettingsView s_cache;
+    const bool searching = !searchQuery.empty();
+    const bool needsTab0Live = searching || (activeTab == 0);
+    const uint64_t upRev = updater.revision();
+
+    bool mtpActive = false, mtpUsb = false;
+    int mtpOp = 0;
+    uint64_t mtpDone = 0;
+    if (needsTab0Live) {
+        const auto ms = mtp.snapshot();
+        mtpActive = ms.active;
+        mtpUsb = ms.usbConnected;
+        mtpOp = static_cast<int>(ms.op);
+        mtpDone = ms.doneBytes;
     }
-    const std::string qLower = toLowerAsciiSet(searchQuery);
-    std::vector<SettingRow> matched;
-    for (int t = 0; t < kTabCount; ++t) {
-        auto tabRows = buildTabSettingsRows(t, cfg, theme, sys, mtp, sgdb, lib, ss, updater, backup);
-        for (auto& r : tabRows) {
-            if (containsCaseInsensitive(r.label, qLower) ||
-                containsCaseInsensitive(r.value, qLower) ||
-                containsCaseInsensitive(r.section, qLower) ||
-                containsCaseInsensitive(r.description, qLower) ||
-                containsCaseInsensitive(kTabs[t].name, qLower)) {
-                r.section = kTabs[t].name;
-                matched.push_back(std::move(r));
+
+    bool bulkActive = false;
+    int bulkDone = 0, bulkDownloaded = 0;
+    if (needsTab0Live) {
+        const auto bs = sgdb.bulkStatus();
+        bulkActive = bs.active;
+        bulkDone = bs.done;
+        bulkDownloaded = bs.downloaded;
+    }
+
+    const int brightPct = static_cast<int>(std::round(std::clamp(sys.status().brightness, 0.f, 1.f) * 100.f));
+    const bool wifiConn = sys.status().wifiConnected;
+    const int libSw = lib.totalSwitchCount();
+    const int libTi = lib.totalTicoCount();
+    const int libHb = lib.totalHomebrewCount();
+    const bool usb30Reb = backup.usb30RebootNeeded();
+
+    const bool hit =
+        s_cache.tab == activeTab &&
+        s_cache.searchQuery == searchQuery &&
+        s_cache.dirtyGen == dirtyGen &&
+        s_cache.updaterRev == upRev &&
+        s_cache.mtpActive == mtpActive &&
+        s_cache.mtpUsb == mtpUsb &&
+        s_cache.mtpOp == mtpOp &&
+        s_cache.mtpDone == mtpDone &&
+        s_cache.bulkActive == bulkActive &&
+        s_cache.bulkDone == bulkDone &&
+        s_cache.bulkDownloaded == bulkDownloaded &&
+        s_cache.cacheScanning == ss.sgdbCacheScanning &&
+        s_cache.cacheBytes == ss.sgdbCacheBytes &&
+        s_cache.pingRes == ss.pingTestResult &&
+        s_cache.sdRes == ss.sdBenchResult &&
+        s_cache.brightPct == brightPct &&
+        s_cache.wifiConn == wifiConn &&
+        s_cache.ipAddr == ss.ipAddress &&
+        s_cache.libSwitch == libSw &&
+        s_cache.libTico == libTi &&
+        s_cache.libHb == libHb &&
+        s_cache.usb30Reboot == usb30Reb;
+
+    if (hit) return s_cache;
+
+    s_cache.tab = activeTab;
+    s_cache.searchQuery = searchQuery;
+    s_cache.dirtyGen = dirtyGen;
+    s_cache.updaterRev = upRev;
+    s_cache.mtpActive = mtpActive;
+    s_cache.mtpUsb = mtpUsb;
+    s_cache.mtpOp = mtpOp;
+    s_cache.mtpDone = mtpDone;
+    s_cache.bulkActive = bulkActive;
+    s_cache.bulkDone = bulkDone;
+    s_cache.bulkDownloaded = bulkDownloaded;
+    s_cache.cacheScanning = ss.sgdbCacheScanning;
+    s_cache.cacheBytes = ss.sgdbCacheBytes;
+    s_cache.pingRes = ss.pingTestResult;
+    s_cache.sdRes = ss.sdBenchResult;
+    s_cache.brightPct = brightPct;
+    s_cache.wifiConn = wifiConn;
+    s_cache.ipAddr = ss.ipAddress;
+    s_cache.libSwitch = libSw;
+    s_cache.libTico = libTi;
+    s_cache.libHb = libHb;
+    s_cache.usb30Reboot = usb30Reb;
+
+    // V1-H32: Snapshot updater ONCE per rebuild (not 7x during search!)
+    const UpdateSnapshot upSnap = updater.snapshot();
+    if (!searching) {
+        s_cache.rows = buildTabSettingsRows(activeTab, cfg, theme, sys, mtp, sgdb, lib, ss, upSnap, backup);
+    } else {
+        const std::string qLower = toLowerAsciiSet(searchQuery);
+        s_cache.rows.clear();
+        for (int t = 0; t < kTabCount; ++t) {
+            auto tabRows = buildTabSettingsRows(t, cfg, theme, sys, mtp, sgdb, lib, ss, upSnap, backup);
+            for (auto& r : tabRows) {
+                if (containsCaseInsensitive(r.label, qLower) ||
+                    containsCaseInsensitive(r.value, qLower) ||
+                    containsCaseInsensitive(r.section, qLower) ||
+                    containsCaseInsensitive(r.description, qLower) ||
+                    containsCaseInsensitive(kTabs[t].name, qLower)) {
+                    r.section = kTabs[t].name;
+                    s_cache.rows.push_back(std::move(r));
+                }
             }
         }
     }
-    return matched;
+
+    // Precompute section spans & virtual Y offsets once per cache miss!
+    const int n = static_cast<int>(s_cache.rows.size());
+    s_cache.sections.clear();
+    s_cache.rowVirtY.assign(static_cast<size_t>(n), 0.f);
+    constexpr float kSecHdrH  = 38.f;
+    constexpr float kRowH     = 48.f;
+    constexpr float kCardPadB = 8.f;
+    constexpr float kSecGap   = 12.f;
+
+    float cursorY = 0.f;
+    for (int i = 0; i < n; ) {
+        const char* secTitle = s_cache.rows[i].section;
+        int j = i;
+        while (j < n && std::strcmp(s_cache.rows[j].section, secTitle) == 0) ++j;
+        const int cnt = j - i;
+        SettingsSectionSpan sp{secTitle, i, cnt, cursorY, kSecHdrH + cnt * kRowH + kCardPadB};
+        for (int k = 0; k < cnt; ++k) {
+            s_cache.rowVirtY[static_cast<size_t>(i + k)] = cursorY + kSecHdrH + k * kRowH;
+        }
+        s_cache.sections.push_back(sp);
+        cursorY += sp.height + kSecGap;
+        i = j;
+    }
+    s_cache.totalContentH = std::max(0.f, cursorY - kSecGap);
+    return s_cache;
 }
+} // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════
 // SYSTEM SETTINGS INPUT
@@ -1348,21 +1617,29 @@ void ChrysalisApp::triggerChrysalisUpdateAction(bool forceReinstall) {
         return;
     }
     if (up.state == UpdateState::ReadyToReboot) {
+        // H-18: In standalone NRO mode, schedule reboot via display::requestPendingRebootAfterExit() + clean exit!
+        const bool qlaunch = DaemonBridge::isQLaunchBuild();
         openConfirmModal(
             "Restart to Apply v" + up.latestVersion + "?",
-            "Chrysalis v" + up.latestVersion + " is installed on your microSD card.\n\nReboot now to launch the updated HOME menu?",
+            qlaunch
+                ? ("Chrysalis v" + up.latestVersion + " is installed on your microSD card.\n\nReboot now to launch the updated HOME menu?")
+                : ("Chrysalis v" + up.latestVersion + " is installed on your microSD card.\n\nChrysalis will shut down cleanly and reboot to finish applying the update."),
             "Restart Now", false,
             [this]() {
-                prepareSafePowerAction();
-                if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
-                else spsmShutdown(true);
+                if (!prepareSafePowerAction()) return;
+                if (DaemonBridge::isQLaunchBuild()) {
+                    m_daemon.rebootConsole();
+                } else {
+                    chrysalis::display::requestPendingRebootAfterExit();
+                    app().requestExit();
+                }
             });
         return;
     }
     if (up.state == UpdateState::UpdateAvailable ||
         (forceReinstall && up.hasCheckedOnce && (!up.assetApiUrl.empty() || !up.assetBrowserUrl.empty()))) {
-        if (m_lib.moveStatus().active) {
-            showToast("Wait for software transfer to finish first!", 2.5f);
+        if (hasActiveCriticalSdWrite()) {
+            showToast("Wait for active transfer/update to finish first!", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
@@ -1403,15 +1680,8 @@ void ChrysalisApp::triggerChrysalisUpdateAction(bool forceReinstall) {
 }
 
 void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
+    (void)dt;
     auto& in = app().input();
-
-    if (m_ctrlRumbleTimer > 0.f) {
-        m_ctrlRumbleTimer -= dt;
-        if (m_ctrlRumbleTimer <= 0.f) {
-            m_ctrlRumbleTimer = 0.f;
-            sendVibPulse(0, 0.f);
-        }
-    }
 
     // Backspace / Close: if a search filter is active, B clears search first; second B closes Settings!
     if (in.isDown(nxui::Button::B)) {
@@ -1476,8 +1746,10 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         return;
     }
 
-    auto rows = buildActiveSettingsRows(m_settingsTab, m_settingsSearchQuery, m_cfg, m_theme,
-                                        m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater, m_backup);
+    const auto& cachedView = getCachedActiveSettingsView(
+        m_settingsTab, m_settingsSearchQuery, m_settingsRowsDirtyGen, m_cfg, m_theme,
+        m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater, m_backup);
+    const auto& rows = cachedView.rows;
     const int n = static_cast<int>(rows.size());
     if (n > 0) m_settingsCursor = std::clamp(m_settingsCursor, 0, n - 1);
 
@@ -1581,6 +1853,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
     if (!pressA && delta == 0) return;
 
     const int step = delta != 0 ? delta : 1;
+    invalidateSettingsRowsCache();
 
     auto applyAccentLive = [&]() {
         nxui::Color sgdbAcc = m_sgdb.focusedAccentColor();
@@ -1662,7 +1935,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 showToast("Lock Screen Wallpaper: Blurred Hero (Default)", 2.0f);
             } else {
                 m_cfg.customLockWallpaper = s_lockWallCandidates[next - 1];
-                loadLockWallpaper();
+                // V1-M14: Defer GPU upload until lock screen is actually open!
+                if (m_lockScreenOpen) loadLockWallpaper();
+                else clearLockWallpaper();
                 showToast("Lock Screen Wallpaper: " + lockWallpaperDisplayName(m_cfg.customLockWallpaper), 2.2f);
             }
             m_cfg.save();
@@ -1822,6 +2097,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::ZeroKeyArt:
             m_cfg.zeroKeyArtFallback = !m_cfg.zeroKeyArtFallback;
             m_sgdb.setZeroKeyFallback(m_cfg.zeroKeyArtFallback);
+            m_autoArtCacheTriggered = false;
             m_lastArtKey.clear();
             m_audio.play(m_cfg.zeroKeyArtFallback ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
@@ -1853,6 +2129,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::AutoFetchSgdb:
             m_cfg.autoFetchSgdb = !m_cfg.autoFetchSgdb;
             m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
+            m_autoArtCacheTriggered = false;
             m_audio.play(m_cfg.autoFetchSgdb ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
@@ -1864,6 +2141,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_cfg.sgdbApiKey = foundKey;
                 m_cfg.save();
                 m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
+                m_autoArtCacheTriggered = false;
                 m_lastArtKey.clear();
                 m_audio.play(SoundId::Select);
                 triggerHapticTick();
@@ -1880,7 +2158,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     m_cfg.sgdbApiKey = v;
                     m_cfg.save();
                     m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
+                    m_autoArtCacheTriggered = false;
                     m_lastArtKey.clear();
+                    invalidateSettingsRowsCache();
                     showToast(v.empty() ? "SteamGridDB API key cleared" : "SteamGridDB API key saved!", 2.2f);
                 }, true);
                 m_kbdText = m_cfg.sgdbApiKey;
@@ -1968,8 +2248,8 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::MtpToggle: {
             if (!pressA) return;
-            if (m_updater.isInstalling()) {
-                showToast("Wait for Chrysalis update to finish installing!", 2.5f);
+            if (!m_mtp.isActive() && hasActiveCriticalSdWrite()) {
+                showToast("Wait for active transfer/update to finish first!", 2.5f);
                 m_audio.play(SoundId::Back);
                 return;
             }
@@ -2008,7 +2288,10 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     showToast("Pulsing HD Rumble on all paired controllers...", 1.8f);
                     m_audio.play(SoundId::Select);
                     m_utilThread = std::thread([this]() {
-                        switchu::findControllers();
+                        try {
+                            switchu::findControllers();
+                        } catch (...) {
+                        }
                         m_utilBusy.store(false);
                     });
                 } else {
@@ -2158,12 +2441,17 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::BtAudioScan:
             if (!pressA) return;
             if (DaemonBridge::isQLaunchBuild()) {
-                m_sysSet.btAudioDiscovering = !m_sysSet.btAudioDiscovering;
-                m_daemon.setBluetoothAudioDiscovering(m_sysSet.btAudioDiscovering);
-                showToast(m_sysSet.btAudioDiscovering
-                              ? "Bluetooth Audio discovery active — put headphones in pairing mode"
-                              : "Bluetooth Audio discovery stopped", 2.6f);
-                m_audio.play(m_sysSet.btAudioDiscovering ? SoundId::ToggleOn : SoundId::ToggleOff);
+                const bool wantOn = !m_sysSet.btAudioDiscovering;
+                if (m_daemon.setBluetoothAudioDiscovering(wantOn)) {
+                    m_sysSet.btAudioDiscovering = wantOn;
+                    showToast(m_sysSet.btAudioDiscovering
+                                  ? "Bluetooth Audio discovery active — put headphones in pairing mode"
+                                  : "Bluetooth Audio discovery stopped", 2.6f);
+                    m_audio.play(m_sysSet.btAudioDiscovering ? SoundId::ToggleOn : SoundId::ToggleOff);
+                } else {
+                    showToast("Failed to toggle Bluetooth Audio discovery", 2.4f);
+                    m_audio.play(SoundId::Back);
+                }
             } else {
                 showToast("Bluetooth Audio pairing requires QLaunch daemon mode", 2.6f);
                 m_audio.play(SoundId::Back);
@@ -2172,13 +2460,19 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::AirplaneToggle: {
             bool airplaneOn = (!m_sysSet.wifiEnabled && !m_sysSet.btEnabled);
             bool enableRadios = airplaneOn;
-            setsysSetWirelessLanEnableFlag(enableRadios);
-            setsysSetBluetoothEnableFlag(enableRadios);
-            m_sysSet.wifiEnabled = enableRadios;
-            m_sysSet.btEnabled = enableRadios;
-            showToast(enableRadios ? "Airplane Mode Off" : "Airplane Mode On", 1.8f);
-            m_audio.play(enableRadios ? SoundId::ToggleOff : SoundId::ToggleOn);
-            triggerHapticTick(0.06f, 12);
+            const Result rcWifi = setsysSetWirelessLanEnableFlag(enableRadios);
+            const Result rcBt   = setsysSetBluetoothEnableFlag(enableRadios);
+            if (R_SUCCEEDED(rcWifi)) m_sysSet.wifiEnabled = enableRadios;
+            if (R_SUCCEEDED(rcBt))   m_sysSet.btEnabled = enableRadios;
+            if (R_SUCCEEDED(rcWifi) || R_SUCCEEDED(rcBt)) {
+                const bool nowAir = (!m_sysSet.wifiEnabled && !m_sysSet.btEnabled);
+                showToast(nowAir ? "Airplane Mode On" : "Airplane Mode Off", 1.8f);
+                m_audio.play(nowAir ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
+            } else {
+                showToast("Unable to update radio state", 2.0f);
+                m_audio.play(SoundId::Back);
+            }
             return;
         }
         case SetId::PingTest:
@@ -2225,11 +2519,13 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             return;
         case SetId::BurnIn: {
-            SetSysBacklightSettings bl{};
-            if (R_SUCCEEDED(setsysGetBacklightSettings(&bl))) {
-                bl.auto_brightness_flags ^= 1u;
-                if (R_SUCCEEDED(setsysSetBacklightSettings(&bl))) {
-                    m_sysSet.burnInReduction = (bl.auto_brightness_flags & 1u) != 0;
+            // V1-H25: PreventsScreenBurnIn is bit 3 (0x8) in SetSysTvSettings.flags!
+            SetSysTvSettings tv{};
+            if (R_SUCCEEDED(setsysGetTvSettings(&tv))) {
+                tv.flags ^= 0x8u;
+                if (R_SUCCEEDED(setsysSetTvSettings(&tv))) {
+                    m_sysSet.burnInReduction = (tv.flags & 0x8u) != 0;
+                    chrysalis::display::notifyOmmTvSettingsChanged();
                     m_audio.play(m_sysSet.burnInReduction ? SoundId::ToggleOn : SoundId::ToggleOff);
                     triggerHapticTick(0.06f, 12);
                 }
@@ -2280,11 +2576,13 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         }
         case SetId::TvPower: {
+            // V1-H25: AllowsCec (Match TV Power State) is bit 2 (0x4) in SetSysTvSettings.flags!
             SetSysTvSettings tv{};
             if (R_SUCCEEDED(setsysGetTvSettings(&tv))) {
-                tv.flags ^= 1u;
+                tv.flags ^= 0x4u;
                 if (R_SUCCEEDED(setsysSetTvSettings(&tv))) {
-                    m_sysSet.tvMatchPower = (tv.flags & 1u) != 0;
+                    m_sysSet.tvMatchPower = (tv.flags & 0x4u) != 0;
+                    chrysalis::display::notifyOmmTvSettingsChanged();
                     m_audio.play(m_sysSet.tvMatchPower ? SoundId::ToggleOn : SoundId::ToggleOff);
                     triggerHapticTick(0.06f, 12);
                 }
@@ -2430,9 +2728,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::SysSleepNow:
             if (pressA) {
                 m_audio.play(SoundId::Select);
-                prepareForSleep();
-                if (DaemonBridge::isQLaunchBuild()) m_daemon.enterSleep();
-                else appletRequestToSleep();
+                requestSystemSleep();
             }
             return;
 
@@ -2460,11 +2756,21 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     [this]() {
                         m_sgdb.clearAllLocalCache();
                         m_lastArtKey.clear();
+                        ++m_heroReloadGen;
+                        m_heroBlurCacheValid = false;
+                        {
+                            std::lock_guard<std::mutex> lk(m_utilMutex);
+                            ++m_cacheScanGen;
+                            m_pendingCacheReady = false;
+                        }
                         m_sysSet.sgdbCacheBytes = 0;
+                        m_sysSet.sgdbCacheScanning = true;
+                        m_rescanArtCacheAfterClear = true;
+                        m_artClearRescanTimer = 1.6f;
+                        invalidateSettingsRowsCache();
                         if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
                             m_sgdb.setFocused(ArtRequest::fromEntry(*sel));
                         }
-                        refreshSystemSettingsCache();
                         showToast("Chrysalis art cache cleared & refreshed", 2.2f);
                     });
             }
@@ -2535,14 +2841,29 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 openKeyboard("Date & Time (YYYY-MM-DD HH:MM)", [this](const std::string& v) {
                     int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0;
                     if (std::sscanf(v.c_str(), "%d-%d-%d %d:%d", &yr, &mo, &dy, &hr, &mn) == 5) {
+                        static constexpr int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+                        const bool leap = ((yr % 4 == 0) && (yr % 100 != 0)) || (yr % 400 == 0);
+                        const int maxDy = (mo >= 1 && mo <= 12)
+                            ? (kDaysInMonth[mo - 1] + ((mo == 2 && leap) ? 1 : 0))
+                            : 0;
+                        if (yr < 2000 || yr > 2060 || mo < 1 || mo > 12 ||
+                            dy < 1 || dy > maxDy || hr < 0 || hr > 23 || mn < 0 || mn > 59) {
+                            showToast("Invalid date/time (year 2000-2060, valid calendar date)", 2.6f);
+                            return;
+                        }
                         if (DaemonBridge::isQLaunchBuild()) {
-                            m_daemon.setManualDateTime(static_cast<uint32_t>(yr), static_cast<uint32_t>(mo),
-                                                       static_cast<uint32_t>(dy), static_cast<uint32_t>(hr),
-                                                       static_cast<uint32_t>(mn));
-                            showToast("System clock updated via daemon", 2.2f);
+                            if (m_daemon.setManualDateTime(static_cast<uint32_t>(yr), static_cast<uint32_t>(mo),
+                                                           static_cast<uint32_t>(dy), static_cast<uint32_t>(hr),
+                                                           static_cast<uint32_t>(mn))) {
+                                m_sys.forcePollNow();
+                                showToast("System clock updated via daemon", 2.2f);
+                            } else {
+                                showToast("Daemon rejected manual clock update", 2.4f);
+                            }
                         } else {
                             std::string msg;
                             SystemInfo::setManualClock(yr, mo, dy, hr, mn, msg);
+                            m_sys.forcePollNow();
                             showToast(msg, 2.4f);
                         }
                     } else {
@@ -2578,7 +2899,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::RebootHekate:
             if (pressA) {
-                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                if (hasActiveCriticalSdWrite()) {
                     showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
@@ -2588,7 +2909,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     "This safely commits your microSD card and boots directly into Hekate's menu (works on both Erista and Mariko/OLED modchips).",
                     "Reboot to Hekate", false,
                     [this]() {
-                        prepareSafePowerAction();
+                        if (!prepareSafePowerAction()) return;
                         if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootToHekate();
                         else rebootToHekateStandalone();
                     });
@@ -2596,7 +2917,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::RestartConsole:
             if (pressA) {
-                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                if (hasActiveCriticalSdWrite()) {
                     showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
@@ -2606,7 +2927,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     "This will safely stop USB MTP, flush microSD writes, and reboot your Nintendo Switch (AutoRCM-safe).",
                     "Restart Now", true,
                     [this]() {
-                        prepareSafePowerAction();
+                        if (!prepareSafePowerAction()) return;
                         if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
                         else spsmShutdown(true);
                     });
@@ -2614,7 +2935,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::PowerOffConsole:
             if (pressA) {
-                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                if (hasActiveCriticalSdWrite()) {
                     showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
@@ -2624,7 +2945,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     "This will safely flush microSD writes and shut down your console completely.",
                     "Power Off", true,
                     [this]() {
-                        prepareSafePowerAction();
+                        if (!prepareSafePowerAction()) return;
                         if (DaemonBridge::isQLaunchBuild()) m_daemon.shutdownConsole();
                         else spsmShutdown(false);
                     });
@@ -2632,7 +2953,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::DisableChrysalis:
             if (pressA) {
-                if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+                if (hasActiveCriticalSdWrite()) {
                     showToast("Wait for active transfer/update to finish first!", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
@@ -2642,6 +2963,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     "This disables sdmc:/atmosphere/contents/0100000000001000/exefs.nsp and reboots into stock Horizon OS.\n\nYou can re-enable Chrysalis anytime using Chrysalis Manager.",
                     "Disable & Reboot", true,
                     [this]() {
+                        if (!prepareSafePowerAction()) return;
                         std::error_code ec;
                         const std::string active = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp";
                         const std::string disabled = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp.disabled";
@@ -2654,7 +2976,6 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                             return;
                         }
                         m_sysSet.hasExefsNsp = false;
-                        prepareSafePowerAction();
                         switchu::commitSdCard("disable-chrysalis-qlaunch");
                         if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
                         else spsmShutdown(true);
@@ -2663,7 +2984,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             return;
         case SetId::ExitToHbMenu:
             if (pressA) {
-                prepareSafePowerAction();
+                if (!prepareSafePowerAction()) return;
                 app().requestExit();
             }
             return;
@@ -2678,10 +2999,6 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
 
 void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
-
-    if (!m_sysSet.sgdbCacheScanning) {
-        m_sysSet.gamesEstBytes = s_pendingGamesBytes.load(std::memory_order_relaxed);
-    }
 
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.54f * m_settingsSlide));
 
@@ -2868,8 +3185,12 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
         listTopY += 98.f;
     }
 
-    auto rows = buildActiveSettingsRows(m_settingsTab, m_settingsSearchQuery, m_cfg, m_theme,
-                                        m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater, m_backup);
+    const auto& cachedView = getCachedActiveSettingsView(
+        m_settingsTab, m_settingsSearchQuery, m_settingsRowsDirtyGen, m_cfg, m_theme,
+        m_sys, m_mtp, m_sgdb, m_lib, m_sysSet, m_updater, m_backup);
+    const auto& rows = cachedView.rows;
+    const auto& sections = cachedView.sections;
+    const auto& rowVirtY = cachedView.rowVirtY;
     const int n = static_cast<int>(rows.size());
     m_settingsRowRects.assign(rows.size(), nxui::Rect{});
     s_sliderTrackRects.assign(rows.size(), nxui::Rect{});
@@ -2890,36 +3211,9 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
     } else {
         m_settingsCursor = std::clamp(m_settingsCursor, 0, n - 1);
 
-        // Group consecutive rows into visual Section Cards & compute virtual Y positions
-        struct SectionSpan {
-            const char* title;
-            int firstRow;
-            int count;
-            float y;
-            float height;
-        };
-        std::vector<SectionSpan> sections;
-        std::vector<float> rowVirtY(n, 0.f);
         constexpr float kSecHdrH  = 38.f;
         constexpr float kRowH     = 48.f;
-        constexpr float kCardPadB = 8.f;
-        constexpr float kSecGap   = 12.f;
-
-        float cursorY = 0.f;
-        for (int i = 0; i < n; ) {
-            const char* secTitle = rows[i].section;
-            int j = i;
-            while (j < n && std::strcmp(rows[j].section, secTitle) == 0) ++j;
-            const int cnt = j - i;
-            SectionSpan sp{secTitle, i, cnt, cursorY, kSecHdrH + cnt * kRowH + kCardPadB};
-            for (int k = 0; k < cnt; ++k) {
-                rowVirtY[i + k] = cursorY + kSecHdrH + k * kRowH;
-            }
-            sections.push_back(sp);
-            cursorY += sp.height + kSecGap;
-            i = j;
-        }
-        const float totalContentH = std::max(0.f, cursorY - kSecGap);
+        const float totalContentH = cachedView.totalContentH;
         const float maxScrollPx = std::max(0.f, totalContentH - availH);
 
         // Keep selected row comfortably visible inside [listTopY, listBotY]
@@ -2954,8 +3248,11 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
                 if (ry + kRowH < listTopY - 4.f || ry > listBotY + 4.f) continue;
 
                 const nxui::Rect rr{cardX + 10.f, ry + 2.f, cardW - 20.f, kRowH - 4.f};
-                if (rr.bottom() > listTopY && rr.y < listBotY) {
-                    m_settingsRowRects[i] = rr;
+                // V1-M28: Intersect stored touch hit-rects with listClip [listTopY, listBotY]!
+                const float clipY0 = std::max(rr.y, listTopY);
+                const float clipY1 = std::min(rr.bottom(), listBotY);
+                if (clipY1 > clipY0 + 1.f) {
+                    m_settingsRowRects[i] = {rr.x, clipY0, rr.width, clipY1 - clipY0};
                 }
                 const bool sel = (i == m_settingsCursor);
 
@@ -3002,7 +3299,11 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
                     }
                 } else if (r.kind == ControlKind::Slider) {
                     const nxui::Rect slRect{rr.right() - 252.f, rr.center().y - 13.f, 238.f, 26.f};
-                    s_sliderTrackRects[i] = slRect;
+                    const float sY0 = std::max(slRect.y, listTopY);
+                    const float sY1 = std::min(slRect.bottom(), listBotY);
+                    if (sY1 > sY0 + 1.f) {
+                        s_sliderTrackRects[i] = {slRect.x, sY0, slRect.width, sY1 - sY0};
+                    }
                     draw::drawSliderBar(ren, m_fonts.small, m_theme, slRect, r.sliderVal, r.value.c_str(), sel);
                 } else {
                     std::string valStr = r.value;
@@ -3097,18 +3398,10 @@ void ChrysalisApp::triggerTestRumble(int side) {
 void ChrysalisApp::handleControllerTesterInput(float dt) {
     auto& in = app().input();
 
-    if (m_ctrlRumbleTimer > 0.f) {
-        m_ctrlRumbleTimer -= dt;
-        if (m_ctrlRumbleTimer <= 0.f) {
-            m_ctrlRumbleTimer = 0.f;
-            sendVibPulse(0, 0.f);
-        }
-    }
-
     if (in.isHeld(nxui::Button::B)) {
         m_ctrlExitHoldSec += dt;
         if (m_ctrlExitHoldSec >= 0.80f) {
-            sendVibPulse(0, 0.f);
+            triggerTestRumble(-1);
             m_ctrlTestOpen = false;
             m_ctrlExitHoldSec = 0.f;
             m_audio.play(SoundId::Back);
@@ -3130,7 +3423,7 @@ void ChrysalisApp::handleControllerTesterInput(float dt) {
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
         if (m_ctrlTestExitRect.contains(tx, ty)) {
-            sendVibPulse(0, 0.f);
+            triggerTestRumble(-1);
             m_ctrlTestOpen = false;
             m_audio.play(SoundId::Back);
             return;
@@ -3385,7 +3678,8 @@ std::vector<ManageRow> buildManageRows(
                         "Erase active user's save data for this title (keeps game)",
                         draw::icon::kSave, true, false});
     }
-    if (!info.isGameCard) {
+    // V1-M21: Only expose DeleteSoft on Switch titles once SoftwareStorageInfo confirms it isn't a Game Card!
+    if (ent.kind != EntryKind::SwitchTitle || (info.valid && !info.isGameCard)) {
         std::string delSub = isSuspended
             ? "Close this software before deleting it"
             : (ent.kind == EntryKind::SwitchTitle
@@ -3447,7 +3741,7 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
 
     const ManageAct chosen = rows[m_gameManageCursor].act;
 
-    // Inline Left / Right cycling for Completion Status Tag
+    // Inline Left / Right cycling for Completion Status Tag (V1-M21: defer filter-evicting rebuild until leaving Details!)
     if (chosen == ManageAct::GameStatus && (nav.left || nav.right)) {
         const int dir = nav.right ? 1 : -1;
         const uint8_t cur = m_cfg.getGameStatus(sel->key);
@@ -3458,7 +3752,7 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
         m_audio.play(SoundId::Select);
         showToast(std::string("Status: ") + Config::gameStatusLabel(nxt), 1.8f);
         if (m_categoryFilter == CategoryFilter::Playing || m_categoryFilter == CategoryFilter::Backlog) {
-            rebuildVisibleList(true, sel->key);
+            m_detailsNeedsVisibleRebuild = true;
         }
         return;
     }
@@ -3512,7 +3806,7 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
             m_audio.play(SoundId::Select);
             showToast(std::string("Status: ") + Config::gameStatusLabel(nxt), 1.8f);
             if (m_categoryFilter == CategoryFilter::Playing || m_categoryFilter == CategoryFilter::Backlog) {
-                rebuildVisibleList(true, snap->key);
+                m_detailsNeedsVisibleRebuild = true;
             }
             break;
         }
@@ -3525,15 +3819,21 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
         case ManageAct::MoveIcon:
             m_screen = ActiveScreen::Home;
             m_dockFocused = false;
-            if (!m_searchQuery.empty()) {
+            if (!m_searchQuery.empty() || m_categoryFilter != CategoryFilter::All || m_detailsNeedsVisibleRebuild) {
                 const std::string targetKey = snap->key;
                 m_searchQuery.clear();
+                m_categoryFilter = CategoryFilter::All;
+                m_detailsNeedsVisibleRebuild = false;
                 rebuildVisibleList(true, targetKey);
             }
             beginMoveSelectedIcon();
             break;
         case ManageAct::Favorite:
             m_cfg.toggleFavorite(snap->titleId);
+            if (m_activeFolder == "fav" || m_categoryFilter == CategoryFilter::Favorites ||
+                m_cfg.sortMode == SortMode::FavoritesFirst) {
+                m_detailsNeedsVisibleRebuild = true;
+            }
             showToast(m_cfg.isFavorite(snap->titleId) ? "Added to Favorites" : "Removed from Favorites", 1.8f);
             triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
@@ -3586,6 +3886,8 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
         case ManageAct::ClearArt:
             // #234 P2 Fix: Immediately clear local cache AND re-focus current title so art refreshes right away!
             m_sgdb.clearLocalCacheForKey(snap->key);
+            ++m_heroReloadGen;
+            m_heroBlurCacheValid = false;
             m_lastArtKey.clear();
             m_sgdb.setFocused(ArtRequest::fromEntry(*snap));
             showToast("Cleared local art cache for " + dispTitle, 2.0f);
@@ -3615,10 +3917,15 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
                 });
             break;
         case ManageAct::DeleteSoft: {
-            // #234 P1 Fix: NEVER call nsDeleteApplicationCompletely while title is running/suspended!
+            // V1-M21: NEVER delete software while suspended or while a storage move is active!
             if (isEntrySuspended(*snap)) {
                 m_audio.play(SoundId::Back);
                 showToast("Close this software before deleting it!", 3.0f);
+                break;
+            }
+            if (m_lib.moveStatus().active) {
+                m_audio.play(SoundId::Back);
+                showToast("Wait for active software transfer to finish first!", 3.0f);
                 break;
             }
             std::string kindDesc = (snap->kind == EntryKind::SwitchTitle)
@@ -3633,6 +3940,10 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
                 [this, snap]() {
                     if (isEntrySuspended(*snap)) {
                         showToast("Close this software before deleting it!", 3.0f);
+                        return;
+                    }
+                    if (m_lib.moveStatus().active) {
+                        showToast("Wait for active software transfer to finish first!", 3.0f);
                         return;
                     }
                     std::string err = m_lib.deleteSoftware(*snap);

@@ -124,15 +124,24 @@ std::vector<std::string> scanLocalArtFiles() {
 
     auto scanDir = [&](const char* root) {
         std::error_code ec;
-        if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) return;
-        for (const auto& ent : fs::recursive_directory_iterator(
-                 root, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec || files.size() >= kMaxFiles) break;
-            if (!ent.is_regular_file(ec)) continue;
-            std::string p = ent.path().string();
-            if (!isSupportedImageExt(p)) continue;
-            if (seen.insert(p).second) {
-                files.push_back(std::move(p));
+        if (!fs::exists(root, ec) || ec || !fs::is_directory(root, ec) || ec) return;
+        auto it = fs::recursive_directory_iterator(
+            root, fs::directory_options::skip_permission_denied, ec);
+        if (ec) return;
+        const fs::recursive_directory_iterator end;
+        while (it != end && files.size() < kMaxFiles) {
+            std::error_code fEc;
+            if (it->is_regular_file(fEc) && !fEc) {
+                std::string p = it->path().string();
+                if (isSupportedImageExt(p) && seen.insert(p).second) {
+                    files.push_back(std::move(p));
+                }
+            }
+            ec.clear();
+            it.increment(ec);
+            if (ec) {
+                ec.clear();
+                break;
             }
         }
     };
@@ -222,6 +231,7 @@ void ChrysalisApp::handleLockScreenInput(float dt) {
         m_lockUnlockTaps = 0;
         m_lockTapTimer = 0.f;
         m_lockLastButtonMask = 0;
+        clearLockWallpaper();
         m_audio.play(SoundId::Launch);
         triggerHapticTick(0.10f, 16);
         if (m_daemon.resumeApplication()) {
@@ -274,12 +284,14 @@ void ChrysalisApp::handleLockScreenInput(float dt) {
             m_lockUnlockTaps = 0;
             m_lockTapTimer = 0.f;
             m_lockLastButtonMask = 0;
+            clearLockWallpaper();
         }
     }
 }
 
 void ChrysalisApp::renderLockScreen(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
+    m_heroBlurCacheValid = false; // Lock screen overwrites offscreen target 0
     const bool hasCustomWall = !m_cfg.customLockWallpaper.empty() &&
                                m_lockWallpaperTex && m_lockWallpaperTex->valid();
 
@@ -414,45 +426,43 @@ void ChrysalisApp::handlePowerMenuInput(const NavDirs& nav) {
 
     if (pick == 0) {
         m_audio.play(SoundId::Select);
-        prepareForSleep();
-        if (DaemonBridge::isQLaunchBuild()) m_daemon.enterSleep();
-        else appletRequestToSleep();
+        requestSystemSleep();
     } else if (pick == 1) {
-        if (m_lib.moveStatus().active) {
-            showToast("Wait for software transfer to finish first!", 2.5f);
+        if (hasActiveCriticalSdWrite()) {
+            showToast("Wait for active transfer/update to finish first!", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
         openConfirmModal("Restart Nintendo Switch?",
                          "Safely flushes microSD writes and reboots Horizon OS (AutoRCM-safe).",
                          "Restart Now", true, [this]() {
-                             prepareSafePowerAction();
+                             if (!prepareSafePowerAction()) return;
                              if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
                              else spsmShutdown(true);
                          });
     } else if (pick == 2) {
-        if (m_lib.moveStatus().active) {
-            showToast("Wait for software transfer to finish first!", 2.5f);
+        if (hasActiveCriticalSdWrite()) {
+            showToast("Wait for active transfer/update to finish first!", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
         openConfirmModal("Reboot to Hekate?",
                          "Boots directly into Hekate's menu (Erista payload / Mariko & OLED RTC).",
                          "Reboot to Hekate", false, [this]() {
-                             prepareSafePowerAction();
+                             if (!prepareSafePowerAction()) return;
                              if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootToHekate();
                              else rebootToHekateStandalone();
                          });
     } else if (pick == 3) {
-        if (m_lib.moveStatus().active) {
-            showToast("Wait for software transfer to finish first!", 2.5f);
+        if (hasActiveCriticalSdWrite()) {
+            showToast("Wait for active transfer/update to finish first!", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
         openConfirmModal("Power Off Nintendo Switch?",
                          "Safely flushes microSD writes and shuts down your console completely.",
                          "Power Off", true, [this]() {
-                             prepareSafePowerAction();
+                             if (!prepareSafePowerAction()) return;
                              if (DaemonBridge::isQLaunchBuild()) m_daemon.shutdownConsole();
                              else spsmShutdown(false);
                          });
@@ -736,11 +746,22 @@ void ChrysalisApp::openArtStudioModal(const ArtRequest& req, int initialTab) {
     m_artTitle = !req.title.empty() ? req.title : req.englishTitle;
     m_artPickerTitle = m_artTitle;
 
+    // V1-H09 & V1-M30: Cache custom icon flag, override metadata & candidate snapshots!
+    m_artHasCustomTileIcon = m_lib.hasCustomIconForKey(m_artKey, m_artEntry.titleId);
+    m_artCachedOverrideKey = m_artKey;
+    m_artCachedOverrideId = m_sgdb.getGameOverrideId(m_artKey);
+    m_artCachedOverrideName = m_sgdb.getGameOverrideName(m_artKey);
+    m_artCachedCandVer = ~0ULL;
+    m_artCachedCands.clear();
+    m_artCachedCandStatus.clear();
+    m_artCachedGameSearchVer = 0;
+    m_artCachedGameResults.clear();
+    m_artCachedGameStatus.clear();
+
     m_artLocalFiles = scanLocalArtFiles();
     m_sgdb.clearCandidateThumbs();
     if (m_artPickerTab < 4) {
-        const int ovId = m_sgdb.getGameOverrideId(m_artKey);
-        m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), ovId);
+        m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), m_artCachedOverrideId);
     }
     m_audio.play(SoundId::OpenModal);
 }
@@ -756,10 +777,13 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         m_artPickerCursor = 0;
         m_artPickerScroll = 0;
         m_artLocalCursor = 0;
+        m_artCachedCandVer = ~0ULL;
         m_sgdb.clearCandidateThumbs();
+        if (m_artPickerTab == 2) {
+            m_artHasCustomTileIcon = m_lib.hasCustomIconForKey(m_artKey, m_artEntry.titleId);
+        }
         if (m_artPickerTab < 4) {
-            const int ovId = m_sgdb.getGameOverrideId(m_artKey);
-            m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), ovId);
+            m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), m_artCachedOverrideId);
         } else {
             m_artLocalFiles = scanLocalArtFiles();
         }
@@ -774,6 +798,9 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             m_artGameSearchQuery = q;
             m_artGameSearchOpen = true;
             m_artGameSearchCursor = 0;
+            m_artCachedGameSearchVer = 0;
+            m_artCachedGameResults.clear();
+            m_artCachedGameStatus.clear();
             m_sgdb.startGameSearch(q);
             m_audio.play(SoundId::Select);
         }, false);
@@ -790,9 +817,9 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
     auto reloadArtPreviews = [&]() {
         m_sgdb.clearCandidateThumbs();
         const auto cands = m_sgdb.candidateResults();
+        m_artCachedCandVer = ~0ULL;
         if (cands.empty()) {
-            const int ovId = m_sgdb.getGameOverrideId(m_artKey);
-            m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), ovId);
+            m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), m_artCachedOverrideId);
             showToast("Retrying artwork search...", 1.8f);
         } else {
             showToast("Reloading artwork previews...", 1.8f);
@@ -802,8 +829,13 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
     };
 
     auto clearOverrideAndRefresh = [&]() {
-        if (m_sgdb.getGameOverrideId(m_artKey) <= 0) return;
+        if (m_artCachedOverrideId <= 0) return;
         m_sgdb.clearGameOverride(m_artKey);
+        m_artCachedOverrideId = 0;
+        m_artCachedOverrideName.clear();
+        m_artCachedCandVer = ~0ULL;
+        ++m_heroReloadGen;
+        m_heroBlurCacheValid = false;
         m_artPickerCursor = 0;
         m_artPickerScroll = 0;
         m_sgdb.clearCandidateThumbs();
@@ -861,6 +893,12 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         if ((in.isDown(nxui::Button::A) || touchPick) && n > 0) {
             const auto& chosen = results[m_artGameSearchCursor];
             m_sgdb.setGameOverride(m_artKey, chosen.id, chosen.name);
+            m_artCachedOverrideKey = m_artKey;
+            m_artCachedOverrideId = chosen.id;
+            m_artCachedOverrideName = chosen.name;
+            m_artCachedCandVer = ~0ULL;
+            ++m_heroReloadGen;
+            m_heroBlurCacheValid = false;
             m_artGameSearchOpen = false;
             m_artPickerCursor = 0;
             m_artPickerScroll = 0;
@@ -893,7 +931,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         openWrongGameSearchOsk();
         return;
     }
-    if (in.isDown(nxui::Button::ZL) && m_sgdb.getGameOverrideId(m_artKey) > 0) {
+    if (in.isDown(nxui::Button::ZL) && m_artCachedOverrideId > 0) {
         clearOverrideAndRefresh();
         return;
     }
@@ -904,8 +942,9 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             openHeroCropEditor(m_artKey, m_artTitle);
             return;
         }
-        if (m_artPickerTab == 2 && m_lib.hasCustomIconForKey(m_artKey, m_artEntry.titleId)) {
+        if (m_artPickerTab == 2 && m_artHasCustomTileIcon) {
             m_lib.clearCustomIconForKey(m_artKey, m_artEntry.titleId);
+            m_artHasCustomTileIcon = false;
             m_audio.play(SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             showToast("Restored original game icon!", 2.2f);
@@ -946,6 +985,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         }
         if (m_artPickerTab == 2 && s_artResetIconBtnRect.width > 0.f && s_artResetIconBtnRect.contains(tx, ty)) {
             m_lib.clearCustomIconForKey(m_artKey, m_artEntry.titleId);
+            m_artHasCustomTileIcon = false;
             m_audio.play(SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             showToast("Restored original game icon!", 2.2f);
@@ -1019,8 +1059,12 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
                 switchu::commitSdCard("art_studio_local");
                 if (s_artLocalTargetSlot == 2) {
                     m_lib.reloadIconForKey(m_artKey);
+                    m_artHasCustomTileIcon = true;
                 } else {
-                    m_sgdb.clearLocalCacheForKey(m_artKey);
+                    // V1-H07: Only invalidate the targeted slot instead of wiping all local art slots!
+                    m_sgdb.clearLocalCacheSlot(m_artKey, tabToAssetType(s_artLocalTargetSlot));
+                    ++m_heroReloadGen;
+                    m_heroBlurCacheValid = false;
                     m_lastArtKey.clear();
                     m_sgdb.setFocused(m_artEntry);
                     if (s_artLocalTargetSlot == 3) {
@@ -1073,6 +1117,8 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         const auto& picked = cands[m_artPickerCursor];
         const ArtAssetType type = tabToAssetType(m_artPickerTab);
         m_sgdb.applyCandidateAsync(m_artEntry, picked.url, type);
+        ++m_heroReloadGen;
+        m_heroBlurCacheValid = false;
         m_sgdb.clearCandidateThumbs();
         m_artPickerOpen = false;
         triggerHapticTick(0.08f, 14);
@@ -1134,8 +1180,8 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
     s_artCropBtnRect = {};
     s_artReloadBtnRect = {};
     s_artResetIconBtnRect = {};
-    const bool hasCustomTileIcon = (m_artPickerTab == 2) &&
-                                   m_lib.hasCustomIconForKey(m_artKey, m_artEntry.titleId);
+    // V1-H09: Use cached m_artHasCustomTileIcon (zero per-frame SD stat() calls!)
+    const bool hasCustomTileIcon = (m_artPickerTab == 2) && m_artHasCustomTileIcon;
     if (m_artPickerTab == 0) {
         s_artCropBtnRect = {card.right() - 210.f, tabY, 184.f, 36.f};
         ren.drawRoundedRect(s_artCropBtnRect, pal.badgeTime.withAlpha(0.18f), 18.f);
@@ -1166,11 +1212,24 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                      &m_fonts.small, pal.textPrimary);
     }
 
+    // Refresh cached candidate results & status only when candidateVersion() changes (V1-M30)
+    const uint64_t curCandVer = m_sgdb.candidateVersion();
+    if (m_artPickerTab < 4 && curCandVer != m_artCachedCandVer) {
+        m_artCachedCandVer = curCandVer;
+        m_artCachedCands = m_sgdb.candidateResults();
+        m_artCachedCandStatus = m_sgdb.candidateStatus();
+    }
+    if (m_artCachedOverrideKey != m_artKey) {
+        m_artCachedOverrideKey = m_artKey;
+        m_artCachedOverrideId = m_sgdb.getGameOverrideId(m_artKey);
+        m_artCachedOverrideName = m_sgdb.getGameOverrideName(m_artKey);
+    }
+
     // Status / Override / Auth-Error Strip
     s_artClearOverrideRect = {};
     const float statusY = card.y + 106.f;
-    const int ovId = m_sgdb.getGameOverrideId(m_artKey);
-    const std::string ovName = m_sgdb.getGameOverrideName(m_artKey);
+    const int ovId = m_artCachedOverrideId;
+    const std::string& ovName = m_artCachedOverrideName;
     if (m_sgdb.hasAuthError()) {
         const nxui::Rect errBar{card.x + 24.f, statusY, card.width - 48.f, 26.f};
         ren.drawRoundedRect(errBar, nxui::Color(0xF25C6828u), 13.f);
@@ -1189,7 +1248,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                      {s_artClearOverrideRect.x + 12.f, s_artClearOverrideRect.y + 5.f},
                      &m_fonts.micro, pal.accentMint);
         if (m_artPickerTab < 4) {
-            std::string st = m_sgdb.candidateStatus();
+            const std::string& st = m_artCachedCandStatus;
             if (!st.empty()) {
                 const float stX = s_artClearOverrideRect.right() + 14.f;
                 const float stMaxW = card.right() - 28.f - stX;
@@ -1200,7 +1259,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
             }
         }
     } else if (m_artPickerTab < 4) {
-        std::string st = m_sgdb.candidateStatus();
+        std::string st = m_artCachedCandStatus;
         if (m_artPickerTab == 2 && !st.empty()) {
             st += "   •   Replaces the square HOME tile icon on all layouts";
         }
@@ -1291,8 +1350,8 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
             }
         }
     } else {
-        // ── Tabs 0..2: Candidate Thumbnail Grid ──────────────────────────────
-        auto cands = m_sgdb.candidateResults();
+        // ── Tabs 0..3: Candidate Thumbnail Grid (uses cached m_artCachedCands!) ──
+        const auto& cands = m_artCachedCands;
         const int n = std::min(24, static_cast<int>(cands.size()));
         if (n == 0) {
             const bool loading = m_sgdb.candidateSearchLoading();
@@ -1321,7 +1380,6 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
             static int         s_lastWantedCount    = -1;
             static std::string s_lastWantedKey;
             static float       s_lastWantedPushTime = -10.f;
-            const uint64_t curCandVer = m_sgdb.candidateVersion();
             if (s_lastWantedCandVer != curCandVer ||
                 s_lastWantedTab != m_artPickerTab ||
                 s_lastWantedScroll != m_artPickerScroll ||
@@ -1477,6 +1535,12 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
 
     // ── Sub-overlay: "Wrong Game? Search SteamGridDB" results sheet ──────────
     if (m_artGameSearchOpen) {
+        const bool searching = m_sgdb.isSearchingGames();
+        if (searching || m_artCachedGameSearchVer == 0) {
+            m_artCachedGameResults = m_sgdb.gameSearchResults();
+            m_artCachedGameStatus = m_sgdb.gameSearchStatus();
+            m_artCachedGameSearchVer = searching ? 0 : 1;
+        }
         ren.drawRect(card, nxui::Color(0.f, 0.f, 0.f, 0.56f));
         const nxui::Rect sheet = artGameSearchSheetRect();
         draw::drawShadow(ren, sheet, 24.f, 0.48f);
@@ -1487,22 +1551,21 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                                 {sheet.x + 34.f, sheet.y + 34.f}, pal.accentMint, 24.f);
         ren.drawText("SteamGridDB Game Search", {sheet.x + 56.f, sheet.y + 18.f}, &m_fonts.heading, pal.textPrimary);
         std::string qSub = "Query: \"" + m_artGameSearchQuery + "\"";
-        std::string gStat = m_sgdb.gameSearchStatus();
-        if (!gStat.empty()) qSub += "   •   " + gStat;
+        if (!m_artCachedGameStatus.empty()) qSub += "   •   " + m_artCachedGameStatus;
         ren.drawText(draw::ellipsize(qSub, m_fonts.micro, sheet.width - 80.f),
                      {sheet.x + 56.f, sheet.y + 46.f}, &m_fonts.micro, pal.textSecondary);
         ren.drawRect({sheet.x + 20.f, sheet.y + 72.f, sheet.width - 40.f, 1.f}, pal.cardDivider);
 
         for (auto& r : m_artGameRowRects) r = {};
-        auto results = m_sgdb.gameSearchResults();
+        const auto& results = m_artCachedGameResults;
         const int n = std::min(8, static_cast<int>(results.size()));
         if (n == 0) {
             draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                      {sheet.x + 48.f, sheet.y + 116.f, sheet.width - 96.f, 280.f},
-                                     m_sgdb.isSearchingGames() ? "Searching SteamGridDB..." : "No Matching Games",
-                                     m_sgdb.isSearchingGames() ? "Querying SteamGridDB autocomplete index..."
-                                                               : "Press Y to try a different title or shorter keyword.",
-                                     m_sgdb.isSearchingGames() ? nullptr : "Y  Search Again");
+                                     searching ? "Searching SteamGridDB..." : "No Matching Games",
+                                     searching ? "Querying SteamGridDB autocomplete index..."
+                                               : "Press Y to try a different title or shorter keyword.",
+                                     searching ? nullptr : "Y  Search Again");
         } else {
             m_artGameSearchCursor = std::clamp(m_artGameSearchCursor, 0, n - 1);
             float ry = sheet.y + 84.f;
@@ -1571,6 +1634,8 @@ void ChrysalisApp::handleHeroCropInput(const NavDirs& nav, float dt) {
                                 std::abs(m_heroCropDraft.dim) < 0.005f);
         if (isDefault) m_cfg.heroCrops.erase(m_heroCropKey);
         else m_cfg.heroCrops[m_heroCropKey] = m_heroCropDraft;
+        ++m_heroReloadGen;
+        m_heroBlurCacheValid = false;
         m_cfg.save();
         m_heroCropOpen = false;
         triggerHapticTick();
@@ -1579,14 +1644,20 @@ void ChrysalisApp::handleHeroCropInput(const NavDirs& nav, float dt) {
         return;
     }
 
-    // Smooth analog stick or stepped D-pad pan
+    // Smooth analog stick OR stepped D-pad pan (V1-L09: never double-apply stick + nav!)
     float sx = in.leftStickX(), sy = in.leftStickY();
-    if (std::abs(sx) > 0.12f) m_heroCropDraft.panX = std::clamp(m_heroCropDraft.panX + sx * dt * 0.45f, -0.4f, 0.4f);
-    if (std::abs(sy) > 0.12f) m_heroCropDraft.panY = std::clamp(m_heroCropDraft.panY - sy * dt * 0.45f, -0.4f, 0.4f);
-    if (nav.left)  m_heroCropDraft.panX = std::clamp(m_heroCropDraft.panX - 0.04f, -0.4f, 0.4f);
-    if (nav.right) m_heroCropDraft.panX = std::clamp(m_heroCropDraft.panX + 0.04f, -0.4f, 0.4f);
-    if (nav.up)    m_heroCropDraft.panY = std::clamp(m_heroCropDraft.panY - 0.04f, -0.4f, 0.4f);
-    if (nav.down)  m_heroCropDraft.panY = std::clamp(m_heroCropDraft.panY + 0.04f, -0.4f, 0.4f);
+    if (std::abs(sx) > 0.12f) {
+        m_heroCropDraft.panX = std::clamp(m_heroCropDraft.panX + sx * dt * 0.45f, -0.4f, 0.4f);
+    } else {
+        if (nav.left)  m_heroCropDraft.panX = std::clamp(m_heroCropDraft.panX - 0.04f, -0.4f, 0.4f);
+        if (nav.right) m_heroCropDraft.panX = std::clamp(m_heroCropDraft.panX + 0.04f, -0.4f, 0.4f);
+    }
+    if (std::abs(sy) > 0.12f) {
+        m_heroCropDraft.panY = std::clamp(m_heroCropDraft.panY - sy * dt * 0.45f, -0.4f, 0.4f);
+    } else {
+        if (nav.up)    m_heroCropDraft.panY = std::clamp(m_heroCropDraft.panY - 0.04f, -0.4f, 0.4f);
+        if (nav.down)  m_heroCropDraft.panY = std::clamp(m_heroCropDraft.panY + 0.04f, -0.4f, 0.4f);
+    }
 
     if (in.isHeld(nxui::Button::ZL)) m_heroCropDraft.zoom = std::clamp(m_heroCropDraft.zoom - dt * 0.55f, 1.0f, 1.8f);
     if (in.isHeld(nxui::Button::ZR)) m_heroCropDraft.zoom = std::clamp(m_heroCropDraft.zoom + dt * 0.55f, 1.0f, 1.8f);
@@ -1661,28 +1732,40 @@ void ChrysalisApp::handleFolderPickerInput(const NavDirs& nav) {
     if (nav.up)   { m_folderPickerCursor = (m_folderPickerCursor + totalRows - 1) % totalRows; m_audio.play(SoundId::Move); return; }
     if (nav.down) { m_folderPickerCursor = (m_folderPickerCursor + 1) % totalRows;             m_audio.play(SoundId::Move); return; }
 
-    // [X] deletes the highlighted custom folder (safely cleaning & shifting customOrder indices!)
+    // [X] deletes the highlighted custom folder via 2-step confirmation (V1-L10)
     if (in.isDown(nxui::Button::X) && m_folderPickerCursor < nFolders) {
         const int delIdx = m_folderPickerCursor;
-        std::string fname = m_cfg.customFolders[delIdx].name;
-        m_cfg.customFolders.erase(m_cfg.customFolders.begin() + delIdx);
-        cleanupCustomOrderOnFolderDelete(m_cfg, delIdx);
-        if (m_activeFolder.rfind("custom:", 0) == 0) {
-            int curIdx = -1;
-            try { curIdx = std::stoi(m_activeFolder.substr(7)); } catch (...) { curIdx = -1; }
-            if (curIdx == delIdx) {
-                m_activeFolder.clear();
-                if (m_screen == ActiveScreen::GameDetails) m_screen = ActiveScreen::Home;
-            } else if (curIdx > delIdx) {
-                m_activeFolder = "custom:" + std::to_string(curIdx - 1);
-            }
-        }
-        m_folderPickerCursor = std::clamp(m_folderPickerCursor, 0, static_cast<int>(m_cfg.customFolders.size()));
-        m_cfg.save();
-        rebuildVisibleList(true);
-        triggerHapticTick();
-        showToast("Deleted folder \"" + fname + "\"", 2.0f);
-        m_audio.play(SoundId::Back);
+        const std::string fname = m_cfg.customFolders[delIdx].name;
+        const size_t itemCnt = m_cfg.customFolders[delIdx].keys.size();
+        openConfirmModal(
+            "Delete Custom Folder?",
+            "Delete folder \"" + fname + "\" (" + std::to_string(itemCnt) +
+                (itemCnt == 1 ? " item" : " items") + ")?\n\nYour games remain untouched in your library.",
+            "Delete Folder", true,
+            [this, delIdx, fname]() {
+                if (delIdx < 0 || delIdx >= static_cast<int>(m_cfg.customFolders.size()) ||
+                    m_cfg.customFolders[delIdx].name != fname) {
+                    return;
+                }
+                m_cfg.customFolders.erase(m_cfg.customFolders.begin() + delIdx);
+                cleanupCustomOrderOnFolderDelete(m_cfg, delIdx);
+                if (m_activeFolder.rfind("custom:", 0) == 0) {
+                    int curIdx = -1;
+                    try { curIdx = std::stoi(m_activeFolder.substr(7)); } catch (...) { curIdx = -1; }
+                    if (curIdx == delIdx) {
+                        m_activeFolder.clear();
+                        if (m_screen == ActiveScreen::GameDetails) m_screen = ActiveScreen::Home;
+                    } else if (curIdx > delIdx) {
+                        m_activeFolder = "custom:" + std::to_string(curIdx - 1);
+                    }
+                }
+                m_folderPickerCursor = std::clamp(m_folderPickerCursor, 0, static_cast<int>(m_cfg.customFolders.size()));
+                m_cfg.save();
+                rebuildVisibleList(true);
+                triggerHapticTick();
+                showToast("Deleted folder \"" + fname + "\"", 2.0f);
+                m_audio.play(SoundId::Back);
+            });
         return;
     }
 
@@ -1834,14 +1917,24 @@ CompanionCallbacks buildCompanionCallbacks(ChrysalisApp* /*app*/,
     }
 
     // Bridge Snapshots AlbumManager cleanly when scanned; otherwise CompanionServer runs its own caps:a + SD scan
+    // V1-M27: Cache uniqueKey->AlbumShot map across /api/album + /api/album/thumb & serialize lazy capsa init!
     if (album.totalCount() > 0) {
-        cb.listAlbum = [&album]() -> std::vector<CompanionAlbumItem> {
+        struct AlbumLookupCache {
+            std::mutex mu;
+            std::unordered_map<std::string, AlbumShot> byId;
+        };
+        auto cache = std::make_shared<AlbumLookupCache>();
+
+        cb.listAlbum = [&album, cache]() -> std::vector<CompanionAlbumItem> {
             auto shots = album.shotsSnapshot();
+            std::unordered_map<std::string, AlbumShot> nextMap;
+            nextMap.reserve(shots.size());
             std::vector<CompanionAlbumItem> out;
             out.reserve(shots.size());
             std::error_code ec;
             for (size_t i = 0; i < shots.size(); ++i) {
                 const auto& s = shots[i];
+                nextMap[s.uniqueKey] = s;
                 CompanionAlbumItem it{};
                 it.id        = s.uniqueKey;
                 it.isVideo   = s.isVideo;
@@ -1851,28 +1944,57 @@ CompanionCallbacks buildCompanionCallbacks(ChrysalisApp* /*app*/,
                 it.timeLabel = s.timeLabel;
                 if (!it.filePath.empty()) {
                     it.filename  = fs::path(it.filePath).filename().string();
-                    it.sizeBytes = fs::is_regular_file(it.filePath, ec)
-                                 ? static_cast<uint64_t>(fs::file_size(it.filePath, ec)) : 0;
+                    ec.clear();
+                    if (fs::is_regular_file(it.filePath, ec) && !ec) {
+                        ec.clear();
+                        const auto sz = fs::file_size(it.filePath, ec);
+                        it.sizeBytes = (!ec && sz != static_cast<uintmax_t>(-1)) ? static_cast<uint64_t>(sz) : 0;
+                    }
                 } else {
                     const std::string stem = s.sortKey.empty() ? std::to_string(i) : s.sortKey;
                     it.filename = stem + (s.isVideo ? ".mp4" : ".jpg");
                 }
                 out.push_back(std::move(it));
             }
+            {
+                std::lock_guard<std::mutex> lk(cache->mu);
+                cache->byId = std::move(nextMap);
+            }
             return out;
         };
 
-        cb.loadAlbumAsset = [&album](const std::string& id, bool thumb,
-                                     std::vector<uint8_t>& outBytes,
-                                     std::string& outMime) -> bool {
-            auto shots = album.shotsSnapshot();
-            const AlbumShot* found = nullptr;
-            for (const auto& s : shots) {
-                if (s.uniqueKey == id) { found = &s; break; }
+        cb.loadAlbumAsset = [&album, cache](const std::string& id, bool thumb,
+                                            std::vector<uint8_t>& outBytes,
+                                            std::string& outMime) -> bool {
+            AlbumShot foundShot{};
+            bool hasFound = false;
+            {
+                std::lock_guard<std::mutex> lk(cache->mu);
+                auto it = cache->byId.find(id);
+                if (it != cache->byId.end()) {
+                    foundShot = it->second;
+                    hasFound = true;
+                }
             }
-            if (!found) return false;
+            if (!hasFound) {
+                auto shots = album.shotsSnapshot();
+                std::unordered_map<std::string, AlbumShot> nextMap;
+                nextMap.reserve(shots.size());
+                for (const auto& s : shots) {
+                    if (s.uniqueKey == id) {
+                        foundShot = s;
+                        hasFound = true;
+                    }
+                    nextMap[s.uniqueKey] = s;
+                }
+                std::lock_guard<std::mutex> lk(cache->mu);
+                cache->byId = std::move(nextMap);
+            }
+            if (!hasFound) return false;
 
-            if (found->useCapsa) {
+            if (foundShot.useCapsa) {
+                static std::mutex s_capsaMu;
+                std::lock_guard<std::mutex> capsaLock(s_capsaMu);
                 const bool alreadyInit = serviceIsActive(capsaGetServiceSession());
                 bool openedHere = false;
                 if (alreadyInit || R_SUCCEEDED(capsaInitialize())) {
@@ -1881,24 +2003,24 @@ CompanionCallbacks buildCompanionCallbacks(ChrysalisApp* /*app*/,
                     Result rc = MAKERESULT(Module_Libnx, 1);
                     if (thumb) {
                         std::vector<uint8_t> buf(256u * 1024u);
-                        rc = capsaLoadAlbumFileThumbnail(&found->fileId, &outSz, buf.data(), buf.size());
-                        if ((R_FAILED(rc) || outSz <= 32) && !found->isVideo) {
+                        rc = capsaLoadAlbumFileThumbnail(&foundShot.fileId, &outSz, buf.data(), buf.size());
+                        if ((R_FAILED(rc) || outSz <= 32) && !foundShot.isVideo) {
                             buf.resize(4u * 1024u * 1024u);
-                            rc = capsaLoadAlbumFile(&found->fileId, &outSz, buf.data(), buf.size());
+                            rc = capsaLoadAlbumFile(&foundShot.fileId, &outSz, buf.data(), buf.size());
                         }
                         if (R_SUCCEEDED(rc) && outSz > 32 && outSz <= buf.size()) {
                             buf.resize(static_cast<size_t>(outSz));
                             outBytes = std::move(buf);
                             outMime = "image/jpeg";
                         }
-                    } else if (!found->isVideo) {
+                    } else if (!foundShot.isVideo) {
                         u64 fileSz = 0;
-                        if (R_FAILED(capsaGetAlbumFileSize(&found->fileId, &fileSz)) || fileSz == 0) {
+                        if (R_FAILED(capsaGetAlbumFileSize(&foundShot.fileId, &fileSz)) || fileSz == 0) {
                             fileSz = 4u * 1024u * 1024u;
                         }
                         if (fileSz <= 8u * 1024u * 1024u) {
                             std::vector<uint8_t> buf(static_cast<size_t>(fileSz));
-                            rc = capsaLoadAlbumFile(&found->fileId, &outSz, buf.data(), buf.size());
+                            rc = capsaLoadAlbumFile(&foundShot.fileId, &outSz, buf.data(), buf.size());
                             if (R_SUCCEEDED(rc) && outSz > 32 && outSz <= buf.size()) {
                                 buf.resize(static_cast<size_t>(outSz));
                                 outBytes = std::move(buf);
@@ -1911,16 +2033,16 @@ CompanionCallbacks buildCompanionCallbacks(ChrysalisApp* /*app*/,
                 }
             }
 
-            if (!found->path.empty()) {
-                std::ifstream f(found->path, std::ios::binary | std::ios::ate);
+            if (!foundShot.path.empty()) {
+                std::ifstream f(foundShot.path, std::ios::binary | std::ios::ate);
                 if (f.is_open()) {
                     const std::streamsize sz = f.tellg();
                     if (sz > 0 && sz <= static_cast<std::streamsize>(16u * 1024u * 1024u)) {
                         f.seekg(0);
                         outBytes.resize(static_cast<size_t>(sz));
                         f.read(reinterpret_cast<char*>(outBytes.data()), sz);
-                        const std::string ext = toLowerAsciiModal(fs::path(found->path).extension().string());
-                        outMime = found->isVideo ? "video/mp4"
+                        const std::string ext = toLowerAsciiModal(fs::path(foundShot.path).extension().string());
+                        outMime = foundShot.isVideo ? "video/mp4"
                                 : (ext == ".png") ? "image/png" : "image/jpeg";
                         return f.good() || f.gcount() == sz;
                     }
@@ -2234,15 +2356,6 @@ void rebuildPickPoolAndSpin(Config& cfg,
 
     const auto playMap = sys.playSecondsSnapshot();
 
-    // Collect retro view keys once if Retro filter is selected
-    std::unordered_set<std::string> retroKeys;
-    if (filter == PickForMeFilter::Retro) {
-        auto retroView = lib.buildView("retro", cfg, "", &playMap);
-        for (const auto* e : retroView) {
-            if (e && e->kind != EntryKind::Folder) retroKeys.insert(e->key);
-        }
-    }
-
     auto playSecFor = [&](const LibraryEntry& e) -> uint64_t {
         if (e.titleId == 0) return 0;
         auto it = playMap.find(e.titleId);
@@ -2276,7 +2389,8 @@ void rebuildPickPoolAndSpin(Config& cfg,
                 match = (up->kind == EntryKind::SwitchTitle);
                 break;
             case PickForMeFilter::Retro:
-                match = (up->kind == EntryKind::TicoRom || !up->ticoSystem.empty() || retroKeys.count(up->key) > 0);
+                // V1-C02: Side-effect-free predicate (never call lib.buildView() here — it wipes m_visible folders!)
+                match = lib.isRetroEntry(*up);
                 break;
             case PickForMeFilter::Favorites:
                 match = fav;
@@ -2356,14 +2470,13 @@ void rebuildPickPoolAndSpin(Config& cfg,
         return;
     }
 
-    // Exact smooth deceleration landing cleanly on outWinnerIdx
-    const float baseFloor = std::floor(outWheelPos);
-    int curMod = static_cast<int>(baseFloor) % n;
-    if (curMod < 0) curMod += n;
-    int deltaToWinner = (outWinnerIdx - curMod + n) % n;
-    const int extraSteps = std::max(18, std::min(34, n * 2));
-    const float targetPos = baseFloor + static_cast<float>(extraSteps - (extraSteps % n) + deltaToWinner + n);
-    const float totalDist = std::max(12.f, targetPos - outWheelPos);
+    // V1-M15: O(1) bounded spin distance (24..34 tiles regardless of pool size!) landing cleanly on outWinnerIdx
+    const int desiredSteps = 24 + static_cast<int>(rng() % 11u);
+    int startMod = (outWinnerIdx - desiredSteps) % n;
+    if (startMod < 0) startMod += n;
+    outWheelPos = static_cast<float>(startMod);
+    const float targetPos = outWheelPos + static_cast<float>(desiredSteps);
+    const float totalDist = static_cast<float>(desiredSteps);
     s_pickTargetPos = targetPos;
     s_pickDecel = 15.f;
     outVelocity = std::sqrt(2.f * s_pickDecel * totalDist);
@@ -2618,10 +2731,16 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
         ren.drawText(draw::ellipsize(wTitle, m_fonts.title, maxTextW),
                      {tx, winCard.y + 22.f}, &m_fonts.title, pal.textPrimary);
 
-        const auto stats = m_sys.getGameActivity(winner->titleId);
+        // V1-M30: Cache winner playtime per (key, statsRevision) — zero per-frame getGameActivity() lock!
+        const uint64_t sRev = m_sys.statsRevision();
+        if (m_pickCachedWinnerKey != winner->key || m_pickWinnerStatsRev != sRev) {
+            m_pickCachedWinnerKey = winner->key;
+            m_pickWinnerStatsRev = sRev;
+            m_pickWinnerPlaySec = (winner->titleId != 0) ? m_sys.getGameActivity(winner->titleId).totalPlaySec : 0;
+        }
         std::string meta = winner->platform + "   •   " +
-                           (stats.totalPlaySec > 0 ? ("Played " + SystemInfo::formatDuration(stats.totalPlaySec))
-                                                   : "Unplayed");
+                           (m_pickWinnerPlaySec > 0 ? ("Played " + SystemInfo::formatDuration(m_pickWinnerPlaySec))
+                                                    : "Unplayed");
         ren.drawText(draw::ellipsize(meta, m_fonts.body, maxTextW),
                      {tx, winCard.y + 62.f}, &m_fonts.body, pal.textSecondary);
 
@@ -2694,7 +2813,7 @@ void ChrysalisApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
     }
 
     auto triggerRebootPrompt = [&]() {
-        if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+        if (hasActiveCriticalSdWrite()) {
             showToast("Wait for active transfer/update to finish first!", 2.5f);
             m_audio.play(SoundId::Back);
             return;
@@ -2704,7 +2823,7 @@ void ChrysalisApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
             "Sysmodule boot flags were updated on your microSD card.\n\nReboot now so Atmosphère applies your changes?",
             "Restart Now", false,
             [this]() {
-                prepareSafePowerAction();
+                if (!prepareSafePowerAction()) return;
                 if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
                 else spsmShutdown(true);
             });
@@ -2954,11 +3073,20 @@ void ChrysalisApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
             m_audio.play(SoundId::Back);
             return;
         }
+        if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+            showToast("Wait for active transfer/update to finish first!", 2.4f);
+            m_audio.play(SoundId::Back);
+            return;
+        }
         const int avail = m_hbUpdater.availableUpdateCount();
         if (avail <= 0) {
             showToast("All installed homebrew apps are up to date!", 2.2f);
             m_audio.play(SoundId::Select);
             return;
+        }
+        if (m_mtp.isActive()) {
+            m_mtp.stop();
+            syncExternalConfigAfterMtp(false);
         }
         m_hbUpdater.updateAll();
         triggerHapticTick();
@@ -3010,6 +3138,15 @@ void ChrysalisApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
             showToast(pkg.title + " is protected — update Chrysalis from Settings", 2.6f);
             m_audio.play(SoundId::Back);
             return;
+        }
+        if (m_lib.moveStatus().active || m_updater.isInstalling()) {
+            showToast("Wait for active transfer/update to finish first!", 2.4f);
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        if (m_mtp.isActive()) {
+            m_mtp.stop();
+            syncExternalConfigAfterMtp(false);
         }
         m_hbUpdater.updatePackage(pkg.pkgName);
         triggerHapticTick();
@@ -3226,7 +3363,8 @@ void ChrysalisApp::handleBackupsInput(const NavDirs& nav, float dt) {
     }
 
     auto createSnapshot = [&]() {
-        m_cfg.save();
+        // V1-H27: Flush config synchronously before snapshotting on-disk config.json!
+        m_cfg.saveSync();
         std::string newId, err;
         if (m_backup.createBackup("manual", &newId, &err)) {
             m_backupList = m_backup.listBackups();
@@ -3295,17 +3433,35 @@ void ChrysalisApp::handleBackupsInput(const NavDirs& nav, float dt) {
             "Restore \"" + target.label + "\" from " + target.dateLabel + "?\n\nChrysalis will automatically save a pre_restore backup of your current setup first.",
             "Restore Now", false,
             [this, target]() {
+                // V1-H27: Flush pending config before pre_restore backup, then reload ALL subsystems!
+                m_cfg.saveSync();
                 std::string err;
                 if (m_backup.restoreBackup(target.id, &err)) {
                     m_cfg.load();
+                    m_sgdb.reloadGameOverrides();
                     m_theme.scanPacks();
                     m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
                     updateDynamicAccent(1.0f);
+                    m_heroBlurCacheValid = false;
+                    ++m_heroReloadGen;
                     applyAudioSettings();
                     m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
                     m_sgdb.setHighQuality(m_cfg.heroHighQuality);
                     m_sgdb.setZeroKeyFallback(m_cfg.zeroKeyArtFallback);
-                    loadLockWallpaper();
+                    m_ra.shutdown();
+                    m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
+                    m_social.updateConfig(m_cfg);
+                    m_daemon.setLockScreenConfig(m_cfg.lockScreenEnabled);
+                    m_cachedPillRaRev = ~0ULL;
+                    m_cachedDetailsRaRev = ~0ULL;
+                    m_cachedGlobalRaRev = ~0ULL;
+                    m_cachedPillKey.clear();
+                    if (m_lockScreenOpen && !m_cfg.customLockWallpaper.empty()) {
+                        loadLockWallpaper();
+                    } else {
+                        clearLockWallpaper();
+                    }
+                    invalidateSettingsRowsCache();
                     rebuildVisibleList(true);
                     m_backupList = m_backup.listBackups();
                     m_backupCursor = 0;
@@ -3469,6 +3625,8 @@ void ChrysalisApp::openPlaytimeChartModal() {
     m_overlay = OverlayScreen::PlaytimeChart;
     m_playtimeRange = 0;
     m_playtimeTop = buildPlaytimeRanking(m_sys, m_lib, m_playtimeRange);
+    m_playtimeOverall = m_sys.getOverallActivity();
+    m_playtimeStatsRev = m_sys.statsRevision();
     m_playtimeCursor = 0;
     m_playtimeScroll = 0;
     m_audio.play(SoundId::OpenModal);
@@ -3489,6 +3647,8 @@ void ChrysalisApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
         if (r == m_playtimeRange) return;
         m_playtimeRange = r;
         m_playtimeTop = buildPlaytimeRanking(m_sys, m_lib, m_playtimeRange);
+        m_playtimeOverall = m_sys.getOverallActivity();
+        m_playtimeStatsRev = m_sys.statsRevision();
         m_playtimeCursor = 0;
         m_playtimeScroll = 0;
         m_audio.play(SoundId::Tab);
@@ -3578,16 +3738,29 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
                             {card.x + 38.f, card.y + 38.f}, pal.accentMint, 28.f);
     ren.drawText("Playtime Insights", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
 
-    const auto overall = m_sys.getOverallActivity();
+    // V1-M30 & V1-L10: Auto-refresh only when statsRevision changes (zero per-frame PDM lock!)
+    const uint64_t sRev = m_sys.statsRevision();
+    if (sRev != m_playtimeStatsRev) {
+        m_playtimeStatsRev = sRev;
+        m_playtimeTop = buildPlaytimeRanking(m_sys, m_lib, m_playtimeRange);
+        m_playtimeOverall = m_sys.getOverallActivity();
+    }
+    const auto& overall = m_playtimeOverall;
     uint64_t rangeTotalSec = 0;
     for (const auto& row : m_playtimeTop) rangeTotalSec += row.playTimeSeconds;
     const uint64_t dispTotalSec = (m_playtimeRange == 0 && overall.totalPlaySec > rangeTotalSec)
                                 ? overall.totalPlaySec : rangeTotalSec;
 
     char sumBuf[160]{};
-    std::snprintf(sumBuf, sizeof(sumBuf), "Total: %s   •   %zu Top Titles   •   %u Sessions",
-                  SystemInfo::formatDuration(dispTotalSec).c_str(),
-                  m_playtimeTop.size(), overall.timesPlayed);
+    if (m_playtimeRange == 0) {
+        std::snprintf(sumBuf, sizeof(sumBuf), "Total: %s   •   %zu Top Titles   •   %u Sessions",
+                      SystemInfo::formatDuration(dispTotalSec).c_str(),
+                      m_playtimeTop.size(), overall.timesPlayed);
+    } else {
+        std::snprintf(sumBuf, sizeof(sumBuf), "Last 7 Days: %s   •   %zu Active Titles",
+                      SystemInfo::formatDuration(dispTotalSec).c_str(),
+                      m_playtimeTop.size());
+    }
     ren.drawText(sumBuf, {card.x + 64.f, card.y + 54.f}, &m_fonts.small, pal.textSecondary);
 
     // Top-right Range Switcher Pills (All-Time / Last 7 Days)

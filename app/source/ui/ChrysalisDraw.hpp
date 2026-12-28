@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace chrysalis {
@@ -135,7 +136,7 @@ std::string utf8(uint32_t cp);
 void drawGlyphCentered(nxui::Renderer& ren, nxui::Font& font, uint32_t cp,
                        nxui::Vec2 center, const nxui::Color& color, float pxSize);
 
-std::string ellipsize(const std::string& text, nxui::Font& font, float maxWidth);
+const std::string& ellipsize(std::string_view text, nxui::Font& font, float maxWidth);
 std::vector<std::string> wrapLines(const std::string& text, nxui::Font& font, float maxWidth, int maxLines);
 
 // Soft Chrysalis ambient shadow + pill surface (supports real deko3d Liquid Glass!)

@@ -3,6 +3,7 @@
 #include <nxui/Application.hpp>
 #include <nxui/core/Input.hpp>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 
@@ -79,6 +80,7 @@ void ChrysalisApp::switchMusicService(int service) {
     } else {
         m_spotify.initialize();
         m_spotify.setWatching(true);
+        m_lastSpotifyWatching = 1;
         m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
         if (!m_spotifySnap.signedIn) {
             m_spotifyTab = 4;
@@ -125,16 +127,19 @@ void ChrysalisApp::drawMusicServiceSwitcher(nxui::Renderer& ren, const nxui::Rec
                  &m_fonts.small, ytAct ? pal.textSecondary : nxui::Color(0x07130BFFu));
 }
 
-void ChrysalisApp::openMusicOverlay() {
+void ChrysalisApp::openMusicOverlay(int forcedService) {
     m_audioStartTriggered = true;
     m_audio.ensureReadyNow();
     m_audio.setMediaVolume(m_cfg.mediaVolume);
     m_musicOpen = true;
-    m_musicService = std::clamp(m_cfg.musicService, 0, 1);
+    m_musicService = (forcedService >= 0) ? std::clamp(forcedService, 0, 1)
+                                          : std::clamp(m_cfg.musicService, 0, 1);
     m_musicTab = 0;
     m_musicOpenPlaylist = -1;
     m_musicSpeedDialFocused = false;
     m_playlistPickerOpen = false;
+    m_musicVolDragging = false;
+    m_spotifyStickVolAccum = 0.f;
     if (m_musicService == 0) {
         if (!m_musicFeedLoaded) {
             m_musicFeedLoaded = true;
@@ -149,6 +154,7 @@ void ChrysalisApp::openMusicOverlay() {
     } else {
         m_spotify.initialize();
         m_spotify.setWatching(true);
+        m_lastSpotifyWatching = 1;
         m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
         if (!m_spotifySnap.signedIn) {
             m_spotifyTab = 4;
@@ -180,8 +186,10 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             }
         } else if (in.isTouching() && m_musicVolBarRect.width > 20.f) {
             const float tx = in.touchX(), ty = in.touchY();
-            if (tx >= m_musicVolBarRect.x - 8.f && tx <= m_musicVolBarRect.right() + 8.f &&
-                ty >= m_musicVolBarRect.y - 10.f && ty <= m_musicVolBarRect.bottom() + 10.f) {
+            if (m_musicVolDragging ||
+                (tx >= m_musicVolBarRect.x - 8.f && tx <= m_musicVolBarRect.right() + 8.f &&
+                 ty >= m_musicVolBarRect.y - 10.f && ty <= m_musicVolBarRect.bottom() + 10.f)) {
+                m_musicVolDragging = true;
                 // Account for the right % badge width (~56px) inside drawSliderBar
                 const float trackX = m_musicVolBarRect.x + 9.f;
                 const float trackW = std::max(24.f, m_musicVolBarRect.width - 74.f);
@@ -192,6 +200,10 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                     m_videoPlayer.setVolume(m_cfg.mediaVolume);
                 }
             }
+        } else if (m_musicVolDragging && !in.isTouching()) {
+            // V1-L12: Persist media volume at end of any touch drag regardless of duration
+            m_musicVolDragging = false;
+            m_cfg.save();
         }
     }
 
@@ -276,6 +288,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     auto openPickerForTrack = [&](const switube::YtTrack& tr) {
         if (tr.id.size() != 11 || tr.isPlaylist || tr.isArtist) return;
         m_playlistPickerTrack = tr;
+        m_playlistPickerCacheRev = ~0ULL;
         m_playlistPickerCursor = snap.playlists.empty() ? 0 : 1; // Default focus to "Liked Songs" / 1st playlist
         m_playlistPickerOpen = true;
         m_audio.play(SoundId::OpenModal);
@@ -391,7 +404,8 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
         m_audio.play(SoundId::Tab);
         return;
     }
-    const bool speedDialShown = (m_musicTab == 0 && snap.browsePlaylistId.empty() &&
+    const bool loadingBrowse = (m_musicTab == 0 && snap.loadingFeed);
+    const bool speedDialShown = (!loadingBrowse && m_musicTab == 0 && snap.browsePlaylistId.empty() &&
                                  snap.browseTitle.rfind("Search:", 0) != 0 &&
                                  !snap.speedDial.empty());
     if (!speedDialShown) m_musicSpeedDialFocused = false;
@@ -400,7 +414,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
         switchMusicService(1);
         return;
     }
-    // When focused on Speed Dial strip at top of Home Feed, Left/Right/A/Down control Speed Dial!
+    // When focused on Speed Dial strip at top of Home Feed, Left/Right/A/Down/Up/R3/+ stay on Speed Dial!
     if (m_musicSpeedDialFocused && speedDialShown) {
         const int sdCount = std::min(5, static_cast<int>(snap.speedDial.size()));
         m_musicSpeedDialCursor = std::clamp(m_musicSpeedDialCursor, 0, std::max(0, sdCount - 1));
@@ -428,6 +442,9 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             }
             return;
         }
+        if (nav.up) {
+            return;
+        }
         if (nav.down) {
             m_musicSpeedDialFocused = false;
             m_musicCursor = 0;
@@ -440,6 +457,9 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             if (!card.isPlaylist) m_audio.setExternalMusicActive(true);
             else { m_musicSpeedDialFocused = false; m_musicCursor = 0; }
             m_audio.play(card.isPlaylist ? SoundId::Folder : SoundId::Select);
+            return;
+        }
+        if (in.isDown(nxui::Button::RStick) || in.isDown(nxui::Button::Plus)) {
             return;
         }
     }
@@ -493,9 +513,9 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
         });
     };
 
-    // Determine row count of current tab/view
+    // Determine row count of current tab/view (V1-H23: treat Browse while loadingFeed as empty!)
     int n = 0;
-    if (m_musicTab == 0) n = static_cast<int>(snap.browseItems.size());
+    if (m_musicTab == 0) n = snap.loadingFeed ? 0 : static_cast<int>(snap.browseItems.size());
     else if (m_musicTab == 1) n = static_cast<int>(snap.queue.size());
     else if (m_musicTab == 2) n = static_cast<int>(snap.recent.size());
     else if (m_musicTab == 3) {
@@ -638,6 +658,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     // [R3] Context-smart Save to Playlist / Save YT Playlist / Remove from Playlist!
     if (in.isDown(nxui::Button::RStick)) {
         if (m_musicTab == 0) {
+            if (loadingBrowse) return;
             if (!snap.browsePlaylistId.empty() && !snap.browseItems.empty()) {
                 int idx = m_ytMusic.saveTracksAsPlaylist(snap.browseTitle, snap.browseItems,
                                                          snap.browsePlaylistId, snap.browsePlaylistCover);
@@ -782,10 +803,14 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             triggerHapticTick(0.05f, 10);
             return;
         }
-        // Progress / Seek bar tap (expands vertically +/-12px for comfortable finger scrubbing!)
+        // Progress / Seek bar tap (V1-L12: online streams are non-seekable; only offline tracks seek)
         if (m_musicProgBarRect.width > 10.f && snap.durationMs > 0 && snap.playing &&
             tx >= m_musicProgBarRect.x && tx <= m_musicProgBarRect.right() &&
             ty >= m_musicProgBarRect.y - 12.f && ty <= m_musicProgBarRect.bottom() + 12.f) {
+            if (!snap.offline) {
+                showToast("Seeking is supported for offline downloads", 1.8f);
+                return;
+            }
             float frac = std::clamp((tx - m_musicProgBarRect.x) / m_musicProgBarRect.width, 0.f, 0.99f);
             uint32_t targetMs = static_cast<uint32_t>(frac * static_cast<float>(snap.durationMs));
             m_ytMusic.seekTo(targetMs);
@@ -826,15 +851,29 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             else showToast("Play a song first to save it to a playlist!", 2.0f);
             return;
         }
-        // Left Secondary Row 2: Offline Download | Stop
+        // Left Secondary Row 2: Offline Download | Stop (V1-M25: stop active offline file & guard concurrent downloads!)
         if (m_musicDlBtnRect.contains(tx, ty)) {
             if (!snap.current.id.empty()) {
                 if (m_ytMusic.isTrackDownloaded(snap.current.id)) {
-                    m_ytMusic.deleteDownloadedTrack(snap.current.id);
-                    showToast("Removed offline copy: " + snap.current.title, 2.0f);
-                    m_audio.play(SoundId::Back);
+                    const std::string delId = snap.current.id;
+                    const std::string delTitle = snap.current.title;
+                    if (snap.offline) {
+                        m_ytMusic.stop();
+                        m_audio.setExternalMusicActive(false);
+                    }
+                    if (m_ytMusic.deleteDownloadedTrack(delId)) {
+                        showToast("Removed offline copy: " + delTitle, 2.0f);
+                        m_audio.play(SoundId::Back);
+                    } else {
+                        showToast("Could not remove offline copy", 2.0f);
+                        m_audio.play(SoundId::Back);
+                    }
+                    m_musicCurDlRev = ~0ULL;
+                } else if (snap.downloading) {
+                    showToast("Already saving an offline track — please wait", 1.8f);
                 } else {
                     m_ytMusic.downloadTrack(snap.current);
+                    m_musicCurDlRev = ~0ULL;
                     showToast("Saving offline to microSD: " + snap.current.title, 2.2f);
                     m_audio.play(SoundId::Select);
                 }
@@ -898,7 +937,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
         }
         // Optional contextual banner button inside List Box
         if (m_musicBannerBtnRect.width > 0.f && m_musicBannerBtnRect.contains(tx, ty)) {
-            if (m_musicTab == 0 && !snap.browsePlaylistId.empty() && !snap.browseItems.empty()) {
+            if (m_musicTab == 0 && !snap.loadingFeed && !snap.browsePlaylistId.empty() && !snap.browseItems.empty()) {
                 int idx = m_ytMusic.saveTracksAsPlaylist(snap.browseTitle, snap.browseItems,
                                                          snap.browsePlaylistId, snap.browsePlaylistCover);
                 if (idx >= 0) {
@@ -1144,7 +1183,13 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     m_musicDlBtnRect   = {leftCard.x + 28.f, sec2Y, halfW, 36.f};
     m_musicStopBtnRect = {m_musicDlBtnRect.right() + 10.f, sec2Y, halfW, 36.f};
 
-    const bool isSavedOff = !snap.current.id.empty() && m_ytMusic.isTrackDownloaded(snap.current.id);
+    // V1-M30: Cache isTrackDownloaded() per (track id, snapshot rev) — zero per-frame stat()/mutex!
+    if (m_musicCurDlId != snap.current.id || m_musicCurDlRev != m_musicSnapRev) {
+        m_musicCurDlId = snap.current.id;
+        m_musicCurDlRev = m_musicSnapRev;
+        m_musicCurDlState = !snap.current.id.empty() && m_ytMusic.isTrackDownloaded(snap.current.id);
+    }
+    const bool isSavedOff = m_musicCurDlState;
     ren.drawRoundedRect(m_musicDlBtnRect, isSavedOff ? pal.accentMint.withAlpha(0.22f) : pal.cardSubtle, 18.f);
     ren.drawRoundedRectOutline(m_musicDlBtnRect, isSavedOff ? pal.accentMint : pal.cardDivider, 18.f, isSavedOff ? 1.5f : 1.0f);
     draw::drawGlyphCentered(ren, m_fonts.icons,
@@ -1256,7 +1301,7 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     float contentTopY = listBox.y;
 
     // Speed Dial Visual Tile Strip at the top of Home Feed!
-    const bool showSpeedDial = (m_musicTab == 0 && snap.browsePlaylistId.empty() &&
+    const bool showSpeedDial = (!snap.loadingFeed && m_musicTab == 0 && snap.browsePlaylistId.empty() &&
                                 snap.browseTitle.rfind("Search:", 0) != 0 &&
                                 !snap.speedDial.empty());
     if (showSpeedDial) {
@@ -1382,13 +1427,19 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
 
             if (!acc.qrUrl.empty()) {
                 if (acc.qrUrl != m_cachedYtQrUrl) {
-                    const auto qr = qrcodegen::QrCode::encodeText(acc.qrUrl.c_str(), qrcodegen::QrCode::Ecc::LOW);
-                    m_cachedYtQrUrl = acc.qrUrl;
-                    m_cachedYtQrSize = qr.getSize();
-                    m_cachedYtQrModules.assign(static_cast<size_t>(m_cachedYtQrSize * m_cachedYtQrSize), 0);
-                    for (int y = 0; y < m_cachedYtQrSize; ++y)
-                        for (int x = 0; x < m_cachedYtQrSize; ++x)
-                            m_cachedYtQrModules[static_cast<size_t>(y * m_cachedYtQrSize + x)] = qr.getModule(x, y) ? 1 : 0;
+                    try {
+                        const auto qr = qrcodegen::QrCode::encodeText(acc.qrUrl.c_str(), qrcodegen::QrCode::Ecc::LOW);
+                        m_cachedYtQrUrl = acc.qrUrl;
+                        m_cachedYtQrSize = qr.getSize();
+                        m_cachedYtQrModules.assign(static_cast<size_t>(m_cachedYtQrSize * m_cachedYtQrSize), 0);
+                        for (int y = 0; y < m_cachedYtQrSize; ++y)
+                            for (int x = 0; x < m_cachedYtQrSize; ++x)
+                                m_cachedYtQrModules[static_cast<size_t>(y * m_cachedYtQrSize + x)] = qr.getModule(x, y) ? 1 : 0;
+                    } catch (...) {
+                        m_cachedYtQrUrl = acc.qrUrl;
+                        m_cachedYtQrSize = 0;
+                        m_cachedYtQrModules.clear();
+                    }
                 }
                 const float qrBox = 224.f;
                 const nxui::Rect qrCard{rowsArea.x + 36.f, hdr.bottom() + 26.f, qrBox + 22.f, qrBox + 22.f};
@@ -1747,6 +1798,14 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
         ren.drawRect({card.x + 22.f, card.y + 84.f, card.width - 44.f, 1.f}, pal.cardDivider);
 
         const int totalOpts = 1 + static_cast<int>(snap.playlists.size());
+        if (m_playlistPickerCacheRev != m_musicSnapRev ||
+            m_playlistPickerHasTrack.size() != snap.playlists.size()) {
+            m_playlistPickerCacheRev = m_musicSnapRev;
+            m_playlistPickerHasTrack.resize(snap.playlists.size(), 0);
+            for (size_t pi = 0; pi < snap.playlists.size(); ++pi) {
+                m_playlistPickerHasTrack[pi] = playlistHasTrack(snap.playlists[pi], m_playlistPickerTrack.id) ? 1 : 0;
+            }
+        }
         constexpr float rowH = 54.f;
         const float listTop = card.y + 100.f;
         const int maxVis = 6;
@@ -1773,7 +1832,9 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                              &m_fonts.body, pal.accentMint);
             } else {
                 const auto& pl = snap.playlists[opt - 1];
-                const bool hasIt = playlistHasTrack(pl, m_playlistPickerTrack.id);
+                const bool hasIt = (static_cast<size_t>(opt - 1) < m_playlistPickerHasTrack.size())
+                                       ? (m_playlistPickerHasTrack[static_cast<size_t>(opt - 1)] != 0)
+                                       : false;
                 draw::drawGlyphCentered(ren, m_fonts.icons,
                                         hasIt ? draw::icon::kPlaylistOk : draw::icon::kQueueMusic,
                                         {rr.x + 26.f, rr.center().y},
@@ -1801,21 +1862,28 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
     m_spotify.refreshSnapshot(m_spotifySnap, m_spotifySnapRev);
     const auto& sp = m_spotifySnap;
 
-    // Right-Stick horizontal smoothly adjusts Spotify active device volume (debounced 0.28s)
+    // Right-Stick horizontal smoothly adjusts Spotify active device volume (fractional accumulator, debounced 0.28s)
     if (sp.signedIn && sp.now.active) {
         const float rx = in.rightStickX();
         if (std::abs(rx) > 0.35f) {
-            int curVol = (m_spotifyVolPending >= 0) ? m_spotifyVolPending
-                                                    : (sp.now.volume >= 0 ? sp.now.volume : 50);
-            int delta = static_cast<int>(std::round(rx * dt * 80.f));
-            if (delta == 0) delta = (rx > 0.f) ? 1 : -1;
-            int nextVol = std::clamp(curVol + delta, 0, 100);
-            if (nextVol != curVol) {
-                m_spotifyVolPending = nextVol;
-                m_spotifyVolSendTimer = 0.28f;
-                app().requestRedraw();
+            m_spotifyStickVolAccum += rx * dt * 80.f;
+            int delta = static_cast<int>(std::trunc(m_spotifyStickVolAccum));
+            if (delta != 0) {
+                m_spotifyStickVolAccum -= static_cast<float>(delta);
+                int curVol = (m_spotifyVolPending >= 0) ? m_spotifyVolPending
+                                                        : (sp.now.volume >= 0 ? sp.now.volume : 50);
+                int nextVol = std::clamp(curVol + delta, 0, 100);
+                if (nextVol != curVol) {
+                    m_spotifyVolPending = nextVol;
+                    m_spotifyVolSendTimer = 0.28f;
+                    app().requestRedraw();
+                }
             }
+        } else {
+            m_spotifyStickVolAccum = 0.f;
         }
+    } else {
+        m_spotifyStickVolAccum = 0.f;
     }
 
     if (in.isDown(nxui::Button::B)) {
@@ -1879,18 +1947,38 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
         return;
     }
 
-    // Tab switching with D-Left / D-Right
-    if (nav.right) {
-        m_spotifyTab = (m_spotifyTab + 1) % 5;
-        m_spotifyCursor = 0;
-        m_audio.play(SoundId::Tab);
-        return;
-    }
-    if (nav.left) {
-        m_spotifyTab = (m_spotifyTab + 4) % 5;
-        m_spotifyCursor = 0;
-        m_audio.play(SoundId::Tab);
-        return;
+    const bool showQrView = (!sp.signedIn || m_spotifyTab == 4) &&
+                            (sp.loginState == SpotifyLoginState::Waiting ||
+                             sp.loginState == SpotifyLoginState::Exchanging);
+    const bool showAccountMenu = (!sp.signedIn || m_spotifyTab == 4) && !showQrView;
+
+    // Tab switching / QR horizontal button navigation with D-Left / D-Right (V1-M30)
+    if (showQrView) {
+        if (nav.left && m_spotifyCursor > 0) {
+            m_spotifyCursor = 0;
+            m_audio.play(SoundId::Move);
+            return;
+        }
+        if (nav.right && m_spotifyCursor < 1) {
+            m_spotifyCursor = 1;
+            m_audio.play(SoundId::Move);
+            return;
+        }
+    } else if (sp.signedIn) {
+        if (nav.right) {
+            m_spotifyTab = (m_spotifyTab + 1) % 5;
+            m_spotifyCursor = 0;
+            m_audio.play(SoundId::Tab);
+            return;
+        }
+        if (nav.left) {
+            m_spotifyTab = (m_spotifyTab + 4) % 5;
+            m_spotifyCursor = 0;
+            m_audio.play(SoundId::Tab);
+            return;
+        }
+    } else {
+        m_spotifyTab = 4;
     }
 
     auto startQrFlow = [this]() {
@@ -1907,8 +1995,22 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
     };
 
     auto promptClientId = [this, &sp]() {
-        openKeyboard("Spotify App Client ID (32 hex chars)...", [this](const std::string& cid) {
+        openKeyboard("Spotify App Client ID (32 hex chars)...", [this](const std::string& rawCid) {
+            std::string cid;
+            cid.reserve(rawCid.size());
+            for (unsigned char ch : rawCid) {
+                if (!std::isspace(ch)) cid.push_back(static_cast<char>(ch));
+            }
             if (cid.empty()) return;
+            bool validHex = (cid.size() == 32);
+            for (unsigned char ch : cid) {
+                if (!std::isxdigit(ch)) { validHex = false; break; }
+            }
+            if (!validHex) {
+                showToast("Spotify Client ID must be 32 hexadecimal characters", 2.8f);
+                m_audio.play(SoundId::Back);
+                return;
+            }
             m_spotify.setClientId(cid);
             showToast("Saved Spotify Client ID — start QR Sign In!", 2.4f);
         });
@@ -1922,11 +2024,6 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
             showToast("Connecting Spotify...", 2.2f);
         });
     };
-
-    const bool showQrView = (!sp.signedIn || m_spotifyTab == 4) &&
-                            (sp.loginState == SpotifyLoginState::Waiting ||
-                             sp.loginState == SpotifyLoginState::Exchanging);
-    const bool showAccountMenu = (!sp.signedIn || m_spotifyTab == 4) && !showQrView;
 
     int n = 0;
     if (showQrView) n = 2; // 0 = Paste Callback URL on Switch, 1 = Cancel
@@ -2057,6 +2154,12 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
         }
         for (int t = 0; t < 5; ++t) {
             if (m_spotifyTabRects[t].width > 0.f && m_spotifyTabRects[t].contains(tx, ty)) {
+                if (!sp.signedIn && t != 4) {
+                    m_spotifyTab = 4;
+                    showToast("Sign in to Spotify first!", 1.8f);
+                    m_audio.play(SoundId::Back);
+                    return;
+                }
                 m_spotifyTab = t;
                 m_spotifyCursor = 0;
                 m_audio.play(SoundId::Tab);

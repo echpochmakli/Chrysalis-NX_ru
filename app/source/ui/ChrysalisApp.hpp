@@ -201,8 +201,11 @@ private:
     void startAsyncPingTest();
     void startAsyncSdBench();
     void startAsyncClockSync();
-    void prepareSafePowerAction();
+    bool hasActiveCriticalSdWrite() const;
+    bool prepareSafePowerAction();
     void prepareForSleep();
+    void requestSystemSleep();
+    void invalidateSettingsRowsCache();
     bool syncExternalConfigAfterMtp(bool restartServices);
     void triggerChrysalisUpdateAction(bool forceReinstall = false);
     bool isEntrySuspended(const LibraryEntry& e) const;
@@ -251,6 +254,15 @@ private:
     void triggerGreetingBanner();
     void beginReturnFromGameCapture();
     void clearReturnCaptureTex();
+    void rebuildFolderPeekCache();
+    void rebuildNormLibTitles();
+    void rebuildChatBubbleLayout(float maxBubbleW);
+    void resetDiscordSessionUiState();
+    void updateHomeScrollTargets();
+    int cachedShotCountForTitle(uint64_t titleId);
+    const std::vector<int>& cachedDetailsShotsForTitle(uint64_t titleId);
+    const GameActivityStats& cachedDetailsStatsForTitle(uint64_t titleId);
+    const GameActivityStats& cachedOverallStats();
     std::vector<const nxui::Texture*> collectFolderPeekIcons(const LibraryEntry& folder);
     static const char* layoutModeLabel(HomeLayoutMode m);
     static const char* categoryFilterLabel(CategoryFilter f);
@@ -266,7 +278,7 @@ private:
     void updateAutoDayNightTheme();
 
     void openSocialDrawer(bool jumpToAlert = false);
-    void openMusicOverlay();
+    void openMusicOverlay(int forcedService = -1);
     void openDiscordChat(Snowflake channelId, const std::string& title,
                          const std::string& avatarUrl, const std::string& subtitle);
     void openKeyboard(const std::string& prompt,
@@ -367,8 +379,11 @@ private:
     BackupService           m_backup;
 
     uint64_t                m_lastUpdateRev = 0;
+    bool                    m_configLoaded = false;
     bool                    m_updateAvailNotified = false;
     bool                    m_updateRebootPrompted = false;
+    bool                    m_pendingOtaRebootPrompt = false;
+    std::string             m_pendingOtaVersion;
     VideoPlayer             m_videoPlayer;
     std::unique_ptr<nxui::Texture> m_videoTex[3];
     int                     m_videoTexAt = -1;
@@ -387,7 +402,12 @@ private:
     std::string             m_pendingUtilToast;
     uint64_t                m_pendingCacheBytes = 0;
     uint64_t                m_pendingAlbumBytes = 0;
+    uint64_t                m_pendingGamesBytes = 0;
+    uint64_t                m_cacheScanGen = 0;
+    uint64_t                m_pendingCacheGen = 0;
     bool                    m_pendingCacheReady = false;
+    bool                    m_rescanArtCacheAfterClear = false;
+    float                   m_artClearRescanTimer = 0.f;
     std::string             m_pendingPingResult;
     std::string             m_pendingSdBenchResult;
 
@@ -459,6 +479,16 @@ private:
     std::string             m_artKey;
     std::string             m_artTitle;
     ArtRequest              m_artEntry;
+    bool                    m_artHasCustomTileIcon = false;
+    uint64_t                m_artCachedCandVer = ~0ULL;
+    std::vector<SgdbCandidate> m_artCachedCands;
+    std::string             m_artCachedCandStatus;
+    uint64_t                m_artCachedGameSearchVer = ~0ULL;
+    std::vector<SgdbGameCandidate> m_artCachedGameResults;
+    std::string             m_artCachedGameStatus;
+    std::string             m_artCachedOverrideKey;
+    int                     m_artCachedOverrideId = 0;
+    std::string             m_artCachedOverrideName;
     std::vector<std::string> m_artLocalFiles;
     int                     m_artLocalCursor = 0;
     nxui::Rect              m_artPickerRects[12]{};
@@ -549,11 +579,90 @@ private:
 
     // v2.0 Playtime Insights / Most Played Bar Chart Modal state
     std::vector<PlayStatSummary> m_playtimeTop;
+    GameActivityStats       m_playtimeOverall{};
+    uint64_t                m_playtimeStatsRev = ~0ULL;
     int                     m_playtimeCursor = 0;
     int                     m_playtimeScroll = 0;
     int                     m_playtimeRange = 0; // 0=All-Time, 1=Last 7 Days
     nxui::Rect              m_playtimeRowRects[10]{};
     nxui::Rect              m_playtimeRangeRects[2]{};
+
+    // Cached PickForMe winner playtime (zero per-frame getGameActivity lock)
+    std::string             m_pickCachedWinnerKey;
+    uint64_t                m_pickWinnerPlaySec = 0;
+    uint64_t                m_pickWinnerStatsRev = ~0ULL;
+
+    // Visible-list revision & art-window dispatch tracker (V1-H21 / V1-H08)
+    uint64_t                m_visibleRev = 0;
+    int                     m_lastWinCenter = -1;
+    uint64_t                m_lastWinVisRev = ~0ULL;
+    HomeLayoutMode          m_lastWinLayout = HomeLayoutMode::HeroShelf;
+    ActiveScreen            m_lastWinScreen = ActiveScreen::Home;
+    int                     m_lastSpotifyWatching = -1;
+    float                   m_quickBrightThrottle = 0.f;
+
+    // Cached folder peek pointers (rebuilt on rebuildVisibleList, zero per-frame allItems() scan!)
+    std::unordered_map<std::string, std::vector<LibraryEntry*>> m_folderPeekEntries;
+
+    // Cached offscreen blurred hero target key (V1-H33: skips 6-8 full-screen blur passes when static!)
+    struct HeroBlurCacheKey {
+        int modeTag = -1;
+        int shelfRows = 1;
+        int visualMode = 0;
+        int blurRadiusQ = 0;
+        int blurPasses = 0;
+        const void* curHeroTex = nullptr;
+        const void* prevHeroTex = nullptr;
+        const void* wallTex = nullptr;
+        const void* iconTex = nullptr;
+        std::string selKey;
+        std::string prevHeroKey;
+        int heroFadeQ = 0;
+        int artAlphaQ = 0;
+        bool isFolder = false;
+        uint32_t folderTopRgba = 0;
+        uint32_t folderBotRgba = 0;
+        int cropZoomQ = 1000;
+        int cropPanXQ = 0;
+        int cropPanYQ = 0;
+        int cropDimQ = 0;
+        int prevCropZoomQ = 1000;
+        int prevCropPanXQ = 0;
+        int prevCropPanYQ = 0;
+        int prevCropDimQ = 0;
+        bool adaptiveGlow = false;
+        uint32_t accentRgba = 0;
+        uint64_t accentVer = 0;
+        uint64_t heroReloadGen = 0;
+        int patternBucket = 0;
+        bool operator==(const HeroBlurCacheKey&) const = default;
+    };
+    HeroBlurCacheKey makeHeroBlurKey(int modeTag, const LibraryEntry* sel, float blurRadius,
+                                     int passes, int shelfRows) const;
+    HeroBlurCacheKey        m_heroBlurKey{};
+    bool                    m_heroBlurCacheValid = false;
+    uint64_t                m_heroReloadGen = 0;
+
+    // Per-selection / Details cached Album & Activity snapshots (zero per-frame locks!)
+    uint64_t                m_cachedShotCountTid = 0;
+    int                     m_cachedAlbumTotal = -1;
+    int                     m_cachedSelShotCnt = 0;
+    uint64_t                m_cachedDetailsShotsTid = 0;
+    int                     m_cachedDetailsShotsAlbumTotal = -1;
+    std::vector<int>        m_cachedDetailsGameShots;
+    uint64_t                m_cachedDetailsStatsTid = 0;
+    uint64_t                m_cachedDetailsStatsRev = ~0ULL;
+    GameActivityStats       m_cachedDetailsStats{};
+    uint64_t                m_cachedOverallStatsRev = ~0ULL;
+    GameActivityStats       m_cachedOverallStats{};
+    bool                    m_detailsNeedsVisibleRebuild = false;
+
+    // Normalized library title cache for Discord friend game matching (V1-H31)
+    struct NormLibTitle {
+        std::string norm;
+        const LibraryEntry* entry = nullptr;
+    };
+    std::vector<NormLibTitle> m_normLibTitles;
 
     // Hero artwork focus key tracker (crossfade + GPU slots owned safely by m_sgdb!)
     std::string             m_lastArtKey;
@@ -592,6 +701,9 @@ private:
     int                     m_cachedDcFriends = 0;
     int                     m_cachedDcUnread = 0;
     std::string             m_cachedDcAvatarUrl;
+    std::string             m_cachedDcMyStatus;
+    SocialSnapshot          m_cachedSocialSnap;
+    float                   m_socialSnapTimer = 0.f;
     bool                    m_albumScanStarted = false;
 
     // 4-Tab Game Details state
@@ -622,6 +734,7 @@ private:
     nxui::Rect              m_settingsTabRects[7]{};
     nxui::Rect              m_settingsSearchRect{};
     std::vector<nxui::Rect> m_settingsRowRects;
+    uint64_t                m_settingsRowsDirtyGen = 1;
 
     // Built-in Live Controller, Stick & HD Rumble Tester Modal
     bool                    m_ctrlTestOpen = false;
@@ -657,11 +770,34 @@ private:
     std::vector<DiscordService::Server>     m_cachedSocialServers;
     std::vector<DiscordService::ChannelRow> m_cachedSocialChannels;
     std::vector<DiscordService::Line>       m_cachedChatLines;
+    struct CachedChatBubble {
+        std::vector<std::string> wrapped;
+        std::string hdrLine;
+        float bw = 118.f;
+        float bh = 38.f;
+        float mediaW = 0.f;
+        float mediaH = 0.f;
+        bool hasMedia = false;
+    };
+    std::vector<CachedChatBubble>           m_cachedChatBubbles;
+    float                                   m_cachedChatTotalH = 0.f;
+    float                                   m_cachedChatMaxBubbleW = 0.f;
+    uint64_t                                m_cachedChatFontRev = ~0ULL;
     int                                     m_chatMaxScrollLines = 0;
     std::string                             m_cachedQrUrl;
     int                                     m_cachedQrSize = 0;
     std::vector<uint8_t>                    m_cachedQrModules;
     int                                     m_socialAccCursor = 0;
+    nxui::Rect                              m_socialQrAccRects[4]{};
+    int                                     m_socialQrAccIndices[4]{-1, -1, -1, -1};
+    int                                     m_socialQrAccCount = 0;
+    nxui::Rect                              m_socialQrAddBtnRect{};
+    nxui::Rect                              m_socialQrTokenBtnRect{};
+    nxui::Rect                              m_socialQrReconnectRect{};
+    nxui::Rect                              m_socialQrSignOutRect{};
+    nxui::Rect                              m_socialQrBackBtnRect{};
+    nxui::Rect                              m_socialAuthCtaRect{};
+    nxui::Rect                              m_socialAuthTokenRect{};
     std::deque<DiscordService::Alert>       m_alertHistory;
 
     // Reusable 2-Step Confirmation Modal (Delete Software, Delete Save, Restart, Power Off)
@@ -705,6 +841,10 @@ private:
     bool                    m_kbdShift = false;
     bool                    m_kbdSymbols = false;
     bool                    m_kbdAllowEmpty = false;
+    std::string             m_kbdCachedInput;
+    std::string             m_kbdCachedTail;
+    float                   m_kbdCachedTailW = 0.f;
+    uint64_t                m_kbdCachedFontRev = ~0ULL;
 
     // Chrysalis Music Overlay (YouTube Music + Spotify Connect Remote Switcher)
     bool                    m_musicOpen = false;
@@ -718,6 +858,10 @@ private:
     bool                    m_musicAccountAutoSynced = false;
     bool                    m_musicSpeedDialFocused = false;
     int                     m_musicSpeedDialCursor = 0;
+    bool                    m_musicVolDragging = false;
+    std::string             m_musicCurDlId;
+    bool                    m_musicCurDlState = false;
+    uint64_t                m_musicCurDlRev = ~0ULL;
     YtMusicSnapshot         m_musicSnapCache;
     uint64_t                m_musicSnapRev = 0;
     nxui::Rect              m_musicServicePillRects[2]{};
@@ -736,6 +880,7 @@ private:
     nxui::Rect              m_spotifyActionRects[4]{};
     float                   m_spotifyVolSendTimer = 0.f;
     int                     m_spotifyVolPending = -1;
+    float                   m_spotifyStickVolAccum = 0.f;
 
     // Cached YouTube OAuth QR matrix (encoded once per URL)
     std::string             m_cachedYtQrUrl;
@@ -749,6 +894,8 @@ private:
     bool                    m_playlistPickerOpen = false;
     int                     m_playlistPickerCursor = 0;
     switube::YtTrack        m_playlistPickerTrack;
+    std::vector<uint8_t>    m_playlistPickerHasTrack;
+    uint64_t                m_playlistPickerCacheRev = ~0ULL;
 
     nxui::Rect              m_musicSearchFilterRect;
     nxui::Rect              m_musicTabRects[5]{};

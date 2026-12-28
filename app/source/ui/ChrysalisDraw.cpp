@@ -1,5 +1,6 @@
 #include "ui/ChrysalisDraw.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -16,9 +17,70 @@ std::unordered_map<uint64_t, CachedGlyph>& glyphCache() {
     static std::unordered_map<uint64_t, CachedGlyph> c;
     return c;
 }
-std::unordered_map<std::string, std::string>& ellipsizeCache() {
-    static std::unordered_map<std::string, std::string> c;
+
+struct EllipsizeCache {
+    static constexpr size_t kSlots = 512;
+    struct Slot {
+        uint64_t hash = 0;
+        uint64_t fontRev = 0;
+        int ptSize = 0;
+        int maxW = 0;
+        bool valid = false;
+        std::string input;
+        std::string output;
+    };
+    std::array<Slot, kSlots> ring{};
+    std::unordered_map<uint64_t, uint16_t> index;
+    uint32_t cursor = 0;
+
+    EllipsizeCache() { index.reserve(kSlots * 2); }
+};
+
+EllipsizeCache& ellipsizeCache() {
+    static EllipsizeCache c;
     return c;
+}
+
+uint64_t hashEllipsizeKey(uint64_t fontRev, int ptSize, int maxW, std::string_view text) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(fontRev);
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(ptSize)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(maxW)));
+    mix(static_cast<uint64_t>(text.size()));
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string utf8Initials(std::string_view text) {
+    std::string out;
+    size_t i = 0;
+    int count = 0;
+    while (i < text.size() && count < 2) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c < 0x80u) {
+            out.push_back(static_cast<char>(std::toupper(c)));
+            ++i;
+            ++count;
+        } else {
+            size_t len = 1;
+            if ((c & 0xE0u) == 0xC0u)      len = 2;
+            else if ((c & 0xF0u) == 0xE0u) len = 3;
+            else if ((c & 0xF8u) == 0xF0u) len = 4;
+            else { ++i; continue; }
+            if (i + len > text.size()) break;
+            out.append(text.data() + i, len);
+            i += len;
+            ++count;
+        }
+    }
+    return out;
 }
 
 // Delicate translucent top-edge white specular highlight strip hugging the top rounded curve
@@ -232,41 +294,70 @@ void drawGlyphCentered(nxui::Renderer& ren, nxui::Font& font, uint32_t cp,
                  &font, color, sc);
 }
 
-std::string ellipsize(const std::string& text, nxui::Font& font, float maxWidth) {
-    if (!font.valid() || text.empty() || maxWidth <= 8.f) return text;
+const std::string& ellipsize(std::string_view text, nxui::Font& font, float maxWidth) {
+    static const std::string kEmpty;
+    if (text.empty()) return kEmpty;
+
     auto& ec = ellipsizeCache();
-    char hdr[32]{};
-    std::snprintf(hdr, sizeof(hdr), "%d:%d:", font.ptSize(), static_cast<int>(maxWidth));
-    std::string key;
-    key.reserve(text.size() + 16);
-    key.append(hdr);
-    key.append(text);
-    auto it = ec.find(key);
-    if (it != ec.end()) return it->second;
+    const uint64_t fontRev = font.revision();
+    const int ptSize = font.ptSize();
+    const int maxWi = static_cast<int>(maxWidth);
+    const bool bypass = (!font.valid() || maxWidth <= 8.f);
+    const uint64_t h = hashEllipsizeKey(bypass ? ~0ULL : fontRev, ptSize, bypass ? -1 : maxWi, text);
 
-    if (ec.size() > 300) ec.clear();
-
-    if (font.measure(text).x <= maxWidth) {
-        ec.emplace(std::move(key), text);
-        return text;
-    }
-    std::string out = text;
-    while (out.size() > 1) {
-        // Pop one complete UTF-8 codepoint cleanly (continuations + lead byte)
-        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80)
-            out.pop_back();
-        if (!out.empty())
-            out.pop_back();
-        while (!out.empty() && out.back() == ' ')
-            out.pop_back();
-        std::string cand = out + "...";
-        if (font.measure(cand).x <= maxWidth) {
-            ec.emplace(std::move(key), cand);
-            return cand;
+    auto it = ec.index.find(h);
+    if (it != ec.index.end()) {
+        const auto& slot = ec.ring[it->second];
+        if (slot.valid && slot.ptSize == ptSize &&
+            slot.maxW == (bypass ? -1 : maxWi) &&
+            slot.fontRev == (bypass ? ~0ULL : fontRev) &&
+            slot.input == text) {
+            return slot.output;
         }
     }
-    ec.emplace(std::move(key), "...");
-    return "...";
+
+    std::string inputStr(text);
+    std::string out;
+    if (bypass || font.measure(inputStr).x <= maxWidth) {
+        out = inputStr;
+    } else {
+        out = inputStr;
+        bool fitted = false;
+        while (out.size() > 1) {
+            // Pop one complete UTF-8 codepoint cleanly (continuations + lead byte)
+            while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80)
+                out.pop_back();
+            if (!out.empty())
+                out.pop_back();
+            while (!out.empty() && out.back() == ' ')
+                out.pop_back();
+            std::string cand = out + "...";
+            if (font.measure(cand).x <= maxWidth) {
+                out = std::move(cand);
+                fitted = true;
+                break;
+            }
+        }
+        if (!fitted) out = "...";
+    }
+
+    const uint16_t slotIdx = static_cast<uint16_t>(ec.cursor++ & (EllipsizeCache::kSlots - 1));
+    auto& slot = ec.ring[slotIdx];
+    if (slot.valid) {
+        auto oldIt = ec.index.find(slot.hash);
+        if (oldIt != ec.index.end() && oldIt->second == slotIdx) {
+            ec.index.erase(oldIt);
+        }
+    }
+    slot.hash = h;
+    slot.fontRev = bypass ? ~0ULL : fontRev;
+    slot.ptSize = ptSize;
+    slot.maxW = bypass ? -1 : maxWi;
+    slot.valid = true;
+    slot.input = std::move(inputStr);
+    slot.output = std::move(out);
+    ec.index[h] = slotIdx;
+    return slot.output;
 }
 
 std::vector<std::string> wrapLines(const std::string& text, nxui::Font& font,
@@ -274,6 +365,7 @@ std::vector<std::string> wrapLines(const std::string& text, nxui::Font& font,
     std::vector<std::string> lines;
     if (text.empty() || maxLines <= 0) return lines;
 
+    bool truncated = false;
     size_t pos = 0;
     while (pos < text.size() && static_cast<int>(lines.size()) < maxLines) {
         if (text[pos] == '\n') {
@@ -308,12 +400,22 @@ std::vector<std::string> wrapLines(const std::string& text, nxui::Font& font,
                 }
             }
         }
-        if (!cur.empty() && static_cast<int>(lines.size()) < maxLines) {
-            lines.push_back(cur);
+        if (!cur.empty()) {
+            if (static_cast<int>(lines.size()) < maxLines) {
+                lines.push_back(cur);
+            } else {
+                truncated = true;
+            }
         }
+        while (i < para.size() && para[i] == ' ') ++i;
+        if (i < para.size()) truncated = true;
     }
-    if (!lines.empty() && pos < text.size()) {
-        lines.back() = ellipsize(lines.back() + "...", font, maxWidth);
+    if (pos < text.size()) truncated = true;
+    if (!lines.empty() && truncated) {
+        const std::string& last = lines.back();
+        const bool hasEll = (last.size() >= 3 && last.compare(last.size() - 3, 3, "...") == 0);
+        lines.back() = hasEll ? ellipsize(last, font, maxWidth)
+                              : ellipsize(last + "...", font, maxWidth);
     }
     return lines;
 }
@@ -744,9 +846,7 @@ void drawChrysalisGameTile(nxui::Renderer& ren, const nxui::Rect& r,
         nxui::Color bg = nxui::Color::fromHSL(hue, 0.52f, pal.isDark ? 0.34f : 0.54f, 1.f);
         ren.drawRoundedRect(inner, bg, innerRad);
 
-        std::string init;
-        if (!entry.title.empty()) init.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(entry.title[0]))));
-        if (entry.title.size() > 1) init.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(entry.title[1]))));
+        const std::string init = utf8Initials(entry.title);
         nxui::Vec2 sz = fonts.heading.measure(init);
         ren.drawText(init, {inner.center().x - sz.x * 0.5f, inner.center().y - sz.y * 0.5f},
                      &fonts.heading, nxui::Color::white());
@@ -1771,10 +1871,7 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
             drawTextureCoverRounded(r, fallbackIcon, iconRect, iconRad);
             r.drawRoundedRectOutline(iconRect, nxui::Color(1.f, 1.f, 1.f, 0.32f), iconRad, 1.1f);
         } else if (font.valid() && !title.empty()) {
-            std::string init;
-            init.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(title[0]))));
-            if (title.size() > 1)
-                init.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(title[1]))));
+            const std::string init = utf8Initials(title);
             const nxui::Vec2 isz = font.measure(init);
             const float sc = std::clamp((inner.width * 0.30f) / std::max(1.f, isz.y), 1.0f, 2.6f);
             r.drawText(init,

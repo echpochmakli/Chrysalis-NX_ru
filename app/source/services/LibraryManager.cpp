@@ -43,13 +43,20 @@ std::string normAlphaNum(const std::string& s) {
     return out;
 }
 
-std::string firstExisting(const std::vector<std::string>& paths) {
-    struct stat st{};
+std::string firstExistingStat(const std::vector<std::string>& paths, struct stat& outSt) {
     for (const auto& p : paths) {
-        if (!p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 64)
+        struct stat st{};
+        if (!p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 64) {
+            outSt = st;
             return p;
+        }
     }
     return {};
+}
+
+std::string firstExisting(const std::vector<std::string>& paths) {
+    struct stat st{};
+    return firstExistingStat(paths, st);
 }
 
 // One-pass POSIX readdir index for a directory: maps lowercase stem -> full file path
@@ -98,7 +105,6 @@ bool loadDaemonAppCatalog(std::vector<DaemonCatalogRow>& out) {
         "sdmc:/config/SwitchU/applist.bin",
         "sdmc:/config/SwitchU/applist.bak",
     };
-    std::string bytes;
     for (const char* p : kPaths) {
         std::ifstream f(p, std::ios::binary | std::ios::ate);
         if (!f.is_open()) continue;
@@ -106,38 +112,45 @@ bool loadDaemonAppCatalog(std::vector<DaemonCatalogRow>& out) {
         if (sz < static_cast<std::streamoff>(sizeof(uint32_t)) || sz > 8 * 1024 * 1024)
             continue;
         f.seekg(0, std::ios::beg);
-        bytes.resize(static_cast<size_t>(sz));
-        if (f.read(bytes.data(), sz)) break;
-        bytes.clear();
-    }
-    if (bytes.size() < sizeof(uint32_t)) return false;
+        std::string bytes(static_cast<size_t>(sz), '\0');
+        if (!f.read(bytes.data(), sz)) continue;
 
-    uint32_t count = 0;
-    std::memcpy(&count, bytes.data(), sizeof(count));
-    if (count == 0 || count > 2048 ||
-        bytes.size() < sizeof(count) + static_cast<size_t>(count) * sizeof(switchu::smi::AppEntryHeader))
-        return false;
-
-    out.reserve(count);
-    size_t pos = sizeof(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        switchu::smi::AppEntryHeader eh{};
-        if (pos + sizeof(eh) > bytes.size()) break;
-        std::memcpy(&eh, bytes.data() + pos, sizeof(eh));
-        pos += sizeof(eh);
-        const size_t payload = static_cast<size_t>(eh.name_len) + eh.icon_data_len;
-        if (eh.name_len > 0x200 || eh.icon_data_len > 0x40000 || pos + payload > bytes.size())
-            break;
-        DaemonCatalogRow row;
-        row.titleId = eh.title_id;
-        row.viewFlags = eh.view_flags;
-        if (eh.name_len > 0) {
-            row.name.assign(bytes.data() + pos, eh.name_len);
+        uint32_t count = 0;
+        std::memcpy(&count, bytes.data(), sizeof(count));
+        if (count == 0 || count > 2048 ||
+            bytes.size() < sizeof(count) + static_cast<size_t>(count) * sizeof(switchu::smi::AppEntryHeader)) {
+            continue;
         }
-        pos += payload;
-        if (row.titleId != 0) out.push_back(std::move(row));
+
+        std::vector<DaemonCatalogRow> parsed;
+        parsed.reserve(count);
+        size_t pos = sizeof(count);
+        bool valid = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            switchu::smi::AppEntryHeader eh{};
+            if (pos + sizeof(eh) > bytes.size()) { valid = false; break; }
+            std::memcpy(&eh, bytes.data() + pos, sizeof(eh));
+            pos += sizeof(eh);
+            const size_t payload = static_cast<size_t>(eh.name_len) + eh.icon_data_len;
+            if (eh.name_len > 0x200 || eh.icon_data_len > 0x40000 || pos + payload > bytes.size()) {
+                valid = false;
+                break;
+            }
+            DaemonCatalogRow row;
+            row.titleId = eh.title_id;
+            row.viewFlags = eh.view_flags;
+            if (eh.name_len > 0) {
+                row.name.assign(bytes.data() + pos, eh.name_len);
+            }
+            pos += payload;
+            if (row.titleId != 0) parsed.push_back(std::move(row));
+        }
+        if (valid && !parsed.empty()) {
+            out = std::move(parsed);
+            return true;
+        }
     }
-    return !out.empty();
+    return false;
 }
 
 std::string cleanSingleLineStr(const char* raw, size_t maxLen) {
@@ -286,10 +299,11 @@ void saveExtrasCache(const std::vector<CachedExtraRecord>& recs) {
     const std::string tmp = std::string(kExtrasCachePath) + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return;
-    const uint32_t hdr[3] = {kExtrasCacheMagic, kExtrasCacheVer, static_cast<uint32_t>(recs.size())};
+    const uint32_t writeCount = static_cast<uint32_t>(std::min<size_t>(recs.size(), 4096u));
+    const uint32_t hdr[3] = {kExtrasCacheMagic, kExtrasCacheVer, writeCount};
     bool ok = (std::fwrite(hdr, sizeof(uint32_t), 3, f) == 3);
-    for (const auto& r : recs) {
-        if (!ok) break;
+    for (uint32_t i = 0; i < writeCount && ok; ++i) {
+        const auto& r = recs[i];
         const uint8_t flags[2] = {r.kind, r.hasForwarder};
         ok = (std::fwrite(flags, 1, 2, f) == 2) &&
              (std::fwrite(&r.fileSize, sizeof(r.fileSize), 1, f) == 1) &&
@@ -304,9 +318,31 @@ void saveExtrasCache(const std::vector<CachedExtraRecord>& recs) {
     const bool flushOk = (std::fflush(f) == 0);
     const bool closeOk = (std::fclose(f) == 0);
     if (ok && flushOk && closeOk) {
-        fs::remove(kExtrasCachePath, ec);
+        const std::string bak = std::string(kExtrasCachePath) + ".bak";
+        bool hadOrig = fs::exists(kExtrasCachePath, ec);
         ec.clear();
+        if (hadOrig) {
+            fs::remove(bak, ec);
+            ec.clear();
+            fs::rename(kExtrasCachePath, bak, ec);
+            if (ec) {
+                ec.clear();
+                fs::remove(kExtrasCachePath, ec);
+                hadOrig = false;
+            }
+            ec.clear();
+        }
         fs::rename(tmp, kExtrasCachePath, ec);
+        if (ec) {
+            if (hadOrig) {
+                std::error_code rec;
+                fs::rename(bak, kExtrasCachePath, rec);
+            }
+            ec.clear();
+            fs::remove(tmp, ec);
+        } else if (hadOrig) {
+            fs::remove(bak, ec);
+        }
     } else {
         fs::remove(tmp, ec);
     }
@@ -363,14 +399,15 @@ bool tryLoadIconRawCache(uint64_t titleId, uint64_t expectedSrcSize, img::Decode
 
 void saveIconRawCache(uint64_t titleId, uint64_t srcSize, const img::DecodedImage& im) {
     if (titleId == 0 || !im.valid() || im.width > 256 || im.height > 256) return;
-    static bool s_dirMade = false;
-    if (!s_dirMade) {
+    static std::atomic<bool> s_dirMade{false};
+    if (!s_dirMade.load(std::memory_order_acquire)) {
         std::error_code ec;
         fs::create_directories("sdmc:/config/ChrysalisNX/icon_cache", ec);
-        s_dirMade = true;
+        s_dirMade.store(true, std::memory_order_release);
     }
+    static std::atomic<uint64_t> s_tmpSeq{0};
     const std::string dst = iconRawCachePath(titleId);
-    const std::string tmp = dst + ".tmp";
+    const std::string tmp = dst + "." + std::to_string(++s_tmpSeq) + ".tmp";
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
     IconRawHeader hdr{};
@@ -393,6 +430,10 @@ void saveIconRawCache(uint64_t titleId, uint64_t srcSize, const img::DecodedImag
         fs::remove(dst, ec);
         ec.clear();
         fs::rename(tmp, dst, ec);
+        if (ec) {
+            ec.clear();
+            fs::remove(tmp, ec);
+        }
     } else {
         fs::remove(tmp, ec);
     }
@@ -411,50 +452,121 @@ uint64_t makeIconSourceSig(const std::string& path, uint64_t fileSize, int64_t m
     return h ? h : 1ULL;
 }
 
-std::string sanitizeArtKeyLib(const std::string& key) {
+uint64_t fnv1a64Lib(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string sanitizeArtKeyRawLib(const std::string& key) {
     std::string out;
     out.reserve(key.size());
     for (unsigned char c : key) {
         if (std::isalnum(c) || c == '_' || c == '-') out.push_back(static_cast<char>(c));
         else out.push_back('_');
     }
-    if (out.size() > 64) out = out.substr(out.size() - 64);
     return out;
 }
 
-std::string findCustomArtIconByKey(const std::string& key) {
+std::string sanitizeArtKeyLib(const std::string& key) {
+    std::string out = sanitizeArtKeyRawLib(key);
+    if (out.size() > 64) {
+        char hbuf[20]{};
+        std::snprintf(hbuf, sizeof(hbuf), "%016llX_", static_cast<unsigned long long>(fnv1a64Lib(key)));
+        out = std::string(hbuf) + out.substr(out.size() - 47);
+    }
+    return out;
+}
+
+std::string legacySanitizeArtKeyLib(const std::string& key) {
+    std::string out = sanitizeArtKeyRawLib(key);
+    if (out.size() <= 64) return {};
+    return out.substr(out.size() - 64);
+}
+
+bool dirExistsCachedSwitchU() {
+    static std::atomic<int> s_state{-1};
+    int v = s_state.load(std::memory_order_relaxed);
+    if (v >= 0) return v == 1;
+    struct stat st{};
+    const bool ok = (::stat("sdmc:/config/SwitchU/steamgriddb", &st) == 0 && S_ISDIR(st.st_mode));
+    s_state.store(ok ? 1 : 0, std::memory_order_relaxed);
+    return ok;
+}
+
+bool dirExistsCachedCardsNX() {
+    static std::atomic<int> s_state{-1};
+    int v = s_state.load(std::memory_order_relaxed);
+    if (v >= 0) return v == 1;
+    struct stat st{};
+    const bool ok = (::stat("sdmc:/config/CardsNX/steamgriddb", &st) == 0 && S_ISDIR(st.st_mode));
+    s_state.store(ok ? 1 : 0, std::memory_order_relaxed);
+    return ok;
+}
+
+std::string findCustomArtIconByKeyStat(const std::string& key, struct stat& outSt,
+                                       std::string* outCheckedPrimaryDir = nullptr) {
     if (key.empty()) return {};
-    const std::string dir = std::string(Config::kCustomArtDir) + "/" + sanitizeArtKeyLib(key);
-    return firstExisting({
+    const std::string skey = sanitizeArtKeyLib(key);
+    const std::string dir = std::string(Config::kCustomArtDir) + "/" + skey;
+    if (outCheckedPrimaryDir) *outCheckedPrimaryDir = dir;
+    std::vector<std::string> cands = {
         dir + "/icon.img",
         dir + "/icon.png",
         dir + "/icon.jpg",
         dir + "/icon.jpeg",
         dir + "/icon.webp",
-    });
+    };
+    const std::string legacy = legacySanitizeArtKeyLib(key);
+    if (!legacy.empty() && legacy != skey) {
+        const std::string ldir = std::string(Config::kCustomArtDir) + "/" + legacy;
+        cands.push_back(ldir + "/icon.img");
+        cands.push_back(ldir + "/icon.png");
+        cands.push_back(ldir + "/icon.jpg");
+        cands.push_back(ldir + "/icon.jpeg");
+        cands.push_back(ldir + "/icon.webp");
+    }
+    return firstExistingStat(cands, outSt);
 }
 
-std::string findSwitchCustomIcon(uint64_t titleId) {
+std::string findCustomArtIconByKey(const std::string& key) {
+    struct stat st{};
+    return findCustomArtIconByKeyStat(key, st);
+}
+
+std::string findSwitchCustomIconStat(uint64_t titleId, const std::string& alreadyCheckedCaDir,
+                                     struct stat& outSt) {
     if (titleId == 0) return {};
     char tidHex[20]{};
     std::snprintf(tidHex, sizeof(tidHex), "%016lX", static_cast<unsigned long>(titleId));
     const std::string caDir = std::string(Config::kCustomArtDir) + "/" + tidHex;
-    const std::string suDir = std::string("sdmc:/config/SwitchU/steamgriddb/") + tidHex;
-    const std::string cxDir = std::string("sdmc:/config/CardsNX/steamgriddb/") + tidHex;
     const std::string cnDir = std::string(Config::kSgdbCacheDir) + "/" + tidHex;
-    return firstExisting({
-        caDir + "/icon.img",
-        caDir + "/icon.png",
-        caDir + "/icon.jpg",
-        caDir + "/icon.jpeg",
-        caDir + "/icon.webp",
-        cnDir + "/icon.img",
-        suDir + "/gridsquare.img",
-        suDir + "/icon.img",
-        cxDir + "/gridsquare.img",
-        cxDir + "/icon.img",
-        switchu::control_cache::iconPath(titleId),
-    });
+
+    std::vector<std::string> cands;
+    cands.reserve(12);
+    if (caDir != alreadyCheckedCaDir) {
+        cands.push_back(caDir + "/icon.img");
+        cands.push_back(caDir + "/icon.png");
+        cands.push_back(caDir + "/icon.jpg");
+        cands.push_back(caDir + "/icon.jpeg");
+        cands.push_back(caDir + "/icon.webp");
+    }
+    cands.push_back(cnDir + "/icon.img");
+    if (dirExistsCachedSwitchU()) {
+        const std::string suDir = std::string("sdmc:/config/SwitchU/steamgriddb/") + tidHex;
+        cands.push_back(suDir + "/gridsquare.img");
+        cands.push_back(suDir + "/icon.img");
+    }
+    if (dirExistsCachedCardsNX()) {
+        const std::string cxDir = std::string("sdmc:/config/CardsNX/steamgriddb/") + tidHex;
+        cands.push_back(cxDir + "/gridsquare.img");
+        cands.push_back(cxDir + "/icon.img");
+    }
+    cands.push_back(switchu::control_cache::iconPath(titleId));
+    return firstExistingStat(cands, outSt);
 }
 
 std::vector<std::string> splitAlphaNumTokens(const std::string& s) {
@@ -704,79 +816,131 @@ bool LibraryManager::isRetroOrPort(const LibraryEntry& e) {
            hasTokenPhrase(allTokens, {"fifa", "street"});
 }
 
-std::string LibraryManager::findTicoModuleForSystem(const std::string& sys) {
-    std::vector<std::string> cands;
+bool LibraryManager::isRetroEntry(const LibraryEntry& e) const {
+    if (e.kind == EntryKind::Folder) return false;
+    if (e.kind == EntryKind::HomebrewNro && e.hasForwarder) return false;
+    return isRetroOrPort(e);
+}
+
+namespace {
+
+std::vector<std::string> knownTicoModuleCandidates(const std::string& sys) {
     if (sys == "nds") {
-        cands = {"sdmc:/tico/modules/drastic/tico-drastic.nro",
-                 "sdmc:/tico/modules/melonds/tico-melonds.nro"};
+        return {"sdmc:/tico/modules/drastic/tico-drastic.nro",
+                "sdmc:/tico/modules/melonds/tico-melonds.nro"};
     } else if (sys == "3ds") {
-        cands = {"sdmc:/tico/modules/dekopon/tico-dekopon.nro",
-                 "sdmc:/tico/modules/azahar/tico-azahar.nro"};
+        return {"sdmc:/tico/modules/dekopon/tico-dekopon.nro",
+                "sdmc:/tico/modules/azahar/tico-azahar.nro"};
     } else if (sys == "psp") {
-        cands = {"sdmc:/tico/modules/ppsspp/tico-ppsspp.nro"};
+        return {"sdmc:/tico/modules/ppsspp/tico-ppsspp.nro"};
     } else if (sys == "ps2") {
-        cands = {"sdmc:/tico/modules/nethersx2/tico-nethersx2.nro"};
+        return {"sdmc:/tico/modules/nethersx2/tico-nethersx2.nro"};
     } else if (sys == "gc" || sys == "wii" || sys == "gamecube") {
-        cands = {"sdmc:/tico/modules/dolphin/tico-dolphin.nro"};
+        return {"sdmc:/tico/modules/dolphin/tico-dolphin.nro"};
     } else if (sys == "gba" || sys == "gbc" || sys == "gb") {
-        cands = {"sdmc:/tico/modules/mgba/tico-mgba.nro",
-                 "sdmc:/tico/modules/gambatte/tico-gambatte.nro"};
+        return {"sdmc:/tico/modules/mgba/tico-mgba.nro",
+                "sdmc:/tico/modules/gambatte/tico-gambatte.nro"};
     } else if (sys == "snes") {
-        cands = {"sdmc:/tico/modules/snes9x/tico-snes9x.nro"};
+        return {"sdmc:/tico/modules/snes9x/tico-snes9x.nro"};
     } else if (sys == "n64") {
-        cands = {"sdmc:/tico/modules/mupen64plus/tico-mupen64plus.nro"};
+        return {"sdmc:/tico/modules/mupen64plus/tico-mupen64plus.nro"};
     } else if (sys == "psx" || sys == "ps1") {
-        cands = {"sdmc:/tico/modules/duckstation/tico-duckstation.nro",
-                 "sdmc:/tico/modules/pcsx/tico-pcsx.nro"};
+        return {"sdmc:/tico/modules/duckstation/tico-duckstation.nro",
+                "sdmc:/tico/modules/pcsx/tico-pcsx.nro"};
     } else if (sys == "dc" || sys == "dreamcast") {
-        cands = {"sdmc:/tico/modules/flycast/tico-flycast.nro"};
+        return {"sdmc:/tico/modules/flycast/tico-flycast.nro"};
     }
+    return {};
+}
 
-    std::string hit = firstExisting(cands);
-    if (!hit.empty()) return hit;
-
-    // Dynamic discovery via sdmc:/tico/modules/*/module.json (matches any installed Tico module by system slug!)
+// Parse all sdmc:/tico/modules/*/module.json files ONCE into a slug -> nro path map.
+std::unordered_map<std::string, std::string> buildTicoModuleJsonMap() {
+    std::unordered_map<std::string, std::string> slugToNro;
     std::error_code ec;
     const fs::path modsRoot = "sdmc:/tico/modules";
-    if (fs::is_directory(modsRoot, ec)) {
-        for (const auto& sub : fs::directory_iterator(modsRoot, ec)) {
-            if (!sub.is_directory(ec)) continue;
-            const fs::path modJson = sub.path() / "module.json";
-            if (!fs::is_regular_file(modJson, ec)) continue;
-            std::ifstream mf(modJson);
-            if (!mf.is_open()) continue;
-            try {
-                // Tico module.json files use JSONC with // comments!
-                auto j = nlohmann::json::parse(mf, nullptr, false, /*ignore_comments=*/true);
-                if (!j.is_object()) continue;
-                const std::string nroFile = j.value("nro", "");
-                if (nroFile.empty()) continue;
-                bool matched = false;
-                if (j.contains("systems") && j["systems"].is_array()) {
-                    for (const auto& s : j["systems"]) {
-                        if (s.is_object() && toLowerStr(s.value("slug", "")) == sys) {
-                            matched = true;
-                            break;
+    if (!fs::is_directory(modsRoot, ec) || ec) return slugToNro;
+
+    fs::directory_iterator it(modsRoot, ec);
+    fs::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code eec;
+        if (!it->is_directory(eec) || eec) continue;
+        const fs::path modJson = it->path() / "module.json";
+        if (!fs::is_regular_file(modJson, eec) || eec) continue;
+        std::ifstream mf(modJson);
+        if (!mf.is_open()) continue;
+        try {
+            // Tico module.json files use JSONC with // comments!
+            auto j = nlohmann::json::parse(mf, nullptr, false, /*ignore_comments=*/true);
+            if (!j.is_object()) continue;
+            const std::string nroFile = (j.contains("nro") && j["nro"].is_string())
+                                            ? j["nro"].get<std::string>()
+                                            : std::string{};
+            if (nroFile.empty()) continue;
+            const fs::path nroFull = it->path() / nroFile;
+            if (!fs::is_regular_file(nroFull, eec) || eec) continue;
+            const std::string nroStr = nroFull.string();
+            if (j.contains("systems") && j["systems"].is_array()) {
+                for (const auto& s : j["systems"]) {
+                    if (s.is_object() && s.contains("slug") && s["slug"].is_string()) {
+                        const std::string slug = toLowerStr(s["slug"].get<std::string>());
+                        if (!slug.empty() && slugToNro.find(slug) == slugToNro.end()) {
+                            slugToNro[slug] = nroStr;
                         }
                     }
                 }
-                if (matched) {
-                    const fs::path nroFull = sub.path() / nroFile;
-                    if (fs::is_regular_file(nroFull, ec)) return nroFull.string();
-                }
-            } catch (...) {}
-        }
+            }
+        } catch (...) {}
+    }
+    return slugToNro;
+}
+
+std::string resolveTicoModuleWithCache(
+    const std::string& sys,
+    const std::unordered_map<std::string, std::string>& jsonMap,
+    std::unordered_map<std::string, std::string>& resolvedCache,
+    const std::string& fallbackTicoNro) {
+    if (auto cit = resolvedCache.find(sys); cit != resolvedCache.end()) {
+        return cit->second;
     }
 
-    // Generic lookup inside sdmc:/tico/modules/<sys>/
-    fs::path modDir = modsRoot / sys;
-    if (fs::is_directory(modDir, ec)) {
-        for (const auto& e : fs::directory_iterator(modDir, ec)) {
-            if (e.is_regular_file(ec) && toLowerStr(e.path().extension().string()) == ".nro")
-                return e.path().string();
+    std::string hit = firstExisting(knownTicoModuleCandidates(sys));
+    if (hit.empty()) {
+        if (auto jit = jsonMap.find(sys); jit != jsonMap.end()) {
+            hit = jit->second;
         }
     }
-    return firstExisting({"sdmc:/switch/tico.nro", "sdmc:/switch/tico/tico.nro"});
+    if (hit.empty()) {
+        std::error_code ec;
+        const fs::path modDir = fs::path("sdmc:/tico/modules") / sys;
+        if (fs::is_directory(modDir, ec) && !ec) {
+            fs::directory_iterator it(modDir, ec);
+            fs::directory_iterator end;
+            for (; !ec && it != end; it.increment(ec)) {
+                std::error_code eec;
+                if (it->is_regular_file(eec) && !eec &&
+                    toLowerStr(it->path().extension().string()) == ".nro") {
+                    hit = it->path().string();
+                    break;
+                }
+            }
+        }
+    }
+    if (hit.empty()) hit = fallbackTicoNro;
+    resolvedCache[sys] = hit;
+    return hit;
+}
+
+} // namespace
+
+std::string LibraryManager::findTicoModuleForSystem(const std::string& sys) {
+    std::string hit = firstExisting(knownTicoModuleCandidates(sys));
+    if (!hit.empty()) return hit;
+
+    const auto jsonMap = buildTicoModuleJsonMap();
+    std::unordered_map<std::string, std::string> cache;
+    const std::string fallback = firstExisting({"sdmc:/switch/tico.nro", "sdmc:/switch/tico/tico.nro"});
+    return resolveTicoModuleWithCache(sys, jsonMap, cache, fallback);
 }
 
 bool LibraryManager::parseNroEntry(const std::string& path, LibraryEntry& out, bool readIcon) {
@@ -823,8 +987,10 @@ bool LibraryManager::parseNroEntry(const std::string& path, LibraryEntry& out, b
                         }
                     }
                 }
-                if (nacp.display_version[0] != '\0')
-                    out.version = nacp.display_version;
+                if (nacp.display_version[0] != '\0') {
+                    std::string dv = cleanSingleLineStr(nacp.display_version, sizeof(nacp.display_version));
+                    if (!dv.empty()) out.version = std::move(dv);
+                }
             }
         }
         if (readIcon && aset.icon.size > 16 && aset.icon.size <= 512 * 1024) {
@@ -869,21 +1035,45 @@ void LibraryManager::scanTicoRoms(std::vector<std::unique_ptr<LibraryEntry>>& ou
                                   const std::atomic<bool>& stop) {
     std::set<std::string> seenSysStem;
 
-    auto scanDir = [&](const std::string& dir, const std::string& sysSlug) {
+    // Parse all Tico module.json manifests ONCE instead of repeatedly per system!
+    const auto moduleJsonMap = buildTicoModuleJsonMap();
+    std::unordered_map<std::string, std::string> resolvedModuleCache;
+    const std::string fallbackTicoNro =
+        firstExisting({"sdmc:/switch/tico.nro", "sdmc:/switch/tico/tico.nro"});
+
+    struct SystemAssetMaps {
+        std::unordered_map<std::string, std::string> icons;
+        std::unordered_map<std::string, std::string> covers;
+        std::unordered_map<std::string, std::string> heroes;
+        std::unordered_map<std::string, std::string> logos;
+    };
+    std::unordered_map<std::string, SystemAssetMaps> assetMapsBySys;
+
+    auto getAssetMaps = [&](const std::string& sysSlug) -> const SystemAssetMaps& {
+        auto it = assetMapsBySys.find(sysSlug);
+        if (it != assetMapsBySys.end()) return it->second;
+        SystemAssetMaps maps;
+        const std::string base = "sdmc:/tico/assets/";
+        maps.icons  = indexAssetDirByStem(base + "icons/" + sysSlug,       {".png", ".jpg", ".webp"});
+        maps.covers = indexAssetDirByStem(base + "covers/" + sysSlug,      {".jpg", ".png", ".webp"});
+        maps.heroes = indexAssetDirByStem(base + "backgrounds/" + sysSlug, {".jpg", ".png", ".webp"});
+        maps.logos  = indexAssetDirByStem(base + "logos/" + sysSlug,       {".png", ".webp", ".jpg"});
+        auto [insIt, _] = assetMapsBySys.emplace(sysSlug, std::move(maps));
+        return insIt->second;
+    };
+
+    auto scanDir = [&](const std::string& dir, const std::string& sysSlug, const std::string& preResolvedModNro) {
         DIR* d = ::opendir(dir.c_str());
         if (!d) return;
-        const auto meta = metaForTicoSystem(sysSlug);
-        std::string sysLabel = meta.displayName ? meta.displayName : sysSlug;
-        std::string modNro = findTicoModuleForSystem(sysSlug);
 
-        // Pre-index Tico asset folders ONCE per system (4 readdirs instead of 24 stat() calls per ROM!)
-        const std::string base = "sdmc:/tico/assets/";
-        const auto iconMap   = indexAssetDirByStem(base + "icons/" + sysSlug,       {".png", ".jpg", ".webp"});
-        const auto coverMap  = indexAssetDirByStem(base + "covers/" + sysSlug,      {".jpg", ".png", ".webp"});
-        const auto heroMap   = indexAssetDirByStem(base + "backgrounds/" + sysSlug, {".jpg", ".png", ".webp"});
-        const auto logoMap   = indexAssetDirByStem(base + "logos/" + sysSlug,       {".png", ".webp", ".jpg"});
+        struct DiscoveredRom {
+            std::string fullPath;
+            std::string stem;
+            std::string stemLow;
+        };
+        std::vector<DiscoveredRom> foundRoms;
 
-        auto tryAddRomFile = [&](const std::string& fullFilePath, const char* fileName) {
+        auto collectRomFile = [&](const std::string& fullFilePath, const char* fileName) {
             const char* dot = std::strrchr(fileName, '.');
             if (!dot || dot == fileName) return;
             std::string ext = toLowerStr(dot);
@@ -894,29 +1084,7 @@ void LibraryManager::scanTicoRoms(std::vector<std::unique_ptr<LibraryEntry>>& ou
             std::string dedupKey = sysSlug + ":" + stemLow;
             if (!seenSysStem.insert(dedupKey).second) return;
 
-            auto ent = std::make_unique<LibraryEntry>();
-            ent->kind = EntryKind::TicoRom;
-            ent->ticoSystem = sysSlug;
-            ent->key = "tico:" + sysSlug + ":" + stem;
-            ent->title = cleanRomStemTitle(stem);
-            ent->publisher = "Tico • " + sysLabel;
-            ent->version = sysSlug;
-            ent->platform = sysLabel;
-            ent->romPath = fullFilePath;
-            ent->nroPath = modNro;
-
-            if (auto it = iconMap.find(stemLow); it != iconMap.end())
-                ent->customIconPath = it->second;
-            else if (auto it2 = coverMap.find(stemLow); it2 != coverMap.end())
-                ent->customIconPath = it2->second;
-            if (auto it = coverMap.find(stemLow); it != coverMap.end())
-                ent->customCoverPath = it->second;
-            if (auto it = heroMap.find(stemLow); it != heroMap.end())
-                ent->customHeroPath = it->second;
-            if (auto it = logoMap.find(stemLow); it != logoMap.end())
-                ent->customLogoPath = it->second;
-
-            out.push_back(std::move(ent));
+            foundRoms.push_back(DiscoveredRom{fullFilePath, std::move(stem), std::move(stemLow)});
         };
 
         while (struct dirent* de = ::readdir(d)) {
@@ -935,15 +1103,52 @@ void LibraryManager::scanTicoRoms(std::vector<std::unique_ptr<LibraryEntry>>& ou
                     while (struct dirent* sde = ::readdir(sub)) {
                         if (stop.load()) break;
                         if (sde->d_name[0] == '\0' || sde->d_name[0] == '.' || sde->d_type == DT_DIR) continue;
-                        tryAddRomFile(fullPath + "/" + sde->d_name, sde->d_name);
+                        collectRomFile(fullPath + "/" + sde->d_name, sde->d_name);
                     }
                     ::closedir(sub);
                 }
                 continue;
             }
-            tryAddRomFile(fullPath, cname);
+            collectRomFile(fullPath, cname);
         }
         ::closedir(d);
+
+        // Skip walking the 4 Tico asset directories completely when no valid ROMs exist in this folder!
+        if (foundRoms.empty() || stop.load()) return;
+
+        const auto meta = metaForTicoSystem(sysSlug);
+        const std::string sysLabel = meta.displayName ? meta.displayName : sysSlug;
+        const std::string modNro = !preResolvedModNro.empty()
+                                       ? preResolvedModNro
+                                       : resolveTicoModuleWithCache(sysSlug, moduleJsonMap,
+                                                                    resolvedModuleCache, fallbackTicoNro);
+        const auto& assets = getAssetMaps(sysSlug);
+
+        for (auto& rom : foundRoms) {
+            auto ent = std::make_unique<LibraryEntry>();
+            ent->kind = EntryKind::TicoRom;
+            ent->ticoSystem = sysSlug;
+            ent->key = "tico:" + sysSlug + ":" + rom.stem;
+            ent->title = cleanRomStemTitle(rom.stem);
+            ent->publisher = "Tico • " + sysLabel;
+            ent->version = sysSlug;
+            ent->platform = sysLabel;
+            ent->romPath = std::move(rom.fullPath);
+            ent->nroPath = modNro;
+
+            if (auto it = assets.icons.find(rom.stemLow); it != assets.icons.end())
+                ent->customIconPath = it->second;
+            else if (auto it2 = assets.covers.find(rom.stemLow); it2 != assets.covers.end())
+                ent->customIconPath = it2->second;
+            if (auto it = assets.covers.find(rom.stemLow); it != assets.covers.end())
+                ent->customCoverPath = it->second;
+            if (auto it = assets.heroes.find(rom.stemLow); it != assets.heroes.end())
+                ent->customHeroPath = it->second;
+            if (auto it = assets.logos.find(rom.stemLow); it != assets.logos.end())
+                ent->customLogoPath = it->second;
+
+            out.push_back(std::move(ent));
+        }
     };
 
     if (DIR* root = ::opendir("sdmc:/tico/roms")) {
@@ -958,7 +1163,7 @@ void LibraryManager::scanTicoRoms(std::vector<std::unique_ptr<LibraryEntry>>& ou
                 isDir = (::stat(subPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
             }
             if (!isDir) continue;
-            scanDir(subPath, toLowerStr(cname));
+            scanDir(subPath, toLowerStr(cname), {});
         }
         ::closedir(root);
     }
@@ -976,8 +1181,12 @@ void LibraryManager::scanTicoRoms(std::vector<std::unique_ptr<LibraryEntry>>& ou
             }
             if (!isDir) continue;
             const std::string slug = toLowerStr(cname);
-            if (metaForTicoSystem(slug).displayName && !findTicoModuleForSystem(slug).empty()) {
-                scanDir(subPath, slug);
+            if (metaForTicoSystem(slug).displayName) {
+                const std::string modNro = resolveTicoModuleWithCache(
+                    slug, moduleJsonMap, resolvedModuleCache, fallbackTicoNro);
+                if (!modNro.empty()) {
+                    scanDir(subPath, slug, modNro);
+                }
             }
         }
         ::closedir(romsRoot);
@@ -1021,7 +1230,23 @@ void LibraryManager::rebuildFolders() {
 }
 
 void LibraryManager::startScan(const Config& cfg) {
-    if (m_scanning.exchange(true)) return;
+    bool alreadyScanning = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_rescanIncludeHomebrew = cfg.showHomebrewFolder;
+        if (m_scanning.load(std::memory_order_acquire)) {
+            m_rescanPending = true;
+            alreadyScanning = true;
+        } else {
+            m_scanning.store(true, std::memory_order_release);
+            m_rescanPending = false;
+        }
+    }
+    if (alreadyScanning) {
+        m_scanCv.notify_all();
+        return;
+    }
+
     m_stop.store(false);
     m_stage1Ready.store(false);
     m_stage2Ready.store(false);
@@ -1033,11 +1258,38 @@ void LibraryManager::startScan(const Config& cfg) {
 
     if (m_scanThread.joinable()) m_scanThread.join();
     const bool incHb = cfg.showHomebrewFolder;
-    m_scanThread = std::thread([this, incHb]() {
-        try {
-            scanWorker(incHb);
-        } catch (...) {
-            m_ready.store(true);
+    const bool initialBootScan = !m_ready.load(std::memory_order_acquire);
+    m_scanThread = std::thread([this, incHb, initialBootScan]() {
+        struct ScanFinishGuard {
+            LibraryManager* self;
+            bool released = false;
+            ~ScanFinishGuard() {
+                if (!released) {
+                    std::lock_guard<std::mutex> lk(self->m_mutex);
+                    self->m_rescanPending = false;
+                    self->m_scanning.store(false, std::memory_order_release);
+                }
+            }
+        } guard{this};
+
+        bool wantHb = incHb;
+        bool deferStage2 = initialBootScan;
+        while (!m_stop.load()) {
+            try {
+                scanWorker(wantHb, deferStage2);
+            } catch (...) {
+                m_ready.store(true);
+            }
+            std::lock_guard<std::mutex> lk(m_mutex);
+            if (m_stop.load() || !m_rescanPending) {
+                m_rescanPending = false;
+                m_scanning.store(false, std::memory_order_release);
+                guard.released = true;
+                break;
+            }
+            m_rescanPending = false;
+            wantHb = m_rescanIncludeHomebrew;
+            deferStage2 = false;
         }
     });
 
@@ -1048,7 +1300,14 @@ void LibraryManager::startScan(const Config& cfg) {
 
 void LibraryManager::requestStop() {
     m_stop.store(true);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+    }
+    m_scanCv.notify_all();
     m_iconCv.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(m_softInfoMutex);
+    }
     m_softInfoCv.notify_all();
 }
 
@@ -1059,10 +1318,19 @@ void LibraryManager::shutdown() {
     if (m_softInfoThread.joinable()) m_softInfoThread.join();
     if (m_moveThread.joinable()) m_moveThread.join();
     {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_iconClearJobs.clear();
+        m_pendingCustomIconClears.clear();
+        m_iconJobs.clear();
+        m_iconReady.clear();
+        m_rescanPending = false;
+    }
+    {
         std::lock_guard<std::mutex> lk(m_softInfoMutex);
         m_softInfoJobs.clear();
         m_softInfoCache.clear();
         m_softInfoInFlight.clear();
+        m_softInfoKeyGen.clear();
     }
     m_items.clear();
     m_folders.clear();
@@ -1086,7 +1354,7 @@ void LibraryManager::rebuildIndices() {
     }
 }
 
-void LibraryManager::scanWorker(bool includeHomebrew) {
+void LibraryManager::scanWorker(bool includeHomebrew, bool deferStage2) {
     moveToWorkerCores();
     const uint64_t tStart = armGetSystemTick();
     auto elapsedMs = [](uint64_t t0) -> unsigned long {
@@ -1138,9 +1406,13 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
     const unsigned long msStage1A = elapsedMs(tStart);
 
     // STAGE 1A-EXTRAS: Instant Homebrew & Tico ROMs publish from extras_cache.bin (< 5 ms!)
+    // Only publish ahead of Stage 1B when Stage 1A already had Switch titles, preventing
+    // premature ~16-ROM-only display if applist.bin was missing/corrupt.
     std::vector<CachedExtraRecord> cachedExtras;
     loadExtrasCache(cachedExtras);
-    if (!cachedExtras.empty() && !m_stop.load()) {
+    bool publishedCachedExtras = false;
+    auto publishCachedExtrasNow = [&]() {
+        if (publishedCachedExtras || cachedExtras.empty() || m_stop.load()) return;
         std::vector<std::unique_ptr<LibraryEntry>> instantExtras;
         instantExtras.reserve(cachedExtras.size());
         for (const auto& r : cachedExtras) {
@@ -1152,7 +1424,11 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
             std::lock_guard<std::mutex> lk(m_mutex);
             m_pendingExtraItems = std::move(instantExtras);
             m_stage2Ready.store(true);
+            publishedCachedExtras = true;
         }
+    };
+    if (!catalogRows.empty()) {
+        publishCachedExtrasNow();
     }
     const unsigned long msExtrasCache = elapsedMs(tStart);
 
@@ -1170,6 +1446,7 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
     // ═══════════════════════════════════════════════════════════════════════
     struct RecOrder { uint64_t tid; uint64_t lastUpdated; };
     std::vector<RecOrder> ordered;
+    bool nsFailed = false;
     {
         constexpr s32 kChunk = 32;
         NsApplicationRecord records[kChunk]{};
@@ -1177,7 +1454,11 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
         while (!m_stop.load() && offset < 1024) {
             s32 count = 0;
             Result rc = nsListApplicationRecord(records, kChunk, offset, &count);
-            if (R_FAILED(rc) || count <= 0) break;
+            if (R_FAILED(rc)) {
+                nsFailed = true;
+                break;
+            }
+            if (count <= 0) break;
             for (s32 i = 0; i < count; ++i) {
                 if (records[i].application_id != 0)
                     ordered.push_back({records[i].application_id, records[i].last_updated});
@@ -1188,10 +1469,18 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
     }
     const unsigned long msRecords = elapsedMs(tStart);
 
-    // If nsListApplicationRecord returned nothing (cold-boot race), fall back to applist.bin directly
-    if (ordered.empty() && !catalogRows.empty()) {
-        ordered.reserve(catalogRows.size());
-        for (const auto& r : catalogRows) ordered.push_back({r.titleId, 0});
+    // If nsListApplicationRecord failed mid-stream or returned nothing, merge/fall back
+    // to applist.bin so the Switch catalog is NEVER truncated to a partial prefix!
+    if ((nsFailed || ordered.empty()) && !catalogRows.empty()) {
+        std::unordered_set<uint64_t> seenTids;
+        seenTids.reserve(ordered.size() * 2 + catalogRows.size() + 1);
+        for (const auto& rec : ordered) seenTids.insert(rec.tid);
+        ordered.reserve(ordered.size() + catalogRows.size());
+        for (const auto& r : catalogRows) {
+            if (seenTids.insert(r.titleId).second) {
+                ordered.push_back({r.titleId, 0});
+            }
+        }
     }
 
     std::unique_ptr<NsApplicationControlData> lazyControlBuf;
@@ -1235,6 +1524,7 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
             switchu::control_cache::Meta meta{};
             if (switchu::control_cache::readMeta(tid, meta)) {
                 ++controlMetaHits;
+                ent->metadataEnriched = true;
                 if (!hasRealName && meta.name[0] != '\0') {
                     std::string nm = cleanSingleLineStr(meta.name, sizeof(meta.name));
                     if (!nm.empty()) {
@@ -1251,7 +1541,8 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
                     if (!au.empty()) ent->publisher = std::move(au);
                 }
                 if (meta.display_version[0] != '\0') {
-                    ent->version = meta.display_version;
+                    std::string dv = cleanSingleLineStr(meta.display_version, sizeof(meta.display_version));
+                    if (!dv.empty()) ent->version = std::move(dv);
                 }
             }
         }
@@ -1266,6 +1557,7 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
                 lazyControlBuf.get(), sizeof(NsApplicationControlData), &actualSize);
             ++nsControlFallbacks;
             if (R_SUCCEEDED(crc) && actualSize >= sizeof(NacpStruct)) {
+                ent->metadataEnriched = true;
                 switchu::control_cache::normalizeNacpTitles(lazyControlBuf->nacp);
                 NacpLanguageEntry* lang = nullptr;
                 if (R_SUCCEEDED(nacpGetLanguageEntry(&lazyControlBuf->nacp, &lang)) && lang) {
@@ -1285,8 +1577,12 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
                         }
                     }
                 }
-                if (lazyControlBuf->nacp.display_version[0] != '\0')
-                    ent->version = lazyControlBuf->nacp.display_version;
+                if (lazyControlBuf->nacp.display_version[0] != '\0') {
+                    std::string dv = cleanSingleLineStr(
+                        lazyControlBuf->nacp.display_version,
+                        sizeof(lazyControlBuf->nacp.display_version));
+                    if (!dv.empty()) ent->version = std::move(dv);
+                }
                 const size_t iconSize = actualSize - sizeof(NacpStruct);
                 if (iconSize > 32 && iconSize <= sizeof(lazyControlBuf->icon)) {
                     ent->rawIcon.assign(lazyControlBuf->icon, lazyControlBuf->icon + iconSize);
@@ -1302,12 +1598,25 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
 
     const size_t swCount = switchFound.size();
     // PUBLISH STAGE 1 IMMEDIATELY — Switch games show up on frame 1–3!
-    if (!m_stop.load()) {
+    // Never overwrite a healthy existing Switch catalog with 0 items if ns failed completely.
+    if (!m_stop.load() && !(nsFailed && swCount == 0 && m_ready.load(std::memory_order_acquire))) {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_pendingSwitchItems = std::move(switchFound);
         m_stage1Ready.store(true);
     }
+    if (!publishedCachedExtras) {
+        publishCachedExtrasNow();
+    }
     const unsigned long msStage1 = elapsedMs(tStart);
+
+    // Defer Stage 2 NRO/Tico SD walk briefly (~2s) on initial boot so first-screen icons
+    // and the focused hero have uncontested access to __nx_fs_num_sessions = 1.
+    if (deferStage2 && swCount > 0 && !m_stop.load()) {
+        std::unique_lock<std::mutex> lk(m_mutex);
+        m_scanCv.wait_for(lk, std::chrono::milliseconds(2000), [this]() {
+            return m_stop.load() || m_rescanPending;
+        });
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // STAGE 2: Fast Non-Blocking Incremental Homebrew (.nro) + Tico Retro ROMs
@@ -1491,110 +1800,203 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
     (void)msRecords; (void)msStage1; (void)swCount; (void)controlMetaHits; (void)nsControlFallbacks;
     (void)msNro; (void)nroCount; (void)nroCacheHits; (void)msTico; (void)ticoCount;
 #endif
-    m_scanning.store(false);
 }
 
 void LibraryManager::iconWorkerLoop() {
     moveToWorkerCores();
     std::unique_ptr<NsApplicationControlData> lazyIconBuf;
     while (!m_stop.load()) {
-        try {
         IconJob job;
-        {
-            std::unique_lock<std::mutex> lk(m_mutex);
-            m_iconCv.wait(lk, [this]() { return m_stop.load() || !m_iconJobs.empty(); });
-            if (m_stop.load()) break;
-            job = std::move(m_iconJobs.front());
-            m_iconJobs.pop_front();
-        }
-
-        img::DecodedImage decoded;
-        bool fromIconCache = false;
-        uint64_t srcSig = 0;
-        const uint64_t cacheId = (job.titleId != 0) ? job.titleId : extraIconCacheId(job.key);
-
-        // Resolve Artwork Studio custom Tile Cover overrides FIRST (works for Switch,
-        // Homebrew .nro, and Tico ROMs!), then fall back to SwitchU/CardsNX/control_cache!
-        std::string resolvedPath = findCustomArtIconByKey(job.key);
-        if (resolvedPath.empty()) {
-            resolvedPath = job.filePath;
-        }
-        if (resolvedPath.empty() && job.titleId != 0) {
-            resolvedPath = findSwitchCustomIcon(job.titleId);
-        }
-
-        const std::string& sigPath = !resolvedPath.empty() ? resolvedPath : job.nroPath;
-        if (!sigPath.empty()) {
-            struct stat st{};
-            if (::stat(sigPath.c_str(), &st) == 0 && st.st_size > 0) {
-                srcSig = makeIconSourceSig(sigPath, static_cast<uint64_t>(st.st_size),
-                                           static_cast<int64_t>(st.st_mtime));
+        IconClearJob clearJob;
+        bool hasClearJob = false;
+        bool hasJob = false;
+        try {
+            {
+                std::unique_lock<std::mutex> lk(m_mutex);
+                m_iconCv.wait(lk, [this]() {
+                    return m_stop.load() ||
+                           !m_iconClearJobs.empty() ||
+                           (!m_iconJobs.empty() && m_iconReady.size() < kMaxIconReady);
+                });
+                if (m_stop.load()) break;
+                if (!m_iconClearJobs.empty()) {
+                    clearJob = std::move(m_iconClearJobs.front());
+                    m_iconClearJobs.pop_front();
+                    hasClearJob = true;
+                } else if (!m_iconJobs.empty() && m_iconReady.size() < kMaxIconReady) {
+                    job = std::move(m_iconJobs.front());
+                    m_iconJobs.pop_front();
+                    hasJob = true;
+                }
             }
-        }
 
-        if (srcSig != 0) {
-            fromIconCache = tryLoadIconRawCache(cacheId, srcSig, decoded);
-        } else if (job.titleId != 0 && job.rawBytes.empty()) {
-            // Only fall back to unvalidated .raw cache when no source file exists on SD yet
-            fromIconCache = tryLoadIconRawCache(cacheId, 0, decoded);
-        }
+            if (hasClearJob) {
+                bool removedAny = false;
+                std::error_code ec;
+                auto clearDir = [&](const std::string& dir) {
+                    for (const char* ext : {".img", ".png", ".jpg", ".jpeg", ".webp"}) {
+                        if (fs::remove(dir + "/icon" + ext, ec)) removedAny = true;
+                        ec.clear();
+                    }
+                };
+                std::string skey;
+                if (!clearJob.key.empty()) {
+                    skey = sanitizeArtKeyLib(clearJob.key);
+                    clearDir(std::string(Config::kCustomArtDir) + "/" + skey);
+                    clearDir(std::string(Config::kSgdbCacheDir) + "/" + skey);
+                    const std::string legacy = legacySanitizeArtKeyLib(clearJob.key);
+                    if (!legacy.empty() && legacy != skey) {
+                        clearDir(std::string(Config::kCustomArtDir) + "/" + legacy);
+                        clearDir(std::string(Config::kSgdbCacheDir) + "/" + legacy);
+                    }
+                }
+                if (clearJob.titleId != 0) {
+                    char tidHex[20]{};
+                    std::snprintf(tidHex, sizeof(tidHex), "%016lX", static_cast<unsigned long>(clearJob.titleId));
+                    if (skey != tidHex) {
+                        clearDir(std::string(Config::kCustomArtDir) + "/" + tidHex);
+                        clearDir(std::string(Config::kSgdbCacheDir) + "/" + tidHex);
+                    }
+                }
+                const uint64_t cacheId = (clearJob.titleId != 0)
+                                             ? clearJob.titleId
+                                             : (!clearJob.key.empty() ? extraIconCacheId(clearJob.key) : 0ULL);
+                if (cacheId != 0) {
+                    fs::remove(iconRawCachePath(cacheId), ec);
+                    ec.clear();
+                }
+                if (removedAny && !m_stop.load()) {
+                    switchu::commitSdCard("art_studio_icon_reset");
+                }
+                {
+                    std::lock_guard<std::mutex> lk(m_mutex);
+                    bool moreForKey = false;
+                    for (const auto& q : m_iconClearJobs) {
+                        if (q.key == clearJob.key) { moreForKey = true; break; }
+                    }
+                    if (!moreForKey) {
+                        m_pendingCustomIconClears.erase(clearJob.key);
+                    }
+                }
+                continue;
+            }
 
-        if (!decoded.valid() && !resolvedPath.empty()) {
-            decoded = img::decodeFile(resolvedPath, 160);
-        }
-        if (!decoded.valid() && !job.rawBytes.empty()) {
-            decoded = img::decodeMemory(job.rawBytes.data(), job.rawBytes.size(), 160);
-            if (decoded.valid() && srcSig == 0) {
-                srcSig = makeIconSourceSig("raw:" + job.key, static_cast<uint64_t>(job.rawBytes.size()), 0);
+            if (!hasJob) continue;
+
+            img::DecodedImage decoded;
+            bool fromIconCache = false;
+            uint64_t srcSig = 0;
+            const uint64_t cacheId = (job.titleId != 0) ? job.titleId : extraIconCacheId(job.key);
+
+            if (job.purgeRawCache && cacheId != 0) {
+                std::error_code ec;
+                fs::remove(iconRawCachePath(cacheId), ec);
             }
-        }
-        // Lazy on-demand .nro embedded icon extraction (only reads visible .nros!)
-        if (!decoded.valid() && !job.nroPath.empty() && !m_stop.load()) {
-            std::vector<uint8_t> nroIcon;
-            if (readNroIconBytes(job.nroPath, nroIcon)) {
-                decoded = img::decodeMemory(nroIcon.data(), nroIcon.size(), 160);
+
+            // Resolve Artwork Studio custom Tile Cover overrides FIRST (works for Switch,
+            // Homebrew .nro, and Tico ROMs!), then fall back to SwitchU/CardsNX/control_cache!
+            struct stat resolvedSt{};
+            bool hasResolvedSt = false;
+            std::string checkedCaDir;
+            std::string resolvedPath = findCustomArtIconByKeyStat(job.key, resolvedSt, &checkedCaDir);
+            if (!resolvedPath.empty()) {
+                hasResolvedSt = true;
+            } else if (!job.filePath.empty()) {
+                resolvedPath = job.filePath;
+            } else if (job.titleId != 0) {
+                resolvedPath = findSwitchCustomIconStat(job.titleId, checkedCaDir, resolvedSt);
+                if (!resolvedPath.empty()) hasResolvedSt = true;
             }
-        }
-        // Lazy single-title fallback if neither SGDB nor control_cache had the icon yet
-        if (!decoded.valid() && job.titleId != 0 && !m_stop.load()) {
-            if (!lazyIconBuf) lazyIconBuf = std::make_unique<NsApplicationControlData>();
-            std::memset(lazyIconBuf.get(), 0, sizeof(NsApplicationControlData));
-            u64 actualSize = 0;
-            Result crc = nsGetApplicationControlData(
-                NsApplicationControlSource_Storage, job.titleId,
-                lazyIconBuf.get(), sizeof(NsApplicationControlData), &actualSize);
-            if (R_SUCCEEDED(crc) && actualSize > sizeof(NacpStruct) + 32) {
-                const size_t iconSize = actualSize - sizeof(NacpStruct);
-                if (iconSize <= sizeof(lazyIconBuf->icon)) {
-                    decoded = img::decodeMemory(lazyIconBuf->icon, iconSize, 160);
-                    switchu::control_cache::writeIcon(job.titleId, lazyIconBuf->icon, iconSize);
-                    const std::string ccIcon = switchu::control_cache::iconPath(job.titleId);
-                    struct stat st{};
-                    if (::stat(ccIcon.c_str(), &st) == 0 && st.st_size > 0) {
-                        srcSig = makeIconSourceSig(ccIcon, static_cast<uint64_t>(st.st_size),
-                                                   static_cast<int64_t>(st.st_mtime));
-                    } else {
-                        srcSig = makeIconSourceSig(ccIcon, static_cast<uint64_t>(iconSize), 0);
+
+            const std::string& sigPath = !resolvedPath.empty() ? resolvedPath : job.nroPath;
+            if (hasResolvedSt && resolvedSt.st_size > 0) {
+                srcSig = makeIconSourceSig(resolvedPath, static_cast<uint64_t>(resolvedSt.st_size),
+                                           static_cast<int64_t>(resolvedSt.st_mtime));
+            } else if (!sigPath.empty()) {
+                struct stat st{};
+                if (::stat(sigPath.c_str(), &st) == 0 && st.st_size > 0) {
+                    srcSig = makeIconSourceSig(sigPath, static_cast<uint64_t>(st.st_size),
+                                               static_cast<int64_t>(st.st_mtime));
+                }
+            }
+
+            if (!job.purgeRawCache) {
+                if (srcSig != 0) {
+                    fromIconCache = tryLoadIconRawCache(cacheId, srcSig, decoded);
+                } else if (job.titleId != 0 && job.rawBytes.empty()) {
+                    // Only fall back to unvalidated .raw cache when no source file exists on SD yet
+                    fromIconCache = tryLoadIconRawCache(cacheId, 0, decoded);
+                }
+            }
+
+            if (!decoded.valid() && !resolvedPath.empty()) {
+                decoded = img::decodeFile(resolvedPath, 160);
+            }
+            if (!decoded.valid() && !job.rawBytes.empty()) {
+                decoded = img::decodeMemory(job.rawBytes.data(), job.rawBytes.size(), 160);
+                if (decoded.valid() && srcSig == 0) {
+                    srcSig = makeIconSourceSig("raw:" + job.key, static_cast<uint64_t>(job.rawBytes.size()), 0);
+                }
+            }
+            // Lazy on-demand .nro embedded icon extraction (only reads visible .nros!)
+            if (!decoded.valid() && !job.nroPath.empty() && !m_stop.load()) {
+                std::vector<uint8_t> nroIcon;
+                if (readNroIconBytes(job.nroPath, nroIcon)) {
+                    decoded = img::decodeMemory(nroIcon.data(), nroIcon.size(), 160);
+                }
+            }
+            // Lazy single-title fallback if neither SGDB nor control_cache had the icon yet
+            if (!decoded.valid() && job.titleId != 0 && !m_stop.load()) {
+                if (!lazyIconBuf) lazyIconBuf = std::make_unique<NsApplicationControlData>();
+                std::memset(lazyIconBuf.get(), 0, sizeof(NsApplicationControlData));
+                u64 actualSize = 0;
+                Result crc = nsGetApplicationControlData(
+                    NsApplicationControlSource_Storage, job.titleId,
+                    lazyIconBuf.get(), sizeof(NsApplicationControlData), &actualSize);
+                if (R_SUCCEEDED(crc) && actualSize > sizeof(NacpStruct) + 32) {
+                    const size_t iconSize = actualSize - sizeof(NacpStruct);
+                    if (iconSize <= sizeof(lazyIconBuf->icon)) {
+                        decoded = img::decodeMemory(lazyIconBuf->icon, iconSize, 160);
+                        switchu::control_cache::writeIcon(job.titleId, lazyIconBuf->icon, iconSize);
+                        const std::string ccIcon = switchu::control_cache::iconPath(job.titleId);
+                        struct stat st{};
+                        if (::stat(ccIcon.c_str(), &st) == 0 && st.st_size > 0) {
+                            srcSig = makeIconSourceSig(ccIcon, static_cast<uint64_t>(st.st_size),
+                                                       static_cast<int64_t>(st.st_mtime));
+                        } else {
+                            srcSig = makeIconSourceSig(ccIcon, static_cast<uint64_t>(iconSize), 0);
+                        }
                     }
                 }
             }
-        }
-        if (decoded.valid()) {
-            const bool shouldSaveCache = (!fromIconCache && cacheId != 0 && srcSig != 0);
-            img::DecodedImage toSave;
-            if (shouldSaveCache) toSave = decoded;
-            {
+            if (decoded.valid()) {
+                const bool shouldSaveCache = (!fromIconCache && cacheId != 0 && srcSig != 0);
+                img::DecodedImage toSave;
+                if (shouldSaveCache) toSave = decoded;
+                {
+                    std::lock_guard<std::mutex> lk(m_mutex);
+                    m_iconReady.push_back(IconReady{job.key, job.gen, true, false, std::move(decoded)});
+                }
+                if (shouldSaveCache && !m_stop.load()) {
+                    saveIconRawCache(cacheId, srcSig, toSave);
+                }
+            } else if (!m_stop.load()) {
+                // Explicit failure result so UI clears iconRequested and tiles never stay permanently blank!
                 std::lock_guard<std::mutex> lk(m_mutex);
-                m_iconReady.push_back({job.key, std::move(decoded)});
+                m_iconReady.push_back(IconReady{job.key, job.gen, false, false, {}});
             }
-            if (shouldSaveCache && !m_stop.load()) {
-                saveIconRawCache(cacheId, srcSig, toSave);
-            }
-        }
         } catch (const std::bad_alloc&) {
             lazyIconBuf.reset();
+            if (hasJob && !m_stop.load()) {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_iconReady.push_back(IconReady{job.key, job.gen, false, true, {}});
+            }
             svcSleepThread(50'000'000ULL);
         } catch (...) {
+            if (hasJob && !m_stop.load()) {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_iconReady.push_back(IconReady{job.key, job.gen, false, true, {}});
+            }
             svcSleepThread(20'000'000ULL);
         }
     }
@@ -1603,7 +2005,8 @@ void LibraryManager::iconWorkerLoop() {
 bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIconUploads) {
     bool listChanged = false;
 
-    // Stage 1: Instant Switch Titles arrival (or seamless in-place update on AppRecordsChanged)
+    // Stage 1: Instant Switch Titles arrival & delta-merge by TitleID
+    // Preserves 100% of already-loaded iconTex for unchanged Switch & non-Switch items with ZERO gpu.waitIdle()!
     if (m_stage1Ready.exchange(false)) {
         std::vector<std::unique_ptr<LibraryEntry>> incoming;
         {
@@ -1611,116 +2014,75 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
             incoming = std::move(m_pendingSwitchItems);
         }
 
-        // Smart in-place merge/reorder when existing items have the EXACT same Switch TID set!
-        // Preserves 100% of already-loaded iconTex & non-Switch items with ZERO GPU pool reset!
-        bool sameSwitchSet = !m_items.empty();
-        if (sameSwitchSet) {
-            std::unordered_map<uint64_t, std::unique_ptr<LibraryEntry>> oldSwitchByTid;
-            std::vector<std::unique_ptr<LibraryEntry>> oldNonSwitch;
-            size_t curSwitchCount = 0;
-            for (const auto& e : m_items) {
-                if (e && e->kind == EntryKind::SwitchTitle) ++curSwitchCount;
-            }
-            if (curSwitchCount != incoming.size()) {
-                sameSwitchSet = false;
+        std::unordered_map<uint64_t, std::unique_ptr<LibraryEntry>> oldSwitchByTid;
+        std::vector<uint64_t> oldSwitchOrder;
+        std::vector<std::unique_ptr<LibraryEntry>> oldNonSwitch;
+        oldSwitchByTid.reserve(m_items.size() * 2 + 1);
+        oldSwitchOrder.reserve(m_items.size());
+        for (auto& e : m_items) {
+            if (!e) continue;
+            if (e->kind == EntryKind::SwitchTitle) {
+                oldSwitchOrder.push_back(e->titleId);
+                oldSwitchByTid[e->titleId] = std::move(e);
             } else {
-                std::unordered_set<uint64_t> curTids;
-                curTids.reserve(curSwitchCount * 2 + 1);
-                for (const auto& e : m_items) {
-                    if (e && e->kind == EntryKind::SwitchTitle) curTids.insert(e->titleId);
-                }
-                std::unordered_set<uint64_t> seenInc;
-                seenInc.reserve(incoming.size() * 2 + 1);
-                if (curTids.size() != curSwitchCount) {
-                    sameSwitchSet = false;
-                } else {
-                    for (const auto& inc : incoming) {
-                        if (!inc || curTids.find(inc->titleId) == curTids.end() || !seenInc.insert(inc->titleId).second) {
-                            sameSwitchSet = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (sameSwitchSet) {
-                bool orderChanged = false;
-                size_t swIdx = 0;
-                for (const auto& e : m_items) {
-                    if (e && e->kind == EntryKind::SwitchTitle) {
-                        if (e->titleId != incoming[swIdx]->titleId) { orderChanged = true; break; }
-                        ++swIdx;
-                    }
-                }
-                oldSwitchByTid.reserve(incoming.size() * 2 + 1);
-                for (auto& e : m_items) {
-                    if (!e) continue;
-                    if (e->kind == EntryKind::SwitchTitle)
-                        oldSwitchByTid[e->titleId] = std::move(e);
-                    else
-                        oldNonSwitch.push_back(std::move(e));
-                }
-                std::vector<std::unique_ptr<LibraryEntry>> reordered;
-                reordered.reserve(incoming.size() + oldNonSwitch.size());
-                for (auto& inc : incoming) {
-                    auto it = oldSwitchByTid.find(inc->titleId);
-                    if (it == oldSwitchByTid.end() || !it->second) continue;
-                    auto kept = std::move(it->second);
-                    if (kept->title != inc->title && !isHexTidString(inc->title, inc->titleId)) {
-                        kept->title = inc->title;
-                        listChanged = true;
-                    }
-                    if (kept->englishTitle.empty() && !inc->englishTitle.empty())
-                        kept->englishTitle = inc->englishTitle;
-                    if (kept->customCoverPath.empty() && !inc->customCoverPath.empty())
-                        kept->customCoverPath = inc->customCoverPath;
-                    if (kept->publisher == "Nintendo Switch" && inc->publisher != "Nintendo Switch")
-                        kept->publisher = inc->publisher;
-                    if (kept->version == "1.0.0" && inc->version != "1.0.0")
-                        kept->version = inc->version;
-                    if (kept->lastUpdated != inc->lastUpdated)
-                        kept->lastUpdated = inc->lastUpdated;
-                    if (kept->viewFlags != inc->viewFlags) {
-                        applyViewFlagsToEntry(*kept, inc->viewFlags);
-                        listChanged = true;
-                    }
-                    reordered.push_back(std::move(kept));
-                }
-                for (auto& nonSw : oldNonSwitch) reordered.push_back(std::move(nonSw));
-                m_items = std::move(reordered);
-                rebuildIndices();
-                if (orderChanged) {
-                    rebuildFolders();
-                    listChanged = true;
-                }
+                oldNonSwitch.push_back(std::move(e));
             }
         }
 
-        if (!sameSwitchSet) {
-            std::vector<std::unique_ptr<LibraryEntry>> preservedNonSwitch;
-            {
-                std::lock_guard<std::mutex> lk(m_mutex);
-                m_iconJobs.clear();
-                m_iconReady.clear();
+        bool setOrOrderChanged = (oldSwitchOrder.size() != incoming.size());
+        std::vector<std::unique_ptr<LibraryEntry>> merged;
+        merged.reserve(incoming.size() + oldNonSwitch.size());
+        size_t idx = 0;
+        for (auto& inc : incoming) {
+            if (!inc) continue;
+            if (!setOrOrderChanged && (idx >= oldSwitchOrder.size() || oldSwitchOrder[idx] != inc->titleId)) {
+                setOrOrderChanged = true;
             }
-            if (!m_items.empty()) {
-                gpu.waitIdle();
-                for (auto& e : m_items) {
-                    if (e && e->kind != EntryKind::SwitchTitle) {
-                        e->iconTex.reset();
-                        e->iconRequested = false;
-                        e->iconFailed = false;
-                        preservedNonSwitch.push_back(std::move(e));
-                    }
+            ++idx;
+
+            auto it = oldSwitchByTid.find(inc->titleId);
+            if (it != oldSwitchByTid.end() && it->second) {
+                auto kept = std::move(it->second);
+                oldSwitchByTid.erase(it);
+                if (kept->title != inc->title && !isHexTidString(inc->title, inc->titleId)) {
+                    kept->title = inc->title;
+                    listChanged = true;
                 }
-                m_items.clear();
+                if (kept->englishTitle.empty() && !inc->englishTitle.empty())
+                    kept->englishTitle = inc->englishTitle;
+                if (kept->customCoverPath.empty() && !inc->customCoverPath.empty())
+                    kept->customCoverPath = inc->customCoverPath;
+                if (kept->publisher == "Nintendo Switch" && inc->publisher != "Nintendo Switch")
+                    kept->publisher = inc->publisher;
+                if (!inc->version.empty() && inc->version != "1.0.0" && kept->version != inc->version)
+                    kept->version = inc->version;
+                if (inc->metadataEnriched)
+                    kept->metadataEnriched = true;
+                if (kept->lastUpdated != inc->lastUpdated)
+                    kept->lastUpdated = inc->lastUpdated;
+                if (kept->viewFlags != inc->viewFlags) {
+                    applyViewFlagsToEntry(*kept, inc->viewFlags);
+                    listChanged = true;
+                }
+                merged.push_back(std::move(kept));
+            } else {
+                setOrOrderChanged = true;
+                merged.push_back(std::move(inc));
             }
-            m_items = std::move(incoming);
-            for (auto& nonSw : preservedNonSwitch) m_items.push_back(std::move(nonSw));
-            rebuildIndices();
+        }
+        if (!oldSwitchByTid.empty()) {
+            setOrOrderChanged = true; // Removed titles' textures retire cleanly via Texture::~Texture()
+        }
+        for (auto& nonSw : oldNonSwitch) merged.push_back(std::move(nonSw));
+
+        const bool wasReady = m_ready.load(std::memory_order_acquire);
+        m_items = std::move(merged);
+        rebuildIndices();
+        if (setOrOrderChanged || !wasReady) {
             rebuildFolders();
-            m_ready.store(true);
             listChanged = true;
         }
+        m_ready.store(true, std::memory_order_release);
     }
 
     // Stage 2: Smart delta sync of Homebrew (.nro) + Tico ROMs (preserves existing GPU icons, adds new, removes deleted!)
@@ -1774,9 +2136,12 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
                     kept->customLogoPath = inc->customLogoPath;
                     kept->customCoverPath = inc->customCoverPath;
                     if (iconSrcChanged) {
+                        ++kept->iconGen;
                         kept->iconTex.reset();
                         kept->iconRequested = false;
                         kept->iconFailed = false;
+                        kept->iconRetryCount = 0;
+                        kept->iconNextRetryTick = 0;
                     }
                     changed = true;
                 }
@@ -1791,100 +2156,158 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
         m_items = std::move(keptSwitch);
         for (auto& ex : mergedExtras) m_items.push_back(std::move(ex));
         rebuildIndices();
-        if (changed || !m_ready.load()) {
+        // NEVER set m_ready = true here — Stage 1 owns m_ready so Switch titles always publish first!
+        if (changed) {
             rebuildFolders();
-            m_ready.store(true);
             listChanged = true;
         }
     }
 
     std::vector<IconReady> batch;
     batch.reserve(static_cast<size_t>(std::max(1, maxIconUploads)));
+    bool notifyWorker = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
+        const bool wasBackpressured = (m_iconReady.size() >= kMaxIconReady);
         while (static_cast<int>(batch.size()) < maxIconUploads && !m_iconReady.empty()) {
             batch.push_back(std::move(m_iconReady.front()));
             m_iconReady.pop_front();
         }
+        if (wasBackpressured && m_iconReady.size() < kMaxIconReady && !m_iconJobs.empty()) {
+            notifyWorker = true;
+        }
     }
+    if (notifyWorker) {
+        m_iconCv.notify_one();
+    }
+
     if (!batch.empty()) {
-        // Evictable LRU icon VRAM pool (right-sized for heap budget so icons never
-        // crowd out heroes, fonts, or CPU worker decodes). Evict BEFORE beginning the upload batch!
-        const uint64_t gpuBudget = gpu.imageMemoryBudget();
-        const size_t kMaxLiveIconTextures = (gpuBudget >= 50ull * 1024ull * 1024ull) ? 96u
-                                          : (gpuBudget >= 36ull * 1024ull * 1024ull) ? 64u
-                                                                                     : 48u;
-        constexpr size_t kMinProtectedVisibleIcons = 32;
-
-        std::unordered_set<std::string> incomingKeys;
-        incomingKeys.reserve(batch.size() * 2 + 1);
-        size_t incomingNew = 0;
-        for (const auto& ready : batch) {
-            incomingKeys.insert(ready.key);
-            auto it = m_byKey.find(ready.key);
-            if (it != m_byKey.end() && it->second && !it->second->iconTex) {
-                ++incomingNew;
-            }
-        }
-
-        std::vector<LibraryEntry*> liveIcons;
-        liveIcons.reserve(kMaxLiveIconTextures + 16);
-        for (auto& e : m_items) {
-            if (e && e->iconTex && incomingKeys.find(e->key) == incomingKeys.end()) {
-                liveIcons.push_back(e.get());
-            }
-        }
-
-        size_t needEvict = 0;
-        if (liveIcons.size() + incomingNew > kMaxLiveIconTextures) {
-            needEvict = (liveIcons.size() + incomingNew) - kMaxLiveIconTextures;
-        }
-#ifdef NXUI_BACKEND_DEKO3D
-        const uint64_t availBytes = gpu.imageMemoryAvailableEffective();
-        if (availBytes < 4u * 1024u * 1024u && liveIcons.size() > kMinProtectedVisibleIcons) {
-            needEvict = std::max<size_t>(needEvict, std::min<size_t>(8, liveIcons.size() - kMinProtectedVisibleIcons));
-        }
-#endif
-        if (needEvict > 0 && liveIcons.size() > kMinProtectedVisibleIcons) {
-            needEvict = std::min(needEvict, liveIcons.size() - kMinProtectedVisibleIcons);
-            std::nth_element(liveIcons.begin(),
-                             liveIcons.begin() + static_cast<std::ptrdiff_t>(needEvict),
-                             liveIcons.end(),
-                             [](const LibraryEntry* a, const LibraryEntry* b) {
-                                 return a->iconLastUsed < b->iconLastUsed;
-                             });
-            // Texture::~Texture() now defers GPU memory + descriptor retirement
-            // by 4 frames — no synchronous gpu.waitIdle() stall during scrolling!
-            for (size_t i = 0; i < needEvict; ++i) {
-                liveIcons[i]->iconTex.reset();
-                liveIcons[i]->iconRequested = false;
-                liveIcons[i]->iconFailed = false;
-            }
-        }
-
-        gpu.beginTextureUploadBatch();
+        // Handle failed/stale icon results first before touching GPU upload batch
+        std::vector<IconReady> validUploads;
+        validUploads.reserve(batch.size());
+        const uint64_t nowTick = armGetSystemTick();
         for (auto& ready : batch) {
             auto it = m_byKey.find(ready.key);
             if (it == m_byKey.end() || !it->second) continue;
             auto* ent = it->second;
-            auto tex = std::make_unique<nxui::Texture>();
-            if (tex->loadFromPixels(gpu, ren, ready.img.rgba.data(), ready.img.width, ready.img.height)) {
-                ent->iconTex = std::move(tex);
-                ent->iconLastUsed = ++m_iconLruCounter;
-                ent->iconFailed = false;
-            } else {
-                // Allow retry later if VRAM pressure clears; only mark permanently failed if VRAM was plentiful
+            if (ready.gen != ent->iconGen) continue; // Stale decode superseded by reload/reset!
+
+            if (!ready.ok || !ready.img.valid()) {
                 ent->iconRequested = false;
-#ifdef NXUI_BACKEND_DEKO3D
-                ent->iconFailed = (gpu.imageMemoryAvailable() >= 1024u * 1024u);
-#else
-                ent->iconFailed = true;
-#endif
+                if (ready.retryable) {
+                    // Transient OOM / exception: never permanently blank the tile; retry after backoff!
+                    ent->iconFailed = false;
+                    ent->iconNextRetryTick = nowTick + armNsToTicks(1'000'000'000ULL);
+                } else if (ent->iconRetryCount < 1 && ent->kind == EntryKind::SwitchTitle) {
+                    // Allow 1 transient retry for Switch titles (e.g., concurrent control_cache write)
+                    ++ent->iconRetryCount;
+                    ent->iconFailed = false;
+                    ent->iconNextRetryTick = nowTick + armNsToTicks(400'000'000ULL);
+                } else {
+                    ent->iconFailed = true;
+                }
+                continue;
             }
-            ent->rawIcon.clear();
-            ent->rawIcon.shrink_to_fit();
+            validUploads.push_back(std::move(ready));
         }
-        gpu.endTextureUploadBatch();
+
+        if (!validUploads.empty()) {
+            // Evictable LRU icon VRAM pool (right-sized for heap budget so icons never
+            // crowd out heroes, fonts, or CPU worker decodes). Evict BEFORE beginning the upload batch!
+            const uint64_t gpuBudget = gpu.imageMemoryBudget();
+            const size_t kMaxLiveIconTextures = (gpuBudget >= 50ull * 1024ull * 1024ull) ? 96u
+                                              : (gpuBudget >= 36ull * 1024ull * 1024ull) ? 64u
+                                                                                         : 48u;
+            constexpr size_t kMinProtectedVisibleIcons = 32;
+
+            std::unordered_set<std::string> incomingKeys;
+            incomingKeys.reserve(validUploads.size() * 2 + 1);
+            size_t incomingNew = 0;
+            for (const auto& ready : validUploads) {
+                incomingKeys.insert(ready.key);
+                auto it = m_byKey.find(ready.key);
+                if (it != m_byKey.end() && it->second && !it->second->iconTex) {
+                    ++incomingNew;
+                }
+            }
+
+            std::vector<LibraryEntry*> liveIcons;
+            liveIcons.reserve(kMaxLiveIconTextures + 16);
+            for (auto& e : m_items) {
+                if (e && e->iconTex && incomingKeys.find(e->key) == incomingKeys.end()) {
+                    liveIcons.push_back(e.get());
+                }
+            }
+
+            size_t needEvict = 0;
+            if (liveIcons.size() + incomingNew > kMaxLiveIconTextures) {
+                needEvict = (liveIcons.size() + incomingNew) - kMaxLiveIconTextures;
+            }
+#ifdef NXUI_BACKEND_DEKO3D
+            const uint64_t availBytes = gpu.imageMemoryAvailableEffective();
+            if (availBytes < 4u * 1024u * 1024u && liveIcons.size() > kMinProtectedVisibleIcons) {
+                needEvict = std::max<size_t>(needEvict, std::min<size_t>(8, liveIcons.size() - kMinProtectedVisibleIcons));
+            }
+#endif
+            if (needEvict > 0 && liveIcons.size() > kMinProtectedVisibleIcons) {
+                needEvict = std::min(needEvict, liveIcons.size() - kMinProtectedVisibleIcons);
+                std::nth_element(liveIcons.begin(),
+                                 liveIcons.begin() + static_cast<std::ptrdiff_t>(needEvict),
+                                 liveIcons.end(),
+                                 [](const LibraryEntry* a, const LibraryEntry* b) {
+                                     return a->iconLastUsed < b->iconLastUsed;
+                                 });
+                // Texture::~Texture() defers GPU memory + descriptor retirement by 4 frames.
+                for (size_t i = 0; i < needEvict; ++i) {
+                    liveIcons[i]->iconTex.reset();
+                    liveIcons[i]->iconRequested = false;
+                    liveIcons[i]->iconFailed = false;
+                }
+            }
+
+            struct IconUploadBatchGuard {
+                nxui::GpuDevice& g;
+                explicit IconUploadBatchGuard(nxui::GpuDevice& dev) : g(dev) {
+#ifdef NXUI_BACKEND_DEKO3D
+                    g.beginTextureUploadBatch();
+#endif
+                }
+                ~IconUploadBatchGuard() {
+#ifdef NXUI_BACKEND_DEKO3D
+                    g.endTextureUploadBatch();
+#endif
+                }
+            } uploadBatchGuard(gpu);
+
+            for (auto& ready : validUploads) {
+                auto it = m_byKey.find(ready.key);
+                if (it == m_byKey.end() || !it->second) continue;
+                auto* ent = it->second;
+                if (ready.gen != ent->iconGen) continue;
+                auto tex = std::make_unique<nxui::Texture>();
+                if (tex->loadFromPixels(gpu, ren, ready.img.rgba.data(), ready.img.width, ready.img.height)) {
+                    ent->iconTex = std::move(tex);
+                    ent->iconLastUsed = ++m_iconLruCounter;
+                    ent->iconFailed = false;
+                    ent->iconRetryCount = 0;
+                    ent->iconNextRetryTick = 0;
+                } else {
+                    // Allow retry later if VRAM pressure clears; only mark permanently failed if VRAM was plentiful
+                    ent->iconRequested = false;
+#ifdef NXUI_BACKEND_DEKO3D
+                    const bool vramPlentiful = (gpu.imageMemoryAvailableEffective() >= 1024u * 1024u);
+                    ent->iconFailed = vramPlentiful;
+                    if (!vramPlentiful) {
+                        ent->iconNextRetryTick = nowTick + armNsToTicks(500'000'000ULL);
+                    }
+#else
+                    ent->iconFailed = true;
+#endif
+                }
+                ent->rawIcon.clear();
+                ent->rawIcon.shrink_to_fit();
+            }
+        }
     }
 
     return listChanged;
@@ -1897,24 +2320,53 @@ void LibraryManager::requestIcon(LibraryEntry& entry) {
     entry.iconLastUsed = ++m_iconLruCounter;
     if (entry.iconTex || entry.iconRequested || entry.iconFailed)
         return;
+    if (entry.iconNextRetryTick != 0 && armGetSystemTick() < entry.iconNextRetryTick)
+        return;
+    requestIconInternal(entry, /*purgeRawCache=*/false);
+}
+
+void LibraryManager::requestIconInternal(LibraryEntry& entry, bool purgeRawCache) {
+    if (entry.kind == EntryKind::Folder)
+        return;
     entry.iconRequested = true;
-    const bool canLazySwitchIcon = (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0);
-    const bool canLazyNroIcon    = (entry.kind == EntryKind::HomebrewNro && !entry.nroPath.empty());
-    if (entry.customIconPath.empty() && entry.rawIcon.empty() && !canLazySwitchIcon && !canLazyNroIcon) {
-        const std::string customArt = findCustomArtIconByKey(entry.key);
-        if (customArt.empty()) {
-            entry.iconFailed = true;
-            return;
-        }
-        entry.customIconPath = customArt;
-    }
-    // C3 FIX: Move rawIcon bytes into IconJob instead of copying (~20 MiB RAM saved)!
+    const bool canLazyNroIcon = (entry.kind == EntryKind::HomebrewNro && !entry.nroPath.empty());
+    // Move rawIcon bytes into IconJob instead of copying (~20 MiB RAM saved)!
     std::vector<uint8_t> movedRaw = std::move(entry.rawIcon);
     entry.rawIcon.shrink_to_fit();
+
+    std::vector<std::string> evictedKeys;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_iconJobs.push_back({entry.key, entry.titleId, entry.customIconPath,
-                              canLazyNroIcon ? entry.nroPath : std::string{}, std::move(movedRaw)});
+        // Deduplicate any existing queued job for this key and promote to front (LIFO)
+        for (auto it = m_iconJobs.begin(); it != m_iconJobs.end(); ) {
+            if (it->key == entry.key) {
+                if (it->purgeRawCache) purgeRawCache = true;
+                it = m_iconJobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (m_iconJobs.size() >= kMaxIconJobs) {
+            evictedKeys.push_back(std::move(m_iconJobs.back().key));
+            m_iconJobs.pop_back();
+        }
+        m_iconJobs.push_front(IconJob{
+            entry.key,
+            entry.titleId,
+            entry.customIconPath,
+            canLazyNroIcon ? entry.nroPath : std::string{},
+            std::move(movedRaw),
+            entry.iconGen,
+            purgeRawCache
+        });
+    }
+    for (const auto& ek : evictedKeys) {
+        if (auto dit = m_byKey.find(ek); dit != m_byKey.end() && dit->second) {
+            dit->second->iconRequested = false;
+        }
+    }
+    if (!m_iconThread.joinable() && !m_stop.load()) {
+        m_iconThread = std::thread(&LibraryManager::iconWorkerLoop, this);
     }
     m_iconCv.notify_one();
 }
@@ -1923,34 +2375,55 @@ void LibraryManager::reloadIconForKey(const std::string& key) {
     auto it = m_byKey.find(key);
     if (it == m_byKey.end() || !it->second) return;
     auto* entry = it->second;
-    const uint64_t cacheId = (entry->titleId != 0) ? entry->titleId : extraIconCacheId(entry->key);
-    if (cacheId != 0) {
-        std::error_code ec;
-        fs::remove(iconRawCachePath(cacheId), ec);
-    }
-    const std::string overrideIcon = findCustomArtIconByKey(entry->key);
-    if (!overrideIcon.empty()) {
-        entry->customIconPath = overrideIcon;
-    } else if (entry->kind != EntryKind::TicoRom) {
-        entry->customIconPath.clear();
-    }
+    ++entry->iconGen;
+    // NEVER overwrite entry->customIconPath (e.g. Tico's built-in asset path) with a custom override:
+    // iconWorkerLoop() already resolves custom_art/<skey>/icon.* ahead of entry->customIconPath!
     entry->iconTex.reset();
     entry->iconRequested = false;
     entry->iconFailed = false;
-    requestIcon(*entry);
+    entry->iconRetryCount = 0;
+    entry->iconNextRetryTick = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        // Cancel any unstarted clear job for this key so a newly applied Tile Cover isn't deleted
+        for (auto cit = m_iconClearJobs.begin(); cit != m_iconClearJobs.end(); ) {
+            if (cit->key == key) cit = m_iconClearJobs.erase(cit);
+            else ++cit;
+        }
+        m_pendingCustomIconClears.erase(key);
+        for (auto rit = m_iconReady.begin(); rit != m_iconReady.end(); ) {
+            if (rit->key == key) rit = m_iconReady.erase(rit);
+            else ++rit;
+        }
+    }
+    requestIconInternal(*entry, /*purgeRawCache=*/true);
 }
 
 bool LibraryManager::hasCustomIconForKey(const std::string& key, uint64_t titleId) const {
-    if (!findCustomArtIconByKey(key).empty()) return true;
+    if (!key.empty()) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (m_pendingCustomIconClears.count(key) > 0) return false;
+    }
+    struct stat st{};
+    std::string checkedPrimaryDir;
+    if (!findCustomArtIconByKeyStat(key, st, &checkedPrimaryDir).empty()) return true;
     if (titleId != 0) {
         char tidHex[20]{};
         std::snprintf(tidHex, sizeof(tidHex), "%016lX", static_cast<unsigned long>(titleId));
         const std::string caDir = std::string(Config::kCustomArtDir) + "/" + tidHex;
         const std::string cnDir = std::string(Config::kSgdbCacheDir) + "/" + tidHex;
-        if (!firstExisting({
-                caDir + "/icon.img", caDir + "/icon.png", caDir + "/icon.jpg",
-                caDir + "/icon.jpeg", caDir + "/icon.webp", cnDir + "/icon.img",
-            }).empty()) {
+        std::vector<std::string> cands;
+        cands.reserve(6);
+        if (caDir != checkedPrimaryDir) {
+            cands.push_back(caDir + "/icon.img");
+            cands.push_back(caDir + "/icon.png");
+            cands.push_back(caDir + "/icon.jpg");
+            cands.push_back(caDir + "/icon.jpeg");
+            cands.push_back(caDir + "/icon.webp");
+        }
+        cands.push_back(cnDir + "/icon.img");
+        if (!firstExisting(cands).empty()) {
             return true;
         }
     }
@@ -1958,29 +2431,45 @@ bool LibraryManager::hasCustomIconForKey(const std::string& key, uint64_t titleI
 }
 
 bool LibraryManager::clearCustomIconForKey(const std::string& key, uint64_t titleId) {
-    bool removedAny = false;
-    std::error_code ec;
-    auto clearDir = [&](const std::string& dir) {
-        for (const char* ext : {".img", ".png", ".jpg", ".jpeg", ".webp"}) {
-            if (fs::remove(dir + "/icon" + ext, ec)) removedAny = true;
-            ec.clear();
+    if (key.empty() && titleId == 0) return false;
+    LibraryEntry* entry = nullptr;
+    if (auto it = m_byKey.find(key); it != m_byKey.end()) {
+        entry = it->second;
+    }
+    if (entry) {
+        ++entry->iconGen;
+        entry->iconTex.reset();
+        entry->iconRequested = false;
+        entry->iconFailed = false;
+        entry->iconRetryCount = 0;
+        entry->iconNextRetryTick = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!key.empty()) {
+            m_pendingCustomIconClears.insert(key);
+            for (auto rit = m_iconReady.begin(); rit != m_iconReady.end(); ) {
+                if (rit->key == key) rit = m_iconReady.erase(rit);
+                else ++rit;
+            }
+            for (auto jit = m_iconJobs.begin(); jit != m_iconJobs.end(); ) {
+                if (jit->key == key) jit = m_iconJobs.erase(jit);
+                else ++jit;
+            }
         }
-    };
-    if (!key.empty()) {
-        clearDir(std::string(Config::kCustomArtDir) + "/" + sanitizeArtKeyLib(key));
-        clearDir(std::string(Config::kSgdbCacheDir) + "/" + sanitizeArtKeyLib(key));
+        m_iconClearJobs.push_back(IconClearJob{key, titleId});
     }
-    if (titleId != 0) {
-        char tidHex[20]{};
-        std::snprintf(tidHex, sizeof(tidHex), "%016lX", static_cast<unsigned long>(titleId));
-        clearDir(std::string(Config::kCustomArtDir) + "/" + tidHex);
-        clearDir(std::string(Config::kSgdbCacheDir) + "/" + tidHex);
+    if (!m_iconThread.joinable() && !m_stop.load()) {
+        m_iconThread = std::thread(&LibraryManager::iconWorkerLoop, this);
     }
-    if (removedAny) {
-        switchu::commitSdCard("art_studio_icon_reset");
+    if (entry) {
+        // Queued behind m_iconClearJobs (which iconWorkerLoop drains first) so deletion + commitSdCard
+        // complete off the UI thread BEFORE the original icon is decoded!
+        requestIconInternal(*entry, /*purgeRawCache=*/true);
+    } else {
+        m_iconCv.notify_one();
     }
-    reloadIconForKey(key);
-    return removedAny;
+    return true;
 }
 
 void LibraryManager::enrichEntryMetadata(const std::string& key) {
@@ -1988,7 +2477,8 @@ void LibraryManager::enrichEntryMetadata(const std::string& key) {
     if (it == m_byKey.end() || !it->second) return;
     auto* e = it->second;
     if (e->kind != EntryKind::SwitchTitle || e->titleId == 0) return;
-    if (e->publisher != "Nintendo Switch" && e->version != "1.0.0" && !e->englishTitle.empty()) return;
+    if (e->metadataEnriched) return;
+    e->metadataEnriched = true;
 
     switchu::control_cache::Meta meta{};
     if (switchu::control_cache::readMeta(e->titleId, meta)) {
@@ -1997,7 +2487,8 @@ void LibraryManager::enrichEntryMetadata(const std::string& key) {
             if (!au.empty()) e->publisher = std::move(au);
         }
         if (meta.display_version[0] != '\0') {
-            e->version = meta.display_version;
+            std::string dv = cleanSingleLineStr(meta.display_version, sizeof(meta.display_version));
+            if (!dv.empty()) e->version = std::move(dv);
         }
         if (e->englishTitle.empty() && meta.english_name[0] != '\0') {
             std::string en = cleanSingleLineStr(meta.english_name, sizeof(meta.english_name));
@@ -2057,12 +2548,19 @@ std::string LibraryManager::displayTitle(const LibraryEntry& e, const Config& cf
 }
 
 void LibraryManager::rebuildCustomFolders(const Config& cfg) {
-    m_customFolders.clear();
     static constexpr uint32_t kPaletteTop[5] = {0x38D4F8FFu, 0xFF7FA8FFu, 0xA884FFFFu, 0xFFC247FFu, 0x4BE088FFu};
     static constexpr uint32_t kPaletteBot[5] = {0x1E9CE0FFu, 0xDF5282FFu, 0x7A54E2FFu, 0xEB8F22FFu, 0x22B862FFu};
-    for (size_t i = 0; i < cfg.customFolders.size(); ++i) {
+    const size_t wantCount = cfg.customFolders.size();
+    if (m_customFolders.size() > wantCount) {
+        m_customFolders.resize(wantCount);
+    }
+    while (m_customFolders.size() < wantCount) {
+        m_customFolders.push_back(std::make_unique<LibraryEntry>());
+    }
+    for (size_t i = 0; i < wantCount; ++i) {
         const auto& cf = cfg.customFolders[i];
-        auto f = std::make_unique<LibraryEntry>();
+        auto& f = m_customFolders[i];
+        if (!f) f = std::make_unique<LibraryEntry>();
         f->kind = EntryKind::Folder;
         f->folderId = "custom:" + std::to_string(i);
         f->key = "fld:" + f->folderId;
@@ -2076,7 +2574,6 @@ void LibraryManager::rebuildCustomFolders(const Config& cfg) {
             if (m_byKey.find(k) != m_byKey.end()) ++cnt;
         }
         f->folderItemCount = cnt;
-        m_customFolders.push_back(std::move(f));
     }
 }
 
@@ -2099,7 +2596,22 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
                                                      const std::string& searchFilter,
                                                      const std::unordered_map<uint64_t, uint64_t>* playSecByTid) {
     std::vector<LibraryEntry*> out;
-    rebuildCustomFolders(cfg);
+    // Only refresh custom folder LibraryEntry objects when building root HOME view so
+    // non-root calls (e.g., Pick for Me or folder sub-views) NEVER invalidate m_visible pointers!
+    if (folderId.empty() && searchFilter.empty()) {
+        rebuildCustomFolders(cfg);
+    }
+
+    auto sortAlphabeticalStable = [&](std::vector<LibraryEntry*>& vec) {
+        std::unordered_map<const LibraryEntry*, std::string> sortKeys;
+        sortKeys.reserve(vec.size() * 2 + 1);
+        for (const auto* e : vec) {
+            sortKeys.emplace(e, toLowerStr(displayTitle(*e, cfg)));
+        }
+        std::stable_sort(vec.begin(), vec.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
+            return sortKeys[a] < sortKeys[b];
+        });
+    };
 
     // Instant Search mode (Tier A): search across ALL non-folder entries!
     if (!searchFilter.empty()) {
@@ -2116,29 +2628,38 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
                 out.push_back(e.get());
             }
         }
-        std::stable_sort(out.begin(), out.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
-            return toLowerStr(displayTitle(*a, cfg)) < toLowerStr(displayTitle(*b, cfg));
-        });
+        sortAlphabeticalStable(out);
         return out;
     }
 
     // Refresh folder counts accurately (excluding forwarder-duplicated .nros in Ports & Retro!)
     for (auto& f : m_folders) {
         int cnt = 0;
-        for (const auto& e : m_items) {
-            if (cfg.isHidden(e->key)) continue;
-            if (f->folderId == "fav") {
-                if (e->titleId != 0 && cfg.isFavorite(e->titleId)) ++cnt;
-            } else if (f->folderId == "switch") {
-                if (e->kind == EntryKind::SwitchTitle) ++cnt;
-            } else if (f->folderId == "retro") {
-                if (e->kind == EntryKind::SwitchTitle && isRetroOrPort(*e)) ++cnt;
-                else if (e->kind == EntryKind::HomebrewNro && !e->hasForwarder && isRetroOrPort(*e)) ++cnt;
-            } else if (f->folderId == "hb") {
-                if (e->kind == EntryKind::HomebrewNro) ++cnt;
-            } else if (f->folderId.rfind("tico:", 0) == 0) {
-                std::string sys = f->folderId.substr(5);
-                if (e->kind == EntryKind::TicoRom && e->ticoSystem == sys) ++cnt;
+        if (f->folderId == "fav") {
+            for (const auto& e : m_items) {
+                if (!cfg.isHidden(e->key) && e->titleId != 0 && cfg.isFavorite(e->titleId)) ++cnt;
+            }
+        } else if (f->folderId == "switch") {
+            for (const auto& e : m_items) {
+                if (!cfg.isHidden(e->key) && e->kind == EntryKind::SwitchTitle) ++cnt;
+            }
+        } else if (f->folderId == "retro") {
+            for (const auto& e : m_items) {
+                if (cfg.isHidden(e->key)) continue;
+                if ((e->kind == EntryKind::SwitchTitle ||
+                     (e->kind == EntryKind::HomebrewNro && !e->hasForwarder)) &&
+                    isRetroOrPort(*e)) {
+                    ++cnt;
+                }
+            }
+        } else if (f->folderId == "hb") {
+            for (const auto& e : m_items) {
+                if (!cfg.isHidden(e->key) && e->kind == EntryKind::HomebrewNro) ++cnt;
+            }
+        } else if (f->folderId.rfind("tico:", 0) == 0) {
+            const std::string sys = f->folderId.substr(5);
+            for (const auto& e : m_items) {
+                if (!cfg.isHidden(e->key) && e->kind == EntryKind::TicoRom && e->ticoSystem == sys) ++cnt;
             }
         }
         f->folderItemCount = cnt;
@@ -2197,6 +2718,8 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
             }
         }
     } else {
+        const bool isTicoFolder = (folderId.rfind("tico:", 0) == 0);
+        const std::string ticoSys = isTicoFolder ? folderId.substr(5) : std::string{};
         for (auto& e : m_items) {
             if (cfg.isHidden(e->key)) continue;
             bool match = false;
@@ -2205,13 +2728,13 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
             } else if (folderId == "switch") {
                 match = (e->kind == EntryKind::SwitchTitle);
             } else if (folderId == "retro") {
-                if (e->kind == EntryKind::SwitchTitle && isRetroOrPort(*e)) match = true;
-                else if (e->kind == EntryKind::HomebrewNro && !e->hasForwarder && isRetroOrPort(*e)) match = true;
+                match = ((e->kind == EntryKind::SwitchTitle ||
+                          (e->kind == EntryKind::HomebrewNro && !e->hasForwarder)) &&
+                         isRetroOrPort(*e));
             } else if (folderId == "hb") {
                 match = (e->kind == EntryKind::HomebrewNro);
-            } else if (folderId.rfind("tico:", 0) == 0) {
-                std::string sys = folderId.substr(5);
-                match = (e->kind == EntryKind::TicoRom && e->ticoSystem == sys);
+            } else if (isTicoFolder) {
+                match = (e->kind == EntryKind::TicoRom && e->ticoSystem == ticoSys);
             }
             if (match) gamesOut.push_back(e.get());
         }
@@ -2273,10 +2796,13 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
 
     // Apply Sort Mode to game entries (folders placed per cfg.folderPlacement: Start / End / Hidden)
     if (cfg.sortMode == SortMode::Alphabetical) {
-        std::stable_sort(gamesOut.begin(), gamesOut.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
-            return toLowerStr(displayTitle(*a, cfg)) < toLowerStr(displayTitle(*b, cfg));
-        });
+        sortAlphabeticalStable(gamesOut);
     } else if (cfg.sortMode == SortMode::MostPlayed && playSecByTid) {
+        std::unordered_map<const LibraryEntry*, std::string> sortKeys;
+        sortKeys.reserve(gamesOut.size() * 2 + 1);
+        for (const auto* e : gamesOut) {
+            sortKeys.emplace(e, toLowerStr(displayTitle(*e, cfg)));
+        }
         auto getSec = [&](const LibraryEntry* e) -> uint64_t {
             if (e->titleId == 0) return 0;
             auto it = playSecByTid->find(e->titleId);
@@ -2285,7 +2811,7 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
         std::stable_sort(gamesOut.begin(), gamesOut.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
             uint64_t sa = getSec(a), sb = getSec(b);
             if (sa != sb) return sa > sb;
-            return toLowerStr(displayTitle(*a, cfg)) < toLowerStr(displayTitle(*b, cfg));
+            return sortKeys[a] < sortKeys[b];
         });
     } else if (cfg.sortMode == SortMode::FavoritesFirst) {
         std::stable_sort(gamesOut.begin(), gamesOut.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
@@ -2369,6 +2895,28 @@ std::string LibraryManager::formatBytes(uint64_t bytes) {
     return buf;
 }
 
+namespace {
+
+bool resolveActiveAccountUid(AccountUid& outUid, const AccountUid* specificUid = nullptr) {
+    if (specificUid && accountUidIsValid(specificUid)) {
+        outUid = *specificUid;
+        return true;
+    }
+    if (R_SUCCEEDED(accountGetPreselectedUser(&outUid)) && accountUidIsValid(&outUid)) {
+        return true;
+    }
+    if (R_SUCCEEDED(accountGetLastOpenedUser(&outUid)) && accountUidIsValid(&outUid)) {
+        return true;
+    }
+    s32 got = 0;
+    if (R_SUCCEEDED(accountListAllUsers(&outUid, 1, &got)) && got > 0 && accountUidIsValid(&outUid)) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 SoftwareStorageInfo LibraryManager::querySoftwareInfo(const LibraryEntry& entry) {
     SoftwareStorageInfo out;
     if (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0) {
@@ -2402,13 +2950,18 @@ SoftwareStorageInfo LibraryManager::querySoftwareInfo(const LibraryEntry& entry)
             }
             out.sizeBytes = bestSize;
         }
-        // 3. Check if save data exists for this Title ID
+        // 3. Check if save data exists for this Title ID (scoped to active user to match deleteSaveData!)
         FsSaveDataInfoReader reader{};
         FsSaveDataFilter filter{};
         filter.filter_by_application_id = true;
         filter.filter_by_save_data_type = true;
         filter.attr.application_id = entry.titleId;
         filter.attr.save_data_type = FsSaveDataType_Account;
+        AccountUid activeUid{};
+        if (resolveActiveAccountUid(activeUid)) {
+            filter.filter_by_user_id = true;
+            filter.attr.uid = activeUid;
+        }
         if (R_SUCCEEDED(fsOpenSaveDataInfoReaderWithFilter(&reader, FsSaveDataSpaceId_User, &filter))) {
             FsSaveDataInfo info{};
             s64 got = 0;
@@ -2437,35 +2990,55 @@ void LibraryManager::softInfoWorkerLoop() {
     moveToWorkerCores();
     while (!m_stop.load()) {
         try {
-        SoftInfoJob job;
-        {
-            std::unique_lock<std::mutex> lk(m_softInfoMutex);
-            m_softInfoCv.wait(lk, [this]() { return m_stop.load() || !m_softInfoJobs.empty(); });
-            if (m_stop.load()) break;
-            job = std::move(m_softInfoJobs.front());
-            m_softInfoJobs.pop_front();
-        }
-
-        LibraryEntry tmp;
-        tmp.key = job.key;
-        tmp.kind = job.kind;
-        tmp.titleId = job.titleId;
-        tmp.nroPath = job.nroPath;
-        tmp.romPath = job.romPath;
-        tmp.isGameCard = job.isGameCard;
-
-        SoftwareStorageInfo info = querySoftwareInfo(tmp);
-
-        {
-            std::lock_guard<std::mutex> lk(m_softInfoMutex);
-            m_softInfoInFlight.erase(job.key);
-            if (!m_stop.load()) {
-                if (m_softInfoCache.size() >= 256) {
-                    m_softInfoCache.erase(m_softInfoCache.begin());
-                }
-                m_softInfoCache[job.key] = std::move(info);
+            SoftInfoJob job;
+            {
+                std::unique_lock<std::mutex> lk(m_softInfoMutex);
+                m_softInfoCv.wait(lk, [this]() { return m_stop.load() || !m_softInfoJobs.empty(); });
+                if (m_stop.load()) break;
+                job = std::move(m_softInfoJobs.front());
+                m_softInfoJobs.pop_front();
             }
-        }
+
+            // Guarantee m_softInfoInFlight is ALWAYS cleared even if querySoftwareInfo() throws!
+            struct InFlightGuard {
+                LibraryManager* self;
+                std::string key;
+                bool active = true;
+                ~InFlightGuard() {
+                    if (active && !key.empty()) {
+                        std::lock_guard<std::mutex> lk(self->m_softInfoMutex);
+                        self->m_softInfoInFlight.erase(key);
+                    }
+                }
+            } inFlightGuard{this, job.key, true};
+
+            LibraryEntry tmp;
+            tmp.key = job.key;
+            tmp.kind = job.kind;
+            tmp.titleId = job.titleId;
+            tmp.nroPath = job.nroPath;
+            tmp.romPath = job.romPath;
+            tmp.isGameCard = job.isGameCard;
+
+            SoftwareStorageInfo info = querySoftwareInfo(tmp);
+
+            {
+                std::lock_guard<std::mutex> lk(m_softInfoMutex);
+                m_softInfoInFlight.erase(job.key);
+                inFlightGuard.active = false;
+                const uint64_t curKeyGen = [&]() -> uint64_t {
+                    auto it = m_softInfoKeyGen.find(job.key);
+                    return (it != m_softInfoKeyGen.end()) ? it->second : 0ULL;
+                }();
+                if (!m_stop.load() &&
+                    job.clearGen == m_softInfoClearGen &&
+                    job.keyGen == curKeyGen) {
+                    if (m_softInfoCache.size() >= 256) {
+                        m_softInfoCache.erase(m_softInfoCache.begin());
+                    }
+                    m_softInfoCache[job.key] = std::move(info);
+                }
+            }
         } catch (...) {
             svcSleepThread(50'000'000ULL);
         }
@@ -2487,6 +3060,10 @@ void LibraryManager::requestSoftwareInfoAsync(const LibraryEntry& entry) {
         job.nroPath = entry.nroPath;
         job.romPath = entry.romPath;
         job.isGameCard = entry.isGameCard;
+        job.clearGen = m_softInfoClearGen;
+        if (auto it = m_softInfoKeyGen.find(entry.key); it != m_softInfoKeyGen.end()) {
+            job.keyGen = it->second;
+        }
         m_softInfoJobs.push_front(std::move(job));
         if (m_softInfoJobs.size() > 32) {
             m_softInfoInFlight.erase(m_softInfoJobs.back().key);
@@ -2512,11 +3089,13 @@ bool LibraryManager::pollSoftwareInfo(const std::string& key, SoftwareStorageInf
 void LibraryManager::invalidateSoftwareInfo(const std::string& key) {
     std::lock_guard<std::mutex> lk(m_softInfoMutex);
     if (key.empty()) {
+        ++m_softInfoClearGen;
         m_softInfoCache.clear();
         m_softInfoJobs.clear();
         m_softInfoInFlight.clear();
         return;
     }
+    ++m_softInfoKeyGen[key];
     m_softInfoCache.erase(key);
     m_softInfoInFlight.erase(key);
     for (auto it = m_softInfoJobs.begin(); it != m_softInfoJobs.end(); ) {
@@ -2591,19 +3170,7 @@ std::string LibraryManager::deleteSaveData(uint64_t titleId, const AccountUid* s
     if (titleId == 0) return "No Switch save data for this title.";
 
     AccountUid uid{};
-    bool hasUid = false;
-    if (specificUid && accountUidIsValid(specificUid)) {
-        uid = *specificUid;
-        hasUid = true;
-    } else if (R_SUCCEEDED(accountGetPreselectedUser(&uid)) && accountUidIsValid(&uid)) {
-        hasUid = true;
-    } else if (R_SUCCEEDED(accountGetLastOpenedUser(&uid)) && accountUidIsValid(&uid)) {
-        hasUid = true;
-    } else {
-        s32 got = 0;
-        if (R_SUCCEEDED(accountListAllUsers(&uid, 1, &got)) && got > 0 && accountUidIsValid(&uid))
-            hasUid = true;
-    }
+    const bool hasUid = resolveActiveAccountUid(uid, specificUid);
 
     // H7 FIX: NEVER delete all users' saves if we couldn't identify an active AccountUid!
     if (!hasUid) {

@@ -150,6 +150,7 @@ public:
     void forceRefresh(const std::string& key, uint64_t titleId, const std::string& gameTitle);
     void forceRefresh(const ArtRequest& req);
     void clearLocalCacheForKey(const std::string& key);
+    void clearLocalCacheSlot(const std::string& key, ArtAssetType type);
     void clearAllLocalCache();
 
     void startAutoLibraryCache(std::vector<ArtTarget> targets);
@@ -166,6 +167,7 @@ public:
     std::string gameSearchStatus() const;
     void setGameOverride(const std::string& key, int sgdbGameId, const std::string& gameName);
     void clearGameOverride(const std::string& key);
+    void reloadGameOverrides();
     int getGameOverrideId(const std::string& key) const;
     std::string getGameOverrideName(const std::string& key) const;
 
@@ -249,6 +251,7 @@ private:
         std::string heroSuCache;
         std::string logoSuCache;
         bool probed = false;
+        bool sidecarsProbed = false;
     };
 
     struct SaveJob {
@@ -334,9 +337,14 @@ private:
     void gameSearchWorkerLoop();
 
     void enqueueDiskSave(std::string cachePath, uint64_t sourceSize, const img::DecodedImage& im);
+    void enqueueDiskSaveWithBackpressure(std::string cachePath, uint64_t sourceSize,
+                                         img::DecodedImage&& im, const std::atomic<bool>* cancel);
+    void purgeSaveJobsForKey(const std::string& key, std::optional<ArtAssetType> slot = std::nullopt);
+    void requestDiagFlush(bool urgent = false) const;
     void enqueueBgDiskCache(const ArtRequest& req, bool wantHero, bool wantLogo);
     void performSafeCacheClearOnSaveThread();
     size_t effectiveRamNeighborCap() const;
+    bool ensureHeapHeadroom(size_t minFreeBytes);
 
     bool isHostBackedOff(const std::string& host) const;
     void recordHostError(const std::string& host) const;
@@ -344,11 +352,13 @@ private:
     void clearAllHostBackoffs() const;
 
     void loadOverrides();
-    void saveOverridesLocked() const;
+    void scheduleOverridesSave();
+    void writeOverridesSnapshot(const std::unordered_map<std::string, GameOverride>& snap) const;
     void loadNegativeCache();
     void saveNegativeCacheLocked() const;
     bool isNegCached(const std::string& key, ArtAssetType type) const;
     void markNegCached(const std::string& key, ArtAssetType type);
+    void clearNegCacheForSlot(const std::string& key, ArtAssetType type);
     void clearNegCacheForKey(const std::string& key);
     void clearAllNegCache();
 
@@ -356,6 +366,7 @@ private:
     bool restoreFromKept(const std::string& key, ArtAssetType type) const;
 
     ResolvedPaths resolveLocalPathsImpl(const ArtRequest& req, bool findSidecars) const;
+    ResolvedPaths resolveLocalPathsCached(const ArtRequest& req, bool findSidecars);
     ResolvedPaths resolveLocalPaths(const ArtRequest& req);
     bool hasLocalBoth(const ArtTarget& t) const;
     bool hasLocalAll(const ArtTarget& t) const;
@@ -373,7 +384,8 @@ private:
                          const std::string& apiKey,
                          const std::atomic<bool>* cancel = nullptr,
                          bool isSgdbApi = false,
-                         bool bypassBackoff = false) const;
+                         bool bypassBackoff = false,
+                         void* overrideCurl = nullptr) const;
     bool downloadBytes(const std::string& url, std::vector<uint8_t>& outBytes,
                        long& outStatus,
                        const std::atomic<bool>* cancel = nullptr,
@@ -390,16 +402,19 @@ private:
                                         const std::atomic<bool>* cancel, bool& outNetworkError,
                                         bool bypassBackoff = false,
                                         long* outLastHttp = nullptr,
-                                        int* outLastCurlRc = nullptr);
+                                        int* outLastCurlRc = nullptr,
+                                        void* overrideCurl = nullptr);
     std::vector<SgdbCandidate> querySgdbCandidatesForGame(int gameId, ArtAssetType type,
                                                           const std::string& apiKey, bool forPicker,
                                                           const std::atomic<bool>* cancel,
                                                           bool& outNetworkError,
                                                           bool bypassBackoff = false,
                                                           long* outLastHttp = nullptr,
-                                                          int* outLastCurlRc = nullptr) const;
+                                                          int* outLastCurlRc = nullptr,
+                                                          void* overrideCurl = nullptr) const;
     int resolveSteamAppId(const ArtRequest& req, const std::atomic<bool>* cancel,
-                          bool bypassBackoff = false, bool* outNetErr = nullptr);
+                          bool bypassBackoff = false, bool* outNetErr = nullptr,
+                          void* overrideCurl = nullptr);
     bool fetchSlotFromSgdb(const ArtRequest& req, const std::vector<int>& gameIds,
                            ArtAssetType type, const std::string& apiKey,
                            img::DecodedImage& outImg, bool decodeImage,
@@ -444,6 +459,8 @@ private:
                           uint64_t expectedGen) const;
 
     static std::string sanitizeKey(const std::string& key);
+    static std::string legacySanitizeKey(const std::string& key);
+    static std::string idCacheKey(const ArtRequest& req);
     static std::string cleanGameTitle(const std::string& title);
 
     std::string m_apiKey;
@@ -470,7 +487,6 @@ private:
     // Persistent single-worker Artwork Studio pipeline (Search, Apply & Preview Thumbs — HeliumNX design)
     std::thread m_candThread;
     std::condition_variable m_candCv;
-    std::atomic<bool> m_candCancel{false};
     std::atomic<bool> m_candLoading{false};
     std::atomic<bool> m_candApplying{false};
     std::atomic<uint64_t> m_candGen{0};
@@ -484,7 +500,8 @@ private:
     std::atomic<bool> m_thumbLoggedFirstDec{false};
     std::atomic<bool> m_thumbLoggedFirstOk{false};
     mutable std::mutex m_candMutex;
-    std::shared_ptr<std::atomic<bool>> m_candActiveCancel;
+    std::shared_ptr<std::atomic<bool>> m_candSearchCancel;
+    std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> m_candApplyCancels;
     std::deque<CandJob> m_candJobs;
     std::vector<SgdbCandidate> m_candidates;
     std::string m_candStatus;
@@ -530,11 +547,14 @@ private:
 
     // Low-priority async disk-cache writer & safe cache cleaner
     std::thread m_saveThread;
-    std::mutex m_saveMutex;
-    std::condition_variable m_saveCv;
+    mutable std::mutex m_saveMutex;
+    mutable std::condition_variable m_saveCv;
+    std::condition_variable m_saveSpaceCv;
     std::deque<SaveJob> m_saveJobs;
     size_t m_saveQueueBytes = 0;
     bool m_saveClearRequested = false;
+    bool m_overridesDirty = false;
+    mutable bool m_diagFlushRequested = false;
     std::atomic<bool> m_pendingPostClearReload{false};
 
     // Serialized single-worker persistent bulk-fetch & background neighbor disk-cacher
@@ -548,6 +568,7 @@ private:
     mutable std::mutex m_bulkMutex;
     uint64_t m_bulkBatchGen = 0;
     std::shared_ptr<std::atomic<bool>> m_bulkBatchCancel;
+    std::shared_ptr<std::atomic<bool>> m_bulkItemCancel;
     std::vector<ArtTarget> m_bulkTargets;
     BulkFetchStatus m_bulkStatus;
     std::shared_ptr<std::atomic<bool>> m_bgDiskCancel;
@@ -569,6 +590,7 @@ private:
     size_t m_autoCacheIdx = 0;
     int m_autoCacheRunDownloaded = 0;
     int m_autoCacheRunBaked = 0;
+    int64_t m_autoCacheNotBeforeMs = 0;
 
     // Lazy per-key stat() path cache
     mutable std::mutex m_pathMutex;
@@ -625,7 +647,6 @@ private:
     std::unordered_set<std::string> m_missingKeys;
     std::unordered_set<std::string> m_preloadSkipped;
     std::unordered_set<std::string> m_preloadAttempted;
-    std::unordered_set<std::string> m_apiTriedKeys;
     std::atomic<bool> m_preloadPaused{false};
     std::atomic<int>  m_preloadLoaded{0};
     std::atomic<int>  m_preloadTotal{0};

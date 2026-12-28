@@ -46,9 +46,10 @@ constexpr int      kCoverMaxH       = 450;
 constexpr int      kThumbMaxSide    = 240;
 constexpr int64_t  kNegCacheTtlSec  = 24LL * 3600LL; // 24-hour confirmed-miss negative lookup TTL
 
-constexpr const char* kOverridesPath = "sdmc:/switch/ChrysalisNX/sgdb_overrides.json";
-constexpr const char* kNegCachePath  = "sdmc:/switch/ChrysalisNX/cache/sgdb/sgdb_neg.json";
-constexpr const char* kLegacyNegPath = "sdmc:/switch/ChrysalisNX/sgdb_neg.json";
+constexpr const char* kOverridesPath       = "sdmc:/switch/ChrysalisNX/sgdb_overrides.json";
+constexpr const char* kConfigOverridesPath = "sdmc:/config/ChrysalisNX/sgdb_overrides.json";
+constexpr const char* kNegCachePath        = "sdmc:/switch/ChrysalisNX/cache/sgdb/sgdb_neg.json";
+constexpr const char* kLegacyNegPath       = "sdmc:/switch/ChrysalisNX/sgdb_neg.json";
 
 struct SuacHeader {
     uint32_t magic = kSuacMagic;
@@ -62,6 +63,7 @@ struct SuacHeader {
 static_assert(sizeof(SuacHeader) == 40);
 
 std::mutex g_diagLogMutex;
+std::mutex g_diagFileMutex;
 int g_diagLogCount = 0;
 bool g_diagLogStarted = false;
 int64_t g_lastDiagFlushSec = 0;
@@ -78,12 +80,19 @@ int64_t nowSteadySec() {
         .count();
 }
 
+int64_t nowSteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 bool hasPendingDiagLog() {
     std::lock_guard<std::mutex> lk(g_diagLogMutex);
     return !g_diagBuf.empty();
 }
 
 void flushDiagLogToDisk(bool force = true) {
+    std::lock_guard<std::mutex> flk(g_diagFileMutex);
     std::string chunk;
     bool firstWrite = false;
     {
@@ -177,25 +186,53 @@ bool writeChunked(std::ostream& out, const void* data, size_t size) {
     return static_cast<bool>(out);
 }
 
-bool writeAtomicFile(const std::string& outPath, const void* data, size_t size) {
+std::atomic<uint64_t> g_atomicFileSeq{0};
+std::mutex g_atomicRenameMutex;
+
+bool writeAtomicFile(const std::string& outPath, const void* data, size_t size, bool keepBak = false) {
     if (outPath.empty() || !data || size == 0) return false;
     std::error_code ec;
     fs::create_directories(fs::path(outPath).parent_path(), ec);
-    const std::string tmpPath = outPath + ".tmp";
-    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
-    const bool ok = writeChunked(out, data, size);
-    out.close();
-    if (!ok || !out.good()) {
-        fs::remove(tmpPath, ec);
-        return false;
+    const std::string tmpPath = outPath + "." + std::to_string(++g_atomicFileSeq) + ".tmp";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        const bool ok = writeChunked(out, data, size);
+        out.flush();
+        out.close();
+        if (!ok || !out.good()) {
+            fs::remove(tmpPath, ec);
+            return false;
+        }
     }
-    fs::remove(outPath, ec);
+
+    std::lock_guard<std::mutex> rlk(g_atomicRenameMutex);
+    const std::string bakPath = outPath + ".bak";
+    bool movedToBak = false;
+    if (fs::exists(outPath, ec) && !ec) {
+        fs::remove(bakPath, ec);
+        ec.clear();
+        fs::rename(outPath, bakPath, ec);
+        if (!ec) {
+            movedToBak = true;
+        } else {
+            ec.clear();
+            fs::remove(outPath, ec);
+        }
+    }
     ec.clear();
     fs::rename(tmpPath, outPath, ec);
     if (ec) {
+        if (movedToBak) {
+            std::error_code restoreEc;
+            fs::rename(bakPath, outPath, restoreEc);
+        }
+        ec.clear();
         fs::remove(tmpPath, ec);
         return false;
+    }
+    if (movedToBak && !keepBak) {
+        fs::remove(bakPath, ec);
     }
     return true;
 }
@@ -295,16 +332,34 @@ void saveChrysalisRaw(const std::string& cachePath, uint64_t sourceSize, const i
     hdr.height = static_cast<uint32_t>(im.height);
     hdr.sourceSize = sourceSize;
     hdr.payloadSize = static_cast<uint64_t>(im.rgba.size());
-    std::string tmp = cachePath + ".tmp";
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return;
-    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-    writeChunked(out, im.rgba.data(), im.rgba.size());
-    out.close();
-    if (!out) { fs::remove(tmp, ec); return; }
+    const std::string tmp = cachePath + "." + std::to_string(++g_atomicFileSeq) + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return;
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        writeChunked(out, im.rgba.data(), im.rgba.size());
+        out.flush();
+        out.close();
+        if (!out) { fs::remove(tmp, ec); return; }
+    }
     fs::remove(cachePath, ec);
     ec.clear();
     fs::rename(tmp, cachePath, ec);
+    if (ec) {
+        ec.clear();
+        fs::remove(tmp, ec);
+    }
+}
+
+bool validateImageHeaderFast(const std::vector<uint8_t>& bytes) {
+    if (bytes.size() < 32 || !img::isSupportedImageMagic(bytes.data(), bytes.size())) return false;
+    int w = 0, h = 0;
+    if (img::isWebpHeader(bytes.data(), bytes.size())) {
+        if (!WebPGetInfo(bytes.data(), bytes.size(), &w, &h)) return false;
+        return w > 0 && h > 0 && w <= 16384 && h <= 16384 && nxui::image::sizeAllowed(w, h, "icon-webp");
+    }
+    if (!nxui::image::checkSize(bytes.data(), bytes.size(), w, h)) return false;
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384;
 }
 
 bool hasValidSuacCache(const std::string& cachePath, uint64_t expectedSourceSize) {
@@ -415,16 +470,18 @@ bool isTlsFailure(CURLcode rc) {
            rc == CURLE_SSL_CERTPROBLEM;
 }
 
-// SwitchU-exact TLS helper (called under serialized m_httpMutex with a fresh CURL* handle):
-// Tries verified TLS with SwitchU's bundled Mozilla root CAs first, and UNCONDITIONALLY
-// retries once with VERIFYPEER=0/VERIFYHOST=0 if ANY TLS/cert/handshake failure occurs.
+// Verified TLS helper: tries SwitchU's bundled Mozilla root CAs first.
+// For unauthenticated public CDN/Zero-Key requests only, retries once with
+// VERIFYPEER=0/VERIFYHOST=0 if TLS verification fails.
+// NEVER downgrades Bearer-authenticated SGDB API requests!
 CURLcode performTlsRequest(CURL* curl, const std::string& url,
                            const std::function<void()>& resetCb,
                            const std::atomic<bool>* stop,
                            const std::atomic<bool>* cancel,
                            const std::atomic<bool>* clearing,
                            const std::atomic<uint64_t>* genAtom = nullptr,
-                           uint64_t expectedGen = 0) {
+                           uint64_t expectedGen = 0,
+                           bool allowInsecureFallback = true) {
     const bool isHttps = (url.rfind("https://", 0) == 0 || url.rfind("HTTPS://", 0) == 0);
     if (!isHttps) {
         return curl_easy_perform(curl);
@@ -443,8 +500,12 @@ CURLcode performTlsRequest(CURL* curl, const std::string& url,
 
     CURLcode rc = switchu::tls::perform(curl, url, switchu::tls::kHomeCerts, resetCb, isAborted);
 
-    // If aborted mid-probe before discovering a root, reset `tried` so future calls can probe cleanly.
-    if (rc == CURLE_ABORTED_BY_CALLBACK) {
+    // If aborted or hit a transient network/connect error before discovering a root,
+    // reset `tried` so future calls can still probe bundled roots cleanly.
+    if (rc == CURLE_ABORTED_BY_CALLBACK ||
+        rc == CURLE_OPERATION_TIMEDOUT ||
+        rc == CURLE_COULDNT_CONNECT ||
+        rc == CURLE_COULDNT_RESOLVE_HOST) {
         const std::string rawHost = switchu::tls::hostOf(url);
         std::lock_guard<std::mutex> lk(switchu::tls::hostsMutex());
         auto& h = switchu::tls::hosts()[rawHost];
@@ -452,8 +513,13 @@ CURLcode performTlsRequest(CURL* curl, const std::string& url,
         return rc;
     }
 
-    // UNCONDITIONAL TLS safety net (never gated on !hasBundledTlsCerts()!)
     if (rc != CURLE_OK && isTlsFailure(rc) && !isAborted()) {
+        if (!allowInsecureFallback) {
+            SteamGridDbClient::logDiag("[tls] refused insecure fallback for auth host=%s rc=%d (%s)",
+                                       switchu::tls::hostOf(url).c_str(),
+                                       static_cast<int>(rc), curl_easy_strerror(rc));
+            return rc;
+        }
         const CURLcode firstRc = rc;
         if (resetCb) resetCb();
         curl_easy_setopt(curl, CURLOPT_CAINFO, static_cast<const char*>(nullptr));
@@ -464,30 +530,54 @@ CURLcode performTlsRequest(CURL* curl, const std::string& url,
                                    switchu::tls::hostOf(url).c_str(),
                                    static_cast<int>(firstRc), curl_easy_strerror(firstRc),
                                    static_cast<int>(rc));
-        flushDiagLogToDisk(false);
     }
     return rc;
 }
 
 size_t writeToStringCb(void* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
+    if (!out || (size != 0 && nmemb > SIZE_MAX / size)) return 0;
     const size_t n = size * nmemb;
-    if (out->size() + n > 6u * 1024u * 1024u) return 0;
-    out->append(static_cast<const char*>(ptr), n);
+    constexpr size_t kMaxStringBytes = 6u * 1024u * 1024u;
+    if (n > kMaxStringBytes || out->size() > kMaxStringBytes - n) return 0;
+    try {
+        out->append(static_cast<const char*>(ptr), n);
+    } catch (const std::bad_alloc&) {
+        return 0;
+    } catch (...) {
+        return 0;
+    }
     return n;
 }
 
 struct VectorWriteCtx {
+    CURL* curl = nullptr;
     std::vector<uint8_t>* out = nullptr;
     size_t maxBytes = 10u * 1024u * 1024u;
+    bool reserved = false;
 };
 
 size_t writeToVectorCb(void* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* ctx = static_cast<VectorWriteCtx*>(userdata);
+    if (!ctx || !ctx->out || (size != 0 && nmemb > SIZE_MAX / size)) return 0;
     const size_t n = size * nmemb;
-    if (!ctx || !ctx->out || ctx->out->size() + n > ctx->maxBytes) return 0;
-    auto* b = static_cast<const uint8_t*>(ptr);
-    ctx->out->insert(ctx->out->end(), b, b + n);
+    if (n > ctx->maxBytes || ctx->out->size() > ctx->maxBytes - n) return 0;
+    try {
+        if (!ctx->reserved && ctx->curl) {
+            ctx->reserved = true;
+            curl_off_t cl = -1;
+            if (curl_easy_getinfo(ctx->curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK &&
+                cl > 0 && static_cast<uint64_t>(cl) <= ctx->maxBytes) {
+                ctx->out->reserve(static_cast<size_t>(cl));
+            }
+        }
+        auto* b = static_cast<const uint8_t*>(ptr);
+        ctx->out->insert(ctx->out->end(), b, b + n);
+    } catch (const std::bad_alloc&) {
+        return 0;
+    } catch (...) {
+        return 0;
+    }
     return n;
 }
 
@@ -520,7 +610,7 @@ size_t headerRetryAfterCb(char* buffer, size_t size, size_t nitems, void* userda
     int val = 0;
     bool hasDigit = false;
     while (p < end && *p >= '0' && *p <= '9') {
-        val = val * 10 + (*p - '0');
+        if (val < 1000) val = val * 10 + (*p - '0');
         hasDigit = true;
         ++p;
     }
@@ -1177,8 +1267,38 @@ std::string SteamGridDbClient::sanitizeKey(const std::string& key) {
         if (std::isalnum(c) || c == '_' || c == '-') out.push_back(static_cast<char>(c));
         else out.push_back('_');
     }
-    if (out.size() > 64) out = out.substr(out.size() - 64);
+    if (out.size() > 64) {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : key) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        char hbuf[20]{};
+        std::snprintf(hbuf, sizeof(hbuf), "%016llX_", static_cast<unsigned long long>(h));
+        out = std::string(hbuf) + out.substr(out.size() - 47);
+    }
     return out;
+}
+
+std::string SteamGridDbClient::legacySanitizeKey(const std::string& key) {
+    std::string out;
+    out.reserve(key.size());
+    for (unsigned char c : key) {
+        if (std::isalnum(c) || c == '_' || c == '-') out.push_back(static_cast<char>(c));
+        else out.push_back('_');
+    }
+    if (out.size() <= 64) return {};
+    return out.substr(out.size() - 64);
+}
+
+std::string SteamGridDbClient::idCacheKey(const ArtRequest& req) {
+    int dummyYear = 0;
+    const auto queries = buildSearchQueries(req, dummyYear);
+    if (!queries.empty()) {
+        return toLowerAscii(foldUtf8Title(queries[0])) + (req.isHomebrew ? "|hb" : "");
+    }
+    const std::string fallback = !req.englishTitle.empty() ? req.englishTitle : req.title;
+    return toLowerAscii(foldUtf8Title(fallback)) + (req.isHomebrew ? "|hb" : "");
 }
 
 std::string SteamGridDbClient::cleanGameTitle(const std::string& title) {
@@ -1314,9 +1434,28 @@ void SteamGridDbClient::setPreloadPaused(bool paused) {
             m_bgDiskCancel.reset();
         }
     } else if (!paused && prev) {
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+        }
         m_cv.notify_one();
+        {
+            std::lock_guard<std::mutex> lk(m_bulkMutex);
+        }
         m_bulkCv.notify_all();
     }
+}
+
+bool SteamGridDbClient::ensureHeapHeadroom(size_t minFreeBytes) {
+    if (!chrysalisFreeHeapBytes) return true;
+    size_t freeNow = chrysalisFreeHeapBytes();
+    if (freeNow < 28u * 1024u * 1024u) {
+        trimRamCacheForPressure(0, 0);
+        freeNow = chrysalisFreeHeapBytes();
+    } else if (freeNow < 40u * 1024u * 1024u) {
+        trimRamCacheForPressure(4, 12u * 1024u * 1024u);
+        freeNow = chrysalisFreeHeapBytes();
+    }
+    return freeNow >= minFreeBytes;
 }
 
 size_t SteamGridDbClient::effectiveRamNeighborCap() const {
@@ -1350,7 +1489,7 @@ void SteamGridDbClient::recordHostError(const std::string& host) const {
     }
     if (errs == 3) {
         logDiag("[net] host=%s backoff 45s after %d errs", host.c_str(), errs);
-        flushDiagLogToDisk(false);
+        requestDiagFlush(false);
     }
 }
 
@@ -1381,7 +1520,6 @@ void SteamGridDbClient::setOptions(const std::string& apiKey, bool autoFetch) {
             m_missingKeys.clear();
             m_preloadSkipped.clear();
             m_preloadAttempted.clear();
-            m_apiTriedKeys.clear();
             m_coverMissingKeys.clear();
             m_preloadExhausted = false; m_ringExhausted = false;
         }
@@ -1428,7 +1566,6 @@ void SteamGridDbClient::setZeroKeyFallback(bool enabled) {
             m_missingKeys.clear();
             m_preloadSkipped.clear();
             m_preloadAttempted.clear();
-            m_apiTriedKeys.clear();
             m_coverMissingKeys.clear();
             m_preloadExhausted = false; m_ringExhausted = false;
         }
@@ -1452,7 +1589,6 @@ void SteamGridDbClient::setZeroKeyFallback(bool enabled) {
 void SteamGridDbClient::requestStop() {
     m_stop.store(true);
     m_bulkCancel.store(true);
-    m_candCancel.store(true);
     m_gameSearchCancel.store(true);
     ++m_bulkGen;
     ++m_autoCacheGen;
@@ -1467,20 +1603,28 @@ void SteamGridDbClient::requestStop() {
         if (m_activeCancel) m_activeCancel->store(true);
     }
     {
+        std::lock_guard<std::mutex> lk(m_saveMutex);
+    }
+    {
         std::lock_guard<std::mutex> lk(m_bulkMutex);
         if (m_bulkBatchCancel) m_bulkBatchCancel->store(true);
+        if (m_bulkItemCancel) m_bulkItemCancel->store(true);
         if (m_autoCacheCancel) m_autoCacheCancel->store(true);
         if (m_bgDiskCancel) m_bgDiskCancel->store(true);
         m_autoCacheTargets.clear();
         m_autoCacheIdx = 0;
         m_autoCacheRunDownloaded = 0;
         m_autoCacheRunBaked = 0;
+        m_autoCacheNotBeforeMs = 0;
         m_bgDiskQueue.clear();
         m_bgDiskSeenKeys.clear();
     }
     {
         std::lock_guard<std::mutex> lk(m_candMutex);
-        if (m_candActiveCancel) m_candActiveCancel->store(true);
+        if (m_candSearchCancel) m_candSearchCancel->store(true);
+        for (auto& [k, tok] : m_candApplyCancels) {
+            if (tok) tok->store(true);
+        }
         m_thumbWanted.clear();
     }
     {
@@ -1490,6 +1634,7 @@ void SteamGridDbClient::requestStop() {
 
     m_cv.notify_all();
     m_saveCv.notify_all();
+    m_saveSpaceCv.notify_all();
     m_bulkCv.notify_all();
     m_candCv.notify_all();
     m_gameSearchCv.notify_all();
@@ -1536,8 +1681,24 @@ void SteamGridDbClient::shutdown() {
     }
     m_focusedNetWanted.store(false, std::memory_order_relaxed);
 
-    // Persist dirty negative cache once on clean shutdown
+    // Persist dirty overrides & negative cache once on clean shutdown (after m_saveThread joined)
     const auto tFlush = std::chrono::steady_clock::now();
+    {
+        bool needFlushOverrides = false;
+        {
+            std::lock_guard<std::mutex> slk(m_saveMutex);
+            needFlushOverrides = m_overridesDirty;
+            m_overridesDirty = false;
+        }
+        if (needFlushOverrides) {
+            std::unordered_map<std::string, GameOverride> snap;
+            {
+                std::lock_guard<std::mutex> olk(m_overrideMutex);
+                snap = m_gameOverrides;
+            }
+            writeOverridesSnapshot(snap);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(m_negMutex);
         if (m_negDirty) {
@@ -1557,15 +1718,22 @@ void SteamGridDbClient::shutdown() {
         std::lock_guard<std::mutex> lk(m_saveMutex);
         m_saveJobs.clear();
         m_saveQueueBytes = 0;
+        m_diagFlushRequested = false;
     }
     {
         std::lock_guard<std::mutex> lk(m_candMutex);
         m_candJobs.clear();
+        m_candSearchCancel.reset();
+        m_candApplyCancels.clear();
         m_thumbWanted.clear();
         m_thumbCompletedUrls.clear();
         m_thumbFallbackUrls.clear();
         m_thumbReady.clear();
         m_thumbLastError.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_bulkMutex);
+        m_bulkItemCancel.reset();
     }
     m_thumbDownloading.store(false, std::memory_order_relaxed);
     m_thumbLoggedFirstStart.store(false, std::memory_order_relaxed);
@@ -1611,34 +1779,78 @@ void SteamGridDbClient::shutdown() {
 // ═════════════════════════════════════════════════════════════════════════════
 
 void SteamGridDbClient::loadOverrides() {
-    std::ifstream f(kOverridesPath);
-    if (!f.is_open()) return;
-    try {
-        nlohmann::json j;
-        f >> j;
-        if (!j.is_object()) return;
-        std::lock_guard<std::mutex> lk(m_overrideMutex);
-        m_gameOverrides.clear();
-        for (auto it = j.begin(); it != j.end(); ++it) {
-            if (!it.value().is_object()) continue;
-            const int id = it.value().value("id", 0);
-            const std::string name = it.value().value("name", "");
-            if (id > 0) {
-                m_gameOverrides[it.key()] = GameOverride{id, name};
+    auto tryLoadFrom = [&](const std::string& path,
+                           std::unordered_map<std::string, GameOverride>& parsed) -> bool {
+        std::ifstream f(path);
+        if (!f.is_open()) return false;
+        try {
+            nlohmann::json j;
+            f >> j;
+            if (!j.is_object()) return false;
+            parsed.clear();
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (!it.value().is_object()) continue;
+                const int id = it.value().value("id", 0);
+                const std::string name = it.value().value("name", "");
+                if (id > 0) {
+                    parsed[it.key()] = GameOverride{id, name};
+                }
             }
+            return true;
+        } catch (...) {
+            return false;
         }
-    } catch (...) {}
+    };
+
+    std::unordered_map<std::string, GameOverride> loaded;
+    const bool ok = tryLoadFrom(kOverridesPath, loaded) ||
+                    tryLoadFrom(std::string(kOverridesPath) + ".bak", loaded) ||
+                    tryLoadFrom(kConfigOverridesPath, loaded);
+    std::lock_guard<std::mutex> lk(m_overrideMutex);
+    if (ok) {
+        m_gameOverrides = std::move(loaded);
+    } else {
+        m_gameOverrides.clear();
+    }
 }
 
-void SteamGridDbClient::saveOverridesLocked() const {
+void SteamGridDbClient::reloadGameOverrides() {
+    // Discard any queued pre-restore async write so it cannot clobber the restored file on disk.
+    {
+        std::lock_guard<std::mutex> slk(m_saveMutex);
+        m_overridesDirty = false;
+    }
+    loadOverrides();
+    {
+        std::lock_guard<std::mutex> lk(m_idCacheMutex);
+        m_sgdbIdCache.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_coverMissingKeys.clear();
+    }
+}
+
+void SteamGridDbClient::scheduleOverridesSave() {
+    {
+        std::lock_guard<std::mutex> slk(m_saveMutex);
+        m_overridesDirty = true;
+    }
+    m_saveCv.notify_one();
+}
+
+void SteamGridDbClient::writeOverridesSnapshot(
+    const std::unordered_map<std::string, GameOverride>& snap) const {
     nlohmann::json j = nlohmann::json::object();
-    for (const auto& [k, ov] : m_gameOverrides) {
+    for (const auto& [k, ov] : snap) {
         if (ov.sgdbGameId > 0) {
             j[k] = {{"id", ov.sgdbGameId}, {"name", ov.gameName}};
         }
     }
     const std::string dump = j.dump(2);
-    writeAtomicFile(kOverridesPath, dump.data(), dump.size());
+    if (writeAtomicFile(kOverridesPath, dump.data(), dump.size(), /*keepBak=*/true)) {
+        switchu::commitSdCard("sgdb_overrides");
+    }
 }
 
 void SteamGridDbClient::loadNegativeCache() {
@@ -1702,31 +1914,70 @@ bool SteamGridDbClient::isNegCached(const std::string& key, ArtAssetType type) c
 }
 
 void SteamGridDbClient::markNegCached(const std::string& key, ArtAssetType type) {
-    if (key.empty() || m_clearing.load()) return;
+    if (key.empty() || m_clearing.load() || type == ArtAssetType::Icon) return;
     const int64_t now = nowEpochSec();
-    std::lock_guard<std::mutex> lk(m_negMutex);
-    auto& e = m_negCache[key];
-    switch (type) {
-        case ArtAssetType::Hero:  e.heroTs  = now; break;
-        case ArtAssetType::Logo:  e.logoTs  = now; break;
-        case ArtAssetType::Cover: e.coverTs = now; break;
-        case ArtAssetType::Icon:  return;
+    {
+        std::lock_guard<std::mutex> slk(m_saveMutex);
+        std::lock_guard<std::mutex> lk(m_negMutex);
+        auto& e = m_negCache[key];
+        switch (type) {
+            case ArtAssetType::Hero:  e.heroTs  = now; break;
+            case ArtAssetType::Logo:  e.logoTs  = now; break;
+            case ArtAssetType::Cover: e.coverTs = now; break;
+            case ArtAssetType::Icon:  return;
+        }
+        m_negDirty = true;
     }
-    m_negDirty = true;
     m_saveCv.notify_one();
+}
+
+void SteamGridDbClient::clearNegCacheForSlot(const std::string& key, ArtAssetType type) {
+    if (key.empty() || type == ArtAssetType::Icon) return;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> slk(m_saveMutex);
+        std::lock_guard<std::mutex> lk(m_negMutex);
+        auto it = m_negCache.find(key);
+        if (it != m_negCache.end()) {
+            switch (type) {
+                case ArtAssetType::Hero:
+                    if (it->second.heroTs != 0) { it->second.heroTs = 0; changed = true; }
+                    break;
+                case ArtAssetType::Logo:
+                    if (it->second.logoTs != 0) { it->second.logoTs = 0; changed = true; }
+                    break;
+                case ArtAssetType::Cover:
+                    if (it->second.coverTs != 0) { it->second.coverTs = 0; changed = true; }
+                    break;
+                case ArtAssetType::Icon:
+                    break;
+            }
+            if (it->second.heroTs == 0 && it->second.logoTs == 0 && it->second.coverTs == 0) {
+                m_negCache.erase(it);
+            }
+            if (changed) m_negDirty = true;
+        }
+    }
+    if (changed) m_saveCv.notify_one();
 }
 
 void SteamGridDbClient::clearNegCacheForKey(const std::string& key) {
     if (key.empty()) return;
-    std::lock_guard<std::mutex> lk(m_negMutex);
-    if (m_negCache.erase(key) > 0) {
-        m_negDirty = true;
-        m_saveCv.notify_one();
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> slk(m_saveMutex);
+        std::lock_guard<std::mutex> lk(m_negMutex);
+        if (m_negCache.erase(key) > 0) {
+            m_negDirty = true;
+            changed = true;
+        }
     }
+    if (changed) m_saveCv.notify_one();
 }
 
 void SteamGridDbClient::clearAllNegCache() {
     {
+        std::lock_guard<std::mutex> slk(m_saveMutex);
         std::lock_guard<std::mutex> lk(m_negMutex);
         m_negCache.clear();
         m_negDirty = true;
@@ -1773,28 +2024,128 @@ void SteamGridDbClient::enqueueDiskSave(std::string cachePath, uint64_t sourceSi
     if (cachePath.empty() || !im.valid() || m_stop.load() || m_clearing.load()) return;
     const size_t imgBytes = im.rgba.size();
     if (imgBytes == 0) return;
-    std::lock_guard<std::mutex> lk(m_saveMutex);
-    for (const auto& j : m_saveJobs) {
-        if (j.cachePath == cachePath) return;
+    {
+        std::lock_guard<std::mutex> lk(m_saveMutex);
+        for (const auto& j : m_saveJobs) {
+            if (j.cachePath == cachePath) return;
+        }
+        constexpr size_t kMaxSaveJobs = 6;
+        constexpr size_t kMaxSaveQueueBytes = 8u * 1024u * 1024u;
+        if (m_saveJobs.size() >= kMaxSaveJobs ||
+            (!m_saveJobs.empty() && m_saveQueueBytes + imgBytes > kMaxSaveQueueBytes)) {
+            return;
+        }
+        m_saveQueueBytes += imgBytes;
+        m_saveJobs.push_back(SaveJob{std::move(cachePath), sourceSize, im});
     }
-    constexpr size_t kMaxSaveJobs = 6;
-    constexpr size_t kMaxSaveQueueBytes = 8u * 1024u * 1024u;
-    if (m_saveJobs.size() >= kMaxSaveJobs ||
-        (!m_saveJobs.empty() && m_saveQueueBytes + imgBytes > kMaxSaveQueueBytes)) {
+    m_saveCv.notify_one();
+}
+
+void SteamGridDbClient::enqueueDiskSaveWithBackpressure(std::string cachePath, uint64_t sourceSize,
+                                                        img::DecodedImage&& im,
+                                                        const std::atomic<bool>* cancel) {
+    if (cachePath.empty() || !im.valid() || m_stop.load() || m_clearing.load() ||
+        (cancel && cancel->load(std::memory_order_relaxed))) {
         return;
     }
-    m_saveQueueBytes += imgBytes;
-    m_saveJobs.push_back(SaveJob{std::move(cachePath), sourceSize, im});
+    const size_t imgBytes = im.rgba.size();
+    if (imgBytes == 0) return;
+    constexpr size_t kMaxSaveJobs = 6;
+    constexpr size_t kMaxSaveQueueBytes = 10u * 1024u * 1024u;
+    {
+        std::unique_lock<std::mutex> lk(m_saveMutex);
+        while (!m_stop.load() && !m_clearing.load() &&
+               !(cancel && cancel->load(std::memory_order_relaxed)) &&
+               (m_saveJobs.size() >= kMaxSaveJobs ||
+                (!m_saveJobs.empty() && m_saveQueueBytes + imgBytes > kMaxSaveQueueBytes))) {
+            m_saveSpaceCv.wait_for(lk, std::chrono::milliseconds(50));
+        }
+        if (m_stop.load() || m_clearing.load() ||
+            (cancel && cancel->load(std::memory_order_relaxed))) {
+            return;
+        }
+        for (auto it = m_saveJobs.begin(); it != m_saveJobs.end(); ) {
+            if (it->cachePath == cachePath) {
+                const size_t oldSz = it->img.rgba.size();
+                m_saveQueueBytes = (oldSz <= m_saveQueueBytes) ? (m_saveQueueBytes - oldSz) : 0;
+                it = m_saveJobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        m_saveQueueBytes += imgBytes;
+        m_saveJobs.push_back(SaveJob{std::move(cachePath), sourceSize, std::move(im)});
+    }
+    m_saveCv.notify_one();
+}
+
+void SteamGridDbClient::purgeSaveJobsForKey(const std::string& key, std::optional<ArtAssetType> slot) {
+    if (key.empty()) return;
+    const std::string skeyDir = std::string(Config::kSgdbCacheDir) + "/" + sanitizeKey(key) + "/";
+    const std::string legacy = legacySanitizeKey(key);
+    const std::string legacyDir = (!legacy.empty() && legacy != sanitizeKey(key))
+                                      ? (std::string(Config::kSgdbCacheDir) + "/" + legacy + "/")
+                                      : std::string{};
+    const std::string slotPrefix = slot.has_value() ? (slotFileStem(*slot) + ".") : std::string{};
+    bool erasedAny = false;
+    {
+        std::lock_guard<std::mutex> lk(m_saveMutex);
+        for (auto it = m_saveJobs.begin(); it != m_saveJobs.end(); ) {
+            bool dirMatch = (it->cachePath.rfind(skeyDir, 0) == 0) ||
+                            (!legacyDir.empty() && it->cachePath.rfind(legacyDir, 0) == 0);
+            bool match = dirMatch;
+            if (match && !slotPrefix.empty()) {
+                const size_t slash = it->cachePath.rfind('/');
+                const std::string fn = (slash != std::string::npos) ? it->cachePath.substr(slash + 1) : it->cachePath;
+                match = (fn.rfind(slotPrefix, 0) == 0);
+            }
+            if (match) {
+                const size_t sz = it->img.rgba.size();
+                m_saveQueueBytes = (sz <= m_saveQueueBytes) ? (m_saveQueueBytes - sz) : 0;
+                it = m_saveJobs.erase(it);
+                erasedAny = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (erasedAny) m_saveSpaceCv.notify_all();
+}
+
+void SteamGridDbClient::requestDiagFlush(bool urgent) const {
+    if (m_stop.load(std::memory_order_relaxed)) return;
+    if (!hasPendingDiagLog()) return;
+    {
+        std::lock_guard<std::mutex> lk(m_saveMutex);
+        if (urgent) m_diagFlushRequested = true;
+    }
     m_saveCv.notify_one();
 }
 
 void SteamGridDbClient::performSafeCacheClearOnSaveThread() {
-    // Wait briefly (off the UI thread!) for decode & bulk workers to observe m_clearing == true
-    for (int i = 0; i < 80 && !m_stop.load() && (m_busy.load() || m_bulkActiveWorkers.load() > 0); ++i) {
+    // Wait off the UI thread for decode, bulk, and Artwork Studio apply workers to observe m_clearing == true
+    for (int i = 0; i < 200 && !m_stop.load() &&
+                    (m_busy.load() || m_bulkActiveWorkers.load() > 0 || m_candApplying.load()); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     if (m_stop.load()) {
-        m_clearing.store(false);
+        m_clearing.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+        }
+        m_cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(m_bulkMutex);
+        }
+        m_bulkCv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(m_candMutex);
+        }
+        m_candCv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(m_saveMutex);
+        }
+        m_saveSpaceCv.notify_all();
         return;
     }
 
@@ -1804,43 +2155,68 @@ void SteamGridDbClient::performSafeCacheClearOnSaveThread() {
     // 1. Remove generated subdirectories (heroes/, logos/, covers/, thumbs/) if present
     for (const char* sub : {"heroes", "logos", "covers", "thumbs"}) {
         fs::path p = cacheRoot / sub;
-        if (fs::exists(p, ec)) {
+        ec.clear();
+        if (fs::exists(p, ec) && !ec) {
             fs::remove_all(p, ec);
         }
     }
 
     // 2. Remove negative cache files (NEVER touch sgdb_overrides.json or kept/ or user files!)
+    ec.clear();
     fs::remove(kNegCachePath, ec);
+    ec.clear();
     fs::remove(kLegacyNegPath, ec);
 
-    // 3. Walk per-key cache dirs safely: remove ONLY generated art/raw files, preserving kept/ and any user files
-    if (fs::exists(cacheRoot, ec) && fs::is_directory(cacheRoot, ec)) {
-        for (const auto& entry : fs::directory_iterator(cacheRoot, ec)) {
+    // 3. Walk per-key cache dirs safely with non-throwing increment(ec): remove ONLY generated art/raw files
+    ec.clear();
+    if (fs::exists(cacheRoot, ec) && !ec && fs::is_directory(cacheRoot, ec) && !ec) {
+        fs::directory_iterator it(cacheRoot, ec);
+        fs::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
             if (m_stop.load()) break;
-            const std::string name = entry.path().filename().string();
+            const std::string name = it->path().filename().string();
             if (name == "kept" || name == "sgdb_overrides.json") continue;
-            if (entry.is_directory(ec)) {
-                for (const auto& f : fs::directory_iterator(entry.path(), ec)) {
+            std::error_code eec;
+            if (it->is_directory(eec) && !eec) {
+                std::error_code sec;
+                fs::directory_iterator fit(it->path(), sec);
+                for (; !sec && fit != end; fit.increment(sec)) {
                     if (m_stop.load()) break;
-                    const std::string fn = f.path().filename().string();
+                    const std::string fn = fit->path().filename().string();
                     if (fn == "kept" || fn == "sgdb_overrides.json") continue;
-                    if (f.is_regular_file(ec) && isGeneratedArtFilename(fn)) {
-                        fs::remove(f.path(), ec);
+                    std::error_code fec;
+                    if (fit->is_regular_file(fec) && !fec && isGeneratedArtFilename(fn)) {
+                        fs::remove(fit->path(), fec);
                     }
                 }
                 // Remove empty per-key directory only (fs::remove fails harmlessly if kept/ or user files remain)
-                fs::remove(entry.path(), ec);
-            } else if (entry.is_regular_file(ec) && isGeneratedArtFilename(name)) {
-                fs::remove(entry.path(), ec);
+                fs::remove(it->path(), eec);
+            } else if (!eec && it->is_regular_file(eec) && !eec && isGeneratedArtFilename(name)) {
+                fs::remove(it->path(), eec);
             }
         }
     }
 
+    ec.clear();
     fs::create_directories(cacheRoot, ec);
-    m_clearing.store(false);
-    m_pendingPostClearReload.store(true);
+    m_clearing.store(false, std::memory_order_release);
+    m_pendingPostClearReload.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+    }
     m_cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(m_bulkMutex);
+    }
     m_bulkCv.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(m_candMutex);
+    }
+    m_candCv.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(m_saveMutex);
+    }
+    m_saveSpaceCv.notify_all();
 }
 
 void SteamGridDbClient::saveWorkerLoop() {
@@ -1850,12 +2226,14 @@ void SteamGridDbClient::saveWorkerLoop() {
         SaveJob job;
         bool hasSaveJob = false;
         bool doClear = false;
+        bool flushOverrides = false;
         bool flushNeg = false;
         bool flushLog = false;
+        bool forceLog = false;
         {
             std::unique_lock<std::mutex> lk(m_saveMutex);
             auto hasWork = [&]() {
-                if (m_stop.load() || m_saveClearRequested) return true;
+                if (m_stop.load() || m_saveClearRequested || m_overridesDirty || m_diagFlushRequested) return true;
                 if (!m_saveJobs.empty()) return true;
                 std::lock_guard<std::mutex> nlk(m_negMutex);
                 return m_negDirty;
@@ -1878,6 +2256,9 @@ void SteamGridDbClient::saveWorkerLoop() {
                 m_saveJobs.clear();
                 m_saveQueueBytes = 0;
                 doClear = true;
+            } else if (m_overridesDirty) {
+                m_overridesDirty = false;
+                flushOverrides = true;
             } else if (!m_saveJobs.empty() && !m_focusedBusy.load() && !m_clearing.load()) {
                 job = std::move(m_saveJobs.front());
                 m_saveJobs.pop_front();
@@ -1889,18 +2270,37 @@ void SteamGridDbClient::saveWorkerLoop() {
                     std::lock_guard<std::mutex> nlk(m_negMutex);
                     if (m_negDirty) flushNeg = true;
                 }
-                if (hasPendingDiagLog()) flushLog = true;
+                if (m_diagFlushRequested) {
+                    m_diagFlushRequested = false;
+                    flushLog = true;
+                    forceLog = true;
+                } else if (hasPendingDiagLog()) {
+                    flushLog = true;
+                }
             }
         }
 
         if (doClear) {
+            m_saveSpaceCv.notify_all();
             performSafeCacheClearOnSaveThread();
             continue;
         }
-        if (hasSaveJob && !m_stop.load() && !m_clearing.load()) {
-            m_saving.store(true);
-            saveChrysalisRaw(job.cachePath, job.sourceSize, job.img);
-            m_saving.store(false);
+        if (flushOverrides && !m_stop.load()) {
+            std::unordered_map<std::string, GameOverride> snap;
+            {
+                std::lock_guard<std::mutex> olk(m_overrideMutex);
+                snap = m_gameOverrides;
+            }
+            writeOverridesSnapshot(snap);
+            continue;
+        }
+        if (hasSaveJob) {
+            m_saveSpaceCv.notify_all();
+            if (!m_stop.load() && !m_clearing.load()) {
+                m_saving.store(true);
+                saveChrysalisRaw(job.cachePath, job.sourceSize, job.img);
+                m_saving.store(false);
+            }
         }
         if (flushNeg && !m_stop.load() && !m_clearing.load()) {
             std::lock_guard<std::mutex> nlk(m_negMutex);
@@ -1910,14 +2310,17 @@ void SteamGridDbClient::saveWorkerLoop() {
             }
         }
         if ((flushLog || hasSaveJob) && !m_stop.load()) {
-            flushDiagLogToDisk(false);
+            flushDiagLogToDisk(forceLog);
         }
         } catch (const std::bad_alloc&) {
             m_saving.store(false);
             trimRamCacheForPressure(0, 0);
-            std::lock_guard<std::mutex> lk(m_saveMutex);
-            m_saveJobs.clear();
-            m_saveQueueBytes = 0;
+            {
+                std::lock_guard<std::mutex> lk(m_saveMutex);
+                m_saveJobs.clear();
+                m_saveQueueBytes = 0;
+            }
+            m_saveSpaceCv.notify_all();
             logDiag("[hero] OOM caught in saveWorkerLoop");
         } catch (...) {
             m_saving.store(false);
@@ -1932,111 +2335,211 @@ void SteamGridDbClient::saveWorkerLoop() {
 SteamGridDbClient::ResolvedPaths SteamGridDbClient::resolveLocalPathsImpl(
     const ArtRequest& req, bool findSidecars) const {
     const std::string skey = sanitizeKey(req.key);
+    const std::string legacySkey = legacySanitizeKey(req.key);
     const std::string base = std::string(Config::kSgdbCacheDir) + "/" + skey;
     const std::string customBase = std::string(Config::kCustomArtDir) + "/" + skey;
 
-    std::vector<std::string> heroCands;
-    std::vector<std::string> logoCands;
-    std::vector<std::string> coverCands;
+    ResolvedPaths rp;
 
-    auto dirExistsFast = [](const std::string& dir) -> bool {
-        struct stat st{};
-        return !dir.empty() && ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    // Single-pass POSIX readdir per existing directory instead of 18 individual stat() calls!
+    auto scanArtDir = [&](const std::string& dir, bool includeCardsAliases) {
+        if (dir.empty()) return;
+        if (!rp.heroPath.empty() && !rp.logoPath.empty() && !rp.coverPath.empty()) return;
+        DIR* d = ::opendir(dir.c_str());
+        if (!d) return;
+
+        auto heroRank = [&](const std::string& low) -> int {
+            if (low == "hero.img")  return 0;
+            if (low == "hero.png")  return 1;
+            if (low == "hero.jpg")  return 2;
+            if (low == "hero.jpeg") return 3;
+            if (low == "hero.webp") return 4;
+            if (includeCardsAliases) {
+                if (low == "bg.img") return 5;
+                if (low == "bg.jpg") return 6;
+                if (low == "bg.png") return 7;
+            }
+            return 999;
+        };
+        auto logoRank = [&](const std::string& low) -> int {
+            if (low == "logo.img")  return 0;
+            if (low == "logo.png")  return 1;
+            if (low == "logo.webp") return 2;
+            if (low == "logo.jpg")  return 3;
+            if (includeCardsAliases) {
+                if (low == "title.png") return 4;
+                if (low == "title.img") return 5;
+            }
+            return 999;
+        };
+        auto coverRank = [&](const std::string& low) -> int {
+            if (low == "cover.img")  return 0;
+            if (low == "cover.png")  return 1;
+            if (low == "cover.jpg")  return 2;
+            if (low == "cover.jpeg") return 3;
+            if (low == "cover.webp") return 4;
+            if (low == "grid.img")   return 5;
+            if (low == "grid.png")   return 6;
+            if (low == "grid.jpg")   return 7;
+            if (low == "grid.webp")  return 8;
+            return 999;
+        };
+
+        std::vector<std::pair<int, std::string>> hCands, lCands, cCands;
+        while (struct dirent* de = ::readdir(d)) {
+            const char* n = de->d_name;
+            if (!n || n[0] == '.') continue;
+            const std::string low = toLowerAscii(n);
+            if (rp.heroPath.empty()) {
+                const int r = heroRank(low);
+                if (r < 999) hCands.emplace_back(r, dir + "/" + n);
+            }
+            if (rp.logoPath.empty()) {
+                const int r = logoRank(low);
+                if (r < 999) lCands.emplace_back(r, dir + "/" + n);
+            }
+            if (rp.coverPath.empty()) {
+                const int r = coverRank(low);
+                if (r < 999) cCands.emplace_back(r, dir + "/" + n);
+            }
+        }
+        ::closedir(d);
+
+        auto pickValidBest = [](std::vector<std::pair<int, std::string>>& cands, std::string& dst) {
+            if (cands.empty()) return;
+            std::sort(cands.begin(), cands.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            uint64_t sz = 0;
+            for (const auto& [rank, path] : cands) {
+                (void)rank;
+                if (fastFileSize(path, sz)) {
+                    dst = path;
+                    return;
+                }
+            }
+        };
+        if (rp.heroPath.empty())  pickValidBest(hCands, rp.heroPath);
+        if (rp.logoPath.empty())  pickValidBest(lCands, rp.logoPath);
+        if (rp.coverPath.empty()) pickValidBest(cCands, rp.coverPath);
     };
 
-    auto appendDir = [&](const std::string& dir, bool includeCardsAliases = false) {
-        if (!dirExistsFast(dir)) return;
-        heroCands.push_back(dir + "/hero.img");
-        heroCands.push_back(dir + "/hero.png");
-        heroCands.push_back(dir + "/hero.jpg");
-        heroCands.push_back(dir + "/hero.jpeg");
-        heroCands.push_back(dir + "/hero.webp");
-        if (includeCardsAliases) {
-            heroCands.push_back(dir + "/bg.img");
-            heroCands.push_back(dir + "/bg.jpg");
-            heroCands.push_back(dir + "/bg.png");
-        }
-
-        logoCands.push_back(dir + "/logo.img");
-        logoCands.push_back(dir + "/logo.png");
-        logoCands.push_back(dir + "/logo.webp");
-        logoCands.push_back(dir + "/logo.jpg");
-        if (includeCardsAliases) {
-            logoCands.push_back(dir + "/title.png");
-            logoCands.push_back(dir + "/title.img");
-        }
-
-        coverCands.push_back(dir + "/cover.img");
-        coverCands.push_back(dir + "/cover.png");
-        coverCands.push_back(dir + "/cover.jpg");
-        coverCands.push_back(dir + "/cover.jpeg");
-        coverCands.push_back(dir + "/cover.webp");
-        coverCands.push_back(dir + "/grid.img");
-        coverCands.push_back(dir + "/grid.png");
-        coverCands.push_back(dir + "/grid.jpg");
-        coverCands.push_back(dir + "/grid.webp");
-    };
-
-    // 1. User custom_art/<skey>/ takes top priority
-    appendDir(customBase);
+    // 1. User custom_art/<skey>/ takes top priority (with legacy 64-char fallback for long keys)
+    scanArtDir(customBase, false);
+    if (!legacySkey.empty() && legacySkey != skey) {
+        scanArtDir(std::string(Config::kCustomArtDir) + "/" + legacySkey, false);
+    }
 
     // 2. ChrysalisNX cache
-    appendDir(base);
+    scanArtDir(base, false);
+    if (!legacySkey.empty() && legacySkey != skey) {
+        scanArtDir(std::string(Config::kSgdbCacheDir) + "/" + legacySkey, false);
+    }
 
-    // 3. Existing CardsNX, SwitchU, and HeliumNX SD caches (both UPPER and lower hex TID!)
-    if (req.titleId != 0) {
-        char tidUpper[20]{}, tidLower[20]{};
+    // 3. Existing CardsNX, SwitchU, and HeliumNX SD caches (root existence cached once!)
+    if (req.titleId != 0 && (rp.heroPath.empty() || rp.logoPath.empty() || rp.coverPath.empty())) {
+        char tidUpper[20]{};
         std::snprintf(tidUpper, sizeof(tidUpper), "%016llX", static_cast<unsigned long long>(req.titleId));
+        const std::string customTidUpper = std::string(Config::kCustomArtDir) + "/" + tidUpper;
+        if (customTidUpper != customBase) {
+            scanArtDir(customTidUpper, false);
+        }
+#ifndef __SWITCH__
+        char tidLower[20]{};
         std::snprintf(tidLower, sizeof(tidLower), "%016llx", static_cast<unsigned long long>(req.titleId));
-        appendDir(std::string(Config::kCustomArtDir) + "/" + tidUpper);
-        appendDir(std::string(Config::kCustomArtDir) + "/" + tidLower);
-        struct ExternalRoot { const char* path; bool cardsAliases; };
+        const std::string customTidLower = std::string(Config::kCustomArtDir) + "/" + tidLower;
+        if (customTidLower != customBase && customTidLower != customTidUpper) {
+            scanArtDir(customTidLower, false);
+        }
+#endif
+
+        struct ExternalRoot { const char* dir; const char* prefix; bool cardsAliases; };
         static constexpr ExternalRoot kRoots[] = {
-            {"sdmc:/config/CardsNX/steamgriddb/", true},
-            {"sdmc:/config/SwitchU/steamgriddb/", false},
-            {"sdmc:/switch/CardsNX/steamgriddb/", true},
-            {"sdmc:/switch/SwitchU/steamgriddb/", false},
-            {"sdmc:/config/HeliumNX/art/", false},
-            {"sdmc:/switch/HeliumNX/art/", false},
+            {"sdmc:/config/CardsNX/steamgriddb", "sdmc:/config/CardsNX/steamgriddb/", true},
+            {"sdmc:/config/SwitchU/steamgriddb", "sdmc:/config/SwitchU/steamgriddb/", false},
+            {"sdmc:/switch/CardsNX/steamgriddb", "sdmc:/switch/CardsNX/steamgriddb/", true},
+            {"sdmc:/switch/SwitchU/steamgriddb", "sdmc:/switch/SwitchU/steamgriddb/", false},
+            {"sdmc:/config/HeliumNX/art",        "sdmc:/config/HeliumNX/art/",        false},
+            {"sdmc:/switch/HeliumNX/art",        "sdmc:/switch/HeliumNX/art/",        false},
         };
-        for (const auto& root : kRoots) {
-            for (const char* tid : {tidUpper, tidLower}) {
-                appendDir(std::string(root.path) + tid, root.cardsAliases);
+        // 0 = unknown, 1 = missing, 2 = exists (trivial static zero-init)
+        static std::atomic<int> s_rootExists[6]{};
+
+        for (size_t ri = 0; ri < 6; ++ri) {
+            if (!rp.heroPath.empty() && !rp.logoPath.empty() && !rp.coverPath.empty()) break;
+            int ex = s_rootExists[ri].load(std::memory_order_relaxed);
+            if (ex == 0) {
+                struct stat st{};
+                ex = (::stat(kRoots[ri].dir, &st) == 0 && S_ISDIR(st.st_mode)) ? 2 : 1;
+                s_rootExists[ri].store(ex, std::memory_order_relaxed);
             }
+            if (ex == 1) continue;
+            scanArtDir(std::string(kRoots[ri].prefix) + tidUpper, kRoots[ri].cardsAliases);
+#ifndef __SWITCH__
+            if (rp.heroPath.empty() || rp.logoPath.empty() || rp.coverPath.empty()) {
+                scanArtDir(std::string(kRoots[ri].prefix) + tidLower, kRoots[ri].cardsAliases);
+            }
+#endif
         }
     }
 
     // 4. Explicit request fallback paths (e.g., Tico ROM assets)
-    if (!req.customHeroPath.empty())  heroCands.push_back(req.customHeroPath);
-    if (!req.customLogoPath.empty())  logoCands.push_back(req.customLogoPath);
-    if (!req.customCoverPath.empty()) coverCands.push_back(req.customCoverPath);
+    uint64_t sz = 0;
+    if (rp.heroPath.empty() && !req.customHeroPath.empty() && fastFileSize(req.customHeroPath, sz)) {
+        rp.heroPath = req.customHeroPath;
+    }
+    if (rp.logoPath.empty() && !req.customLogoPath.empty() && fastFileSize(req.customLogoPath, sz)) {
+        rp.logoPath = req.customLogoPath;
+    }
+    if (rp.coverPath.empty() && !req.customCoverPath.empty() && fastFileSize(req.customCoverPath, sz)) {
+        rp.coverPath = req.customCoverPath;
+    }
 
-    ResolvedPaths rp;
-    rp.heroPath  = findExistingFast(heroCands);
-    rp.logoPath  = findExistingFast(logoCands);
-    rp.coverPath = findExistingFast(coverCands);
     if (findSidecars) {
         const bool hq = m_highQuality.load(std::memory_order_relaxed);
         if (!rp.heroPath.empty()) rp.heroSuCache = findSwitchUSidecarCache(rp.heroPath, false, hq);
         if (!rp.logoPath.empty()) rp.logoSuCache = findSwitchUSidecarCache(rp.logoPath, true, false);
+        rp.sidecarsProbed = true;
     }
     rp.probed = true;
     return rp;
 }
 
-SteamGridDbClient::ResolvedPaths SteamGridDbClient::resolveLocalPaths(const ArtRequest& req) {
+SteamGridDbClient::ResolvedPaths SteamGridDbClient::resolveLocalPathsCached(
+    const ArtRequest& req, bool findSidecars) {
+    ResolvedPaths cached;
+    bool haveCached = false;
     {
         std::lock_guard<std::mutex> lk(m_pathMutex);
         auto it = m_pathCache.find(req.key);
-        if (it != m_pathCache.end() && it->second.probed) return it->second;
+        if (it != m_pathCache.end() && it->second.probed) {
+            if (!findSidecars || it->second.sidecarsProbed) return it->second;
+            cached = it->second;
+            haveCached = true;
+        }
     }
 
-    ResolvedPaths rp = resolveLocalPathsImpl(req, true);
+    ResolvedPaths rp;
+    if (haveCached) {
+        rp = std::move(cached);
+        if (findSidecars && !rp.sidecarsProbed) {
+            const bool hq = m_highQuality.load(std::memory_order_relaxed);
+            if (!rp.heroPath.empty()) rp.heroSuCache = findSwitchUSidecarCache(rp.heroPath, false, hq);
+            if (!rp.logoPath.empty()) rp.logoSuCache = findSwitchUSidecarCache(rp.logoPath, true, false);
+            rp.sidecarsProbed = true;
+        }
+    } else {
+        rp = resolveLocalPathsImpl(req, findSidecars);
+    }
+
     {
         std::lock_guard<std::mutex> lk(m_pathMutex);
         m_pathCache[req.key] = rp;
     }
     return rp;
+}
+
+SteamGridDbClient::ResolvedPaths SteamGridDbClient::resolveLocalPaths(const ArtRequest& req) {
+    return resolveLocalPathsCached(req, true);
 }
 
 bool SteamGridDbClient::hasLocalBoth(const ArtTarget& t) const {
@@ -2382,7 +2885,7 @@ void SteamGridDbClient::evictNonCurrentArtForThumbs(nxui::GpuDevice& gpu) {
         logDiag("[thumb] vram evict -> used=%zu/%zu MiB",
                 static_cast<size_t>(gpu.imageMemoryUsed() / (1024u * 1024u)),
                 static_cast<size_t>(gpu.imageMemoryBudget() / (1024u * 1024u)));
-        flushDiagLogToDisk(false);
+        requestDiagFlush(false);
     }
 }
 
@@ -2563,6 +3066,9 @@ void SteamGridDbClient::setFocused(const ArtRequest& req) {
         bool shouldNotify = false;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
+            if (m_workerFocusedKey != req.key && m_activeCancel) {
+                m_activeCancel->store(true);
+            }
             m_workerFocusedKey = req.key;
             shouldNotify = !m_preloadExhausted && !m_ringExhausted;
             m_workerReadyForPrefetch = shouldNotify;
@@ -2575,7 +3081,7 @@ void SteamGridDbClient::setFocused(const ArtRequest& req) {
 
     // Tier 2: Non-evicting CPU RAM Cache Hit -> ~1.5 ms GPU upload on very next frame
     {
-        std::lock_guard<std::mutex> lk(m_mutex);
+        std::unique_lock<std::mutex> lk(m_mutex);
         m_workerFocusedKey = req.key;
         DecodedEntry ramHit;
         if (copyFromRamCacheLocked(req.key, ramHit)) {
@@ -2603,10 +3109,15 @@ void SteamGridDbClient::setFocused(const ArtRequest& req) {
             m_focusedApplied = true;
             m_focusedDispatched = false;
             m_debounceTimer = 0.f;
-            m_workerReadyForPrefetch = !m_preloadExhausted;
+            const bool shouldNotify = !m_preloadExhausted && !m_ringExhausted;
+            m_workerReadyForPrefetch = shouldNotify;
             m_pendingFocusedJob.reset();
             m_completedFocused.reset();
             setFocusedAccentTarget(nxui::Color{0.f, 0.f, 0.f, 0.f}, false);
+            if (shouldNotify) {
+                lk.unlock();
+                m_cv.notify_one();
+            }
             return;
         }
 
@@ -2754,9 +3265,9 @@ void SteamGridDbClient::forceRefresh(const ArtRequest& req) {
     }
     {
         std::lock_guard<std::mutex> lk(m_idCacheMutex);
-        const std::string norm = toLowerAscii(foldUtf8Title(!req.englishTitle.empty() ? req.englishTitle : req.title));
-        m_sgdbIdCache.erase(norm);
-        m_steamAppIdCache.erase(norm);
+        const std::string ckey = idCacheKey(req);
+        m_sgdbIdCache.erase(ckey);
+        m_steamAppIdCache.erase(ckey);
     }
     {
         std::lock_guard<std::mutex> lk(m_mutex);
@@ -2769,7 +3280,6 @@ void SteamGridDbClient::forceRefresh(const ArtRequest& req) {
         m_missingKeys.erase(key);
         m_preloadSkipped.erase(key);
         m_preloadAttempted.erase(key);
-        m_apiTriedKeys.erase(key);
         m_coverMissingKeys.erase(key);
         m_preloadExhausted = false; m_ringExhausted = false;
         syncGpuKeysLocked();
@@ -2791,18 +3301,31 @@ void SteamGridDbClient::forceRefresh(const ArtRequest& req) {
 
 void SteamGridDbClient::clearLocalCacheForKey(const std::string& key) {
     if (key.empty()) return;
-    // Remove ONLY generated art/raw files inside <kSgdbCacheDir>/<skey>; preserve kept/ & overrides!
-    const fs::path dir = fs::path(Config::kSgdbCacheDir) / sanitizeKey(key);
-    std::error_code ec;
-    if (fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
-        for (const auto& f : fs::directory_iterator(dir, ec)) {
-            const std::string fn = f.path().filename().string();
+    purgeSaveJobsForKey(key);
+
+    auto removeDirGenerated = [](const fs::path& dir) {
+        std::error_code ec;
+        if (!fs::exists(dir, ec) || ec || !fs::is_directory(dir, ec) || ec) return;
+        fs::directory_iterator it(dir, ec);
+        fs::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            const std::string fn = it->path().filename().string();
             if (fn == "kept" || fn == "sgdb_overrides.json") continue;
-            if (f.is_regular_file(ec) && isGeneratedArtFilename(fn)) {
-                fs::remove(f.path(), ec);
+            std::error_code fec;
+            if (it->is_regular_file(fec) && !fec && isGeneratedArtFilename(fn)) {
+                fs::remove(it->path(), fec);
             }
         }
+        ec.clear();
         fs::remove(dir, ec); // Removes dir only if empty
+    };
+
+    // Remove ONLY generated art/raw files inside <kSgdbCacheDir>/<skey>; preserve kept/ & overrides!
+    const std::string skey = sanitizeKey(key);
+    removeDirGenerated(fs::path(Config::kSgdbCacheDir) / skey);
+    const std::string legacy = legacySanitizeKey(key);
+    if (!legacy.empty() && legacy != skey) {
+        removeDirGenerated(fs::path(Config::kSgdbCacheDir) / legacy);
     }
 
     clearKeyFromGpu(key);
@@ -2830,9 +3353,13 @@ void SteamGridDbClient::clearLocalCacheForKey(const std::string& key) {
         m_missingKeys.erase(key);
         m_preloadSkipped.erase(key);
         m_preloadAttempted.erase(key);
-        m_apiTriedKeys.erase(key);
         m_coverMissingKeys.erase(key);
         m_preloadExhausted = false; m_ringExhausted = false;
+        if (m_workerFocusedKey == key) {
+            if (m_activeCancel) m_activeCancel->store(true);
+            m_pendingFocusedJob.reset();
+            m_completedFocused.reset();
+        }
         syncGpuKeysLocked();
     }
 
@@ -2850,6 +3377,99 @@ void SteamGridDbClient::clearLocalCacheForKey(const std::string& key) {
     }
 }
 
+void SteamGridDbClient::clearLocalCacheSlot(const std::string& key, ArtAssetType type) {
+    if (key.empty()) return;
+    purgeSaveJobsForKey(key, type);
+
+    auto removeSlotInDir = [&](const std::string& dir) {
+        std::error_code ec;
+        const std::string stem = slotFileStem(type);
+        for (const char* ext : {".img", ".png", ".jpg", ".jpeg", ".webp"}) {
+            fs::remove(dir + "/" + stem + ext, ec);
+            ec.clear();
+        }
+        if (type == ArtAssetType::Hero) {
+            fs::remove(dir + "/hero.1280x720.raw", ec); ec.clear();
+            fs::remove(dir + "/hero.640x360.raw", ec);  ec.clear();
+        } else if (type == ArtAssetType::Logo) {
+            fs::remove(dir + "/logo.chrysalis.raw", ec); ec.clear();
+        } else if (type == ArtAssetType::Cover) {
+            fs::remove(dir + "/cover.300x450.raw", ec); ec.clear();
+            for (const char* ext : {".img", ".png", ".jpg", ".jpeg", ".webp"}) {
+                fs::remove(dir + "/grid" + ext, ec);
+                ec.clear();
+            }
+        }
+    };
+
+    const std::string skey = sanitizeKey(key);
+    removeSlotInDir(std::string(Config::kSgdbCacheDir) + "/" + skey);
+    const std::string legacy = legacySanitizeKey(key);
+    if (!legacy.empty() && legacy != skey) {
+        removeSlotInDir(std::string(Config::kSgdbCacheDir) + "/" + legacy);
+    }
+
+    clearNegCacheForSlot(key, type);
+    {
+        std::lock_guard<std::mutex> lk(m_pathMutex);
+        m_pathCache.erase(key);
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_bulkMutex);
+        m_bgDiskSeenKeys.erase(key);
+    }
+    if (type == ArtAssetType::Hero || type == ArtAssetType::Cover) {
+        std::lock_guard<std::mutex> lk(m_accentMutex);
+        m_accentByKey.erase(key);
+    }
+
+    if (type == ArtAssetType::Cover) {
+        m_coverGpuCache.erase(key);
+        for (auto& s : m_sets) {
+            if (s.key == key) {
+                s.hasCover = false;
+                s.cover = nxui::Texture{};
+            }
+        }
+    } else if (type == ArtAssetType::Hero || type == ArtAssetType::Logo) {
+        clearKeyFromGpu(key);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = m_ramMap.find(key);
+        if (it != m_ramMap.end()) {
+            m_ramBytes -= it->second->approxBytes();
+            m_ramLru.erase(it->second);
+            m_ramMap.erase(it);
+        }
+        m_missingKeys.erase(key);
+        m_preloadSkipped.erase(key);
+        m_preloadAttempted.erase(key);
+        if (type == ArtAssetType::Cover) {
+            m_coverMissingKeys.erase(key);
+        }
+        m_preloadExhausted = false;
+        m_ringExhausted = false;
+        if (m_workerFocusedKey == key) {
+            if (m_activeCancel) m_activeCancel->store(true);
+            m_pendingFocusedJob.reset();
+            m_completedFocused.reset();
+        }
+        syncGpuKeysLocked();
+    }
+
+    if (key == m_focusedKey && type != ArtAssetType::Icon) {
+        ++m_focusGen;
+        m_uploading.reset();
+        m_focusedApplied = false;
+        m_focusedDispatched = false;
+        m_focusedForceNet = false;
+        m_debounceTimer = 0.f;
+        m_pendingElapsedSec = 0.f;
+    }
+}
+
 void SteamGridDbClient::clearAllLocalCache() {
     // 100% NON-BLOCKING on UI thread (ZERO join(), ZERO sleep_for(), ZERO sync fs::remove_all!)
     ++m_cacheGen;
@@ -2863,6 +3483,10 @@ void SteamGridDbClient::clearAllLocalCache() {
     m_autoCacheDownloaded.store(0, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(m_bulkMutex);
+        if (m_bulkItemCancel) {
+            m_bulkItemCancel->store(true, std::memory_order_release);
+            m_bulkItemCancel.reset();
+        }
         if (m_autoCacheCancel) {
             m_autoCacheCancel->store(true, std::memory_order_release);
             m_autoCacheCancel.reset();
@@ -2871,6 +3495,7 @@ void SteamGridDbClient::clearAllLocalCache() {
         m_autoCacheIdx = 0;
         m_autoCacheRunDownloaded = 0;
         m_autoCacheRunBaked = 0;
+        m_autoCacheNotBeforeMs = 0;
         if (m_bgDiskCancel) {
             m_bgDiskCancel->store(true);
             m_bgDiskCancel.reset();
@@ -2879,12 +3504,15 @@ void SteamGridDbClient::clearAllLocalCache() {
         m_bgDiskSeenKeys.clear();
     }
     m_bulkCv.notify_all();
-    m_candCancel.store(true);
     ++m_candGen;
     ++m_applyGen;
     {
         std::lock_guard<std::mutex> lk(m_candMutex);
-        if (m_candActiveCancel) m_candActiveCancel->store(true);
+        if (m_candSearchCancel) m_candSearchCancel->store(true);
+        for (auto& [k, tok] : m_candApplyCancels) {
+            if (tok) tok->store(true);
+        }
+        m_candApplyCancels.clear();
         m_candJobs.clear();
     }
 
@@ -2944,7 +3572,6 @@ void SteamGridDbClient::clearAllLocalCache() {
         m_missingKeys.clear();
         m_preloadSkipped.clear();
         m_preloadAttempted.clear();
-        m_apiTriedKeys.clear();
         m_workerReadyForPrefetch = false;
         m_preloadExhausted = false; m_ringExhausted = false;
         m_preloadLoaded.store(0);
@@ -2957,6 +3584,7 @@ void SteamGridDbClient::clearAllLocalCache() {
         m_saveQueueBytes = 0;
         m_saveClearRequested = true;
     }
+    m_saveSpaceCv.notify_all();
     m_saveCv.notify_one();
 }
 
@@ -3154,7 +3782,29 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
                     setFocusedAccentTarget(nxui::Color{0.f, 0.f, 0.f, 0.f}, false);
                 }
             } else if (!done.partial && (done.hero.valid() || done.logo.valid() || done.cover.valid())) {
-                putRamCacheLocked(std::move(done));
+                bool promoteInPlace = false;
+                const int existingGpu = findGpuSet(done.key);
+                if (existingGpu >= 0) {
+                    const auto& s = m_sets[existingGpu];
+                    const bool hasMore = (done.hero.valid() && !s.hasHero) ||
+                                         (done.logo.valid() && !s.hasLogo) ||
+                                         (done.cover.valid() && !s.hasCover);
+                    if (hasMore) {
+                        if (existingGpu == m_current && done.key == m_focusedKey) {
+                            promoteInPlace = true;
+                        } else {
+                            clearKeyFromGpu(done.key);
+                            syncGpuKeysLocked();
+                        }
+                    }
+                }
+                if (promoteInPlace) {
+                    putRamCacheLocked(done);
+                    done.generation = m_focusGen;
+                    m_uploading = std::move(done);
+                } else {
+                    putRamCacheLocked(std::move(done));
+                }
             }
         }
     }
@@ -3190,25 +3840,32 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
         }
     };
 
-    // Upload up to 2 ready Artwork Studio thumbnails per frame BEFORE any focused Hero upload
-    // so an in-flight Hero upload (early return below) NEVER blocks or skips preview uploads!
-    for (int uploaded = 0; uploaded < 2; ++uploaded) {
-        ThumbReady tr;
-        {
-            std::lock_guard<std::mutex> lk(m_candMutex);
-            if (m_thumbReady.empty()) break;
-            tr = std::move(m_thumbReady.front());
-            m_thumbReady.pop_front();
+    // Batch all GPU texture uploads in this frame (thumbs + hero/logo/cover + portrait covers)
+    // via a single command-buffer submission so 3+ textures never stall the 2-slot upload ring!
+    struct UploadBatchGuard {
+        nxui::GpuDevice& g;
+        bool active = false;
+        explicit UploadBatchGuard(nxui::GpuDevice& dev) : g(dev) {}
+        void begin() {
+            if (!active) {
+#ifdef NXUI_BACKEND_DEKO3D
+                g.beginTextureUploadBatch();
+#endif
+                active = true;
+            }
         }
-        const uint64_t curGen = m_thumbGen.load(std::memory_order_acquire);
-        if (tr.gen != curGen) continue;
-
-        // Guarantee >= 16 MiB GPU headroom BEFORE uploading any Artwork Studio thumbnail!
-        if (gpu.imageMemoryAvailable() < 16u * 1024u * 1024u) {
-            evictNonCurrentArtForThumbs(gpu);
+        ~UploadBatchGuard() {
+            if (active) {
+#ifdef NXUI_BACKEND_DEKO3D
+                g.endTextureUploadBatch();
+#endif
+            }
         }
+    } uploadBatch(gpu);
 
-        while (m_thumbGpuCache.size() >= m_maxThumbGpuSlots) {
+    auto evictThumbLruEntries = [&](size_t targetSize) {
+        std::vector<std::string> evictedUrls;
+        while (m_thumbGpuCache.size() > targetSize) {
             auto victim = m_thumbGpuCache.end();
             for (auto it = m_thumbGpuCache.begin(); it != m_thumbGpuCache.end(); ++it) {
                 if (victim == m_thumbGpuCache.end() || it->second.lastUsed < victim->second.lastUsed) {
@@ -3216,7 +3873,39 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
                 }
             }
             if (victim == m_thumbGpuCache.end()) break;
+            evictedUrls.push_back(victim->first);
             m_thumbGpuCache.erase(victim);
+        }
+        if (!evictedUrls.empty()) {
+            std::lock_guard<std::mutex> lk(m_candMutex);
+            for (const auto& u : evictedUrls) {
+                m_thumbCompletedUrls.erase(u);
+            }
+        }
+    };
+
+    // Upload up to 2 ready Artwork Studio thumbnails per frame BEFORE any focused Hero upload
+    // so an in-flight Hero upload (early return below) NEVER blocks or skips preview uploads!
+    bool poppedAnyThumb = false;
+    for (int uploaded = 0; uploaded < 2; ++uploaded) {
+        ThumbReady tr;
+        {
+            std::lock_guard<std::mutex> lk(m_candMutex);
+            if (m_thumbReady.empty()) break;
+            tr = std::move(m_thumbReady.front());
+            m_thumbReady.pop_front();
+            poppedAnyThumb = true;
+        }
+        const uint64_t curGen = m_thumbGen.load(std::memory_order_acquire);
+        if (tr.gen != curGen) continue;
+
+        // Guarantee >= 16 MiB effective GPU headroom BEFORE uploading any Artwork Studio thumbnail!
+        if (gpu.imageMemoryAvailableEffective() < 16u * 1024u * 1024u) {
+            evictNonCurrentArtForThumbs(gpu);
+        }
+
+        if (m_thumbGpuCache.size() >= m_maxThumbGpuSlots) {
+            evictThumbLruEntries(m_maxThumbGpuSlots > 0 ? m_maxThumbGpuSlots - 1 : 0);
         }
 
         ThumbGpuSlot slot;
@@ -3224,10 +3913,14 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
         if (!tr.failed && tr.img.valid()) {
             const int tw = tr.img.width;
             const int th = tr.img.height;
+            uploadBatch.begin();
             bool loaded = slot.tex.loadFromPixels(gpu, ren, tr.img.rgba.data(), tw, th);
             if (!loaded) {
-                // Emergency non-current hero/cover VRAM eviction + single retry
+                // Emergency non-current hero/cover + oldest thumbnail VRAM eviction + single retry
                 evictNonCurrentArtForThumbs(gpu);
+                if (m_thumbGpuCache.size() > 2) {
+                    evictThumbLruEntries(m_thumbGpuCache.size() / 2);
+                }
                 loaded = slot.tex.loadFromPixels(gpu, ren, tr.img.rgba.data(), tw, th);
             }
             slot.failed = !(loaded && slot.tex.valid());
@@ -3237,7 +3930,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
                             tw, th,
                             static_cast<size_t>(gpu.imageMemoryUsed()),
                             static_cast<size_t>(gpu.imageMemoryBudget()));
-                    flushDiagLogToDisk(true);
+                    requestDiagFlush(false);
                 }
             } else {
                 slot.errorText = "VRAM full";
@@ -3245,7 +3938,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
                         static_cast<size_t>(gpu.imageMemoryUsed()),
                         static_cast<size_t>(gpu.imageMemoryBudget()),
                         tw, th);
-                flushDiagLogToDisk(false);
+                requestDiagFlush(false);
                 std::lock_guard<std::mutex> lk(m_candMutex);
                 if (m_thumbGen.load(std::memory_order_acquire) == curGen) {
                     char ebuf[64];
@@ -3276,6 +3969,14 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
         // Always bump m_thumbVersion on BOTH upload success AND failure so UI refreshes immediately!
         m_thumbVersion.fetch_add(1, std::memory_order_relaxed);
     }
+    if (poppedAnyThumb) {
+        bool wakeCand = false;
+        {
+            std::lock_guard<std::mutex> lk(m_candMutex);
+            wakeCand = hasNextWantedThumbLocked();
+        }
+        if (wakeCand) m_candCv.notify_one();
+    }
 
     // Atomic 1-frame GPU upload of Hero + Logo + Cover
     if (m_uploading) {
@@ -3295,6 +3996,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
                 if (!(inPlace && target.hasHero && target.hero.valid())) {
                     const int hw = m_uploading->hero.width;
                     const int hh = m_uploading->hero.height;
+                    uploadBatch.begin();
                     target.hasHero = target.hero.loadFromPixels(
                         gpu, ren, m_uploading->hero.rgba.data(), hw, hh);
                     logDiag("[hero] upload key=%s slot=%d hero=%dx%d ok=%d dec=%ldms",
@@ -3310,6 +4012,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
 
             if (m_uploading->logo.valid()) {
                 if (!(inPlace && target.hasLogo && target.logo.valid())) {
+                    uploadBatch.begin();
                     target.hasLogo = target.logo.loadFromPixels(
                         gpu, ren,
                         m_uploading->logo.rgba.data(),
@@ -3325,6 +4028,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
 
             if (m_uploading->cover.valid()) {
                 if (!(inPlace && target.hasCover && target.cover.valid())) {
+                    uploadBatch.begin();
                     target.hasCover = target.cover.loadFromPixels(
                         gpu, ren,
                         m_uploading->cover.rgba.data(),
@@ -3374,6 +4078,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
             m_coverGpuCache.erase(victim);
         }
         CoverGpuSlot slot;
+        uploadBatch.begin();
         slot.valid = slot.tex.loadFromPixels(gpu, ren, cr.img.rgba.data(), cr.img.width, cr.img.height);
         slot.lastUsed = ++m_coverLruCounter;
         if (slot.valid) {
@@ -3478,8 +4183,7 @@ void SteamGridDbClient::requestCover(const ArtRequest& req) {
 
     std::lock_guard<std::mutex> lk(m_mutex);
     if (m_coverQueuedKeys.count(req.key) > 0) return;
-    const bool canNetwork = m_autoFetch || m_zeroKeyFallback.load();
-    if (m_coverMissingKeys.count(req.key) > 0 && !canNetwork) return;
+    if (m_coverMissingKeys.count(req.key) > 0) return;
 
     // Fast path: if already decoded in RAM cache with a valid cover, hand straight to UI upload queue!
     auto ramIt = m_ramMap.find(req.key);
@@ -3508,7 +4212,8 @@ void SteamGridDbClient::requestCover(const ArtRequest& req) {
 
 SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
     const std::string& url, bool withAuth, const std::string& apiKey,
-    const std::atomic<bool>* cancel, bool isSgdbApi, bool bypassBackoff) const {
+    const std::atomic<bool>* cancel, bool isSgdbApi, bool bypassBackoff,
+    void* overrideCurl) const {
     HttpResult resOut;
     if (url.empty() || m_stop.load() || m_clearing.load() || (cancel && cancel->load())) return resOut;
 
@@ -3528,23 +4233,27 @@ SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
         return resOut;
     }
 
-    // Serialize ALL HTTP transfers under ONE mutex with a persistent keep-alive CURL* handle:
-    // reuses warm TCP/TLS connections across requests (zero extra BSD sockets / TLS RAM spikes!).
-    std::unique_lock<std::mutex> httpLk(m_httpMutex);
-    if (m_stop.load() || m_clearing.load() || (cancel && cancel->load())) {
-        return resOut;
+    // Use caller-owned dedicated CURL* (e.g. Artwork Studio candCurl / gameSearch) without
+    // contending on m_httpMutex; otherwise serialize on m_sharedCurl.
+    std::unique_lock<std::mutex> httpLk(m_httpMutex, std::defer_lock);
+    CURL* curl = static_cast<CURL*>(overrideCurl);
+    if (!curl) {
+        httpLk.lock();
+        if (m_stop.load() || m_clearing.load() || (cancel && cancel->load())) {
+            return resOut;
+        }
+        if (!m_sharedCurl) {
+            m_sharedCurl = curl_easy_init();
+        }
+        curl = static_cast<CURL*>(m_sharedCurl);
     }
-
-    if (!m_sharedCurl) {
-        m_sharedCurl = curl_easy_init();
-    }
-    CURL* curl = static_cast<CURL*>(m_sharedCurl);
     if (!curl) return resOut;
     curl_easy_reset(curl);
 
+    const bool hasBearer = (withAuth && !apiKey.empty());
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Accept: application/json");
-    if (withAuth && !apiKey.empty()) {
+    if (hasBearer) {
         std::string auth = "Authorization: Bearer " + apiKey;
         headers = curl_slist_append(headers, auth.c_str());
     }
@@ -3578,7 +4287,7 @@ SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 250L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 10L);
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.1.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.2.0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resOut.body);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerRetryAfterCb);
@@ -3599,7 +4308,8 @@ SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
         resOut.body.clear();
         resOut.retryAfterSec = 0;
     };
-    const CURLcode rc = performTlsRequest(curl, url, resetCb, &m_stop, cancel, &m_clearing);
+    const CURLcode rc = performTlsRequest(curl, url, resetCb, &m_stop, cancel, &m_clearing,
+                                          nullptr, 0, /*allowInsecureFallback=*/!hasBearer);
     resOut.curlRc = static_cast<int>(rc);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resOut.status);
 
@@ -3607,7 +4317,7 @@ SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
     curl_easy_reset(curl);
     curlGuard.c = nullptr;
     if (curlGuard.h) { curl_slist_free_all(curlGuard.h); curlGuard.h = nullptr; }
-    httpLk.unlock();
+    if (httpLk.owns_lock()) httpLk.unlock();
 
     if (rc == CURLE_ABORTED_BY_CALLBACK) {
         resOut.status = 0;
@@ -3621,7 +4331,7 @@ SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
         if (!bypassBackoff) recordHostError(host);
         if (isSgdbApi) {
             logDiag("[sgdb] http fail host=%s rc=%d (%s)", host.c_str(), static_cast<int>(rc), curl_easy_strerror(rc));
-            flushDiagLogToDisk(false);
+            requestDiagFlush(false);
         }
         return resOut;
     }
@@ -3631,13 +4341,13 @@ SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
         m_authError.store(true);
         resOut.body.clear();
         logDiag("[sgdb] auth error HTTP %ld", resOut.status);
-        flushDiagLogToDisk(true);
+        requestDiagFlush(true);
     } else if (isSgdbApi && resOut.status == 429) {
         const int waitSec = resOut.retryAfterSec > 0 ? resOut.retryAfterSec : 12;
         m_sgdbRateLimitUntilSec.store(nowSteadySec() + waitSec);
         resOut.body.clear();
         logDiag("[sgdb] rate limited 429, backoff %ds", waitSec);
-        flushDiagLogToDisk(false);
+        requestDiagFlush(false);
     } else if (!resOut.ok()) {
         resOut.body.clear();
     }
@@ -3680,7 +4390,7 @@ bool SteamGridDbClient::downloadBytes(const std::string& url, std::vector<uint8_
         const std::atomic<bool>* clearing;
     } ctx{&m_stop, cancel, &m_clearing};
 
-    VectorWriteCtx wctx{&outBytes, maxBytes};
+    VectorWriteCtx wctx{curl, &outBytes, maxBytes, false};
     int retryAfter = 0;
     HeaderParseCtx hctx{&retryAfter, nullptr, &outBytes};
 
@@ -3771,7 +4481,8 @@ std::vector<int> SteamGridDbClient::resolveSgdbGameIds(const ArtRequest& req,
                                                        bool& outNetworkError,
                                                        bool bypassBackoff,
                                                        long* outLastHttp,
-                                                       int* outLastCurlRc) {
+                                                       int* outLastCurlRc,
+                                                       void* overrideCurl) {
     outNetworkError = false;
     if (outLastHttp) *outLastHttp = 0;
     if (outLastCurlRc) *outLastCurlRc = 0;
@@ -3801,7 +4512,7 @@ std::vector<int> SteamGridDbClient::resolveSgdbGameIds(const ArtRequest& req,
         }
     }
 
-    const std::string cacheKey = toLowerAscii(foldUtf8Title(queries[0])) + (req.isHomebrew ? "|hb" : "");
+    const std::string cacheKey = idCacheKey(req);
     {
         std::lock_guard<std::mutex> lk(m_idCacheMutex);
         auto it = m_sgdbIdCache.find(cacheKey);
@@ -3823,7 +4534,7 @@ std::vector<int> SteamGridDbClient::resolveSgdbGameIds(const ArtRequest& req,
         if (m_stop.load() || (cancel && cancel->load())) return {};
         const std::string url =
             "https://www.steamgriddb.com/api/v2/search/autocomplete/" + urlEncode(q);
-        HttpResult r = httpGetEx(url, true, apiKey, cancel, true, bypassBackoff);
+        HttpResult r = httpGetEx(url, true, apiKey, cancel, true, bypassBackoff, overrideCurl);
         if (outLastHttp) *outLastHttp = r.status;
         if (outLastCurlRc) *outLastCurlRc = r.curlRc;
         if (r.status == 0 || r.status == 429 || r.status >= 500 || r.status == 401 || r.status == 403) {
@@ -3911,7 +4622,7 @@ std::vector<int> SteamGridDbClient::resolveSgdbGameIds(const ArtRequest& req,
 std::vector<SgdbCandidate> SteamGridDbClient::querySgdbCandidatesForGame(
     int gameId, ArtAssetType type, const std::string& apiKey, bool forPicker,
     const std::atomic<bool>* cancel, bool& outNetworkError, bool bypassBackoff,
-    long* outLastHttp, int* outLastCurlRc) const {
+    long* outLastHttp, int* outLastCurlRc, void* overrideCurl) const {
     outNetworkError = false;
     if (outLastHttp) *outLastHttp = 0;
     if (outLastCurlRc) *outLastCurlRc = 0;
@@ -3953,12 +4664,10 @@ std::vector<SgdbCandidate> SteamGridDbClient::querySgdbCandidatesForGame(
             break;
 
         case ArtAssetType::Cover:
-            queries.push_back({base + "grids/game/" + std::to_string(gameId) +
-                               "?dimensions=600x900&types=static&mimes=image/png,image/jpeg,image/webp"
-                               "&nsfw=false&humor=false&limit=" + std::to_string(limit), false});
+            // Combined portrait grid query (600x900 still ranks +50000 above 342x482/660x930)
             queries.push_back({base + "grids/game/" + std::to_string(gameId) +
                                "?dimensions=600x900,342x482,660x930&types=static&mimes=image/png,image/jpeg,image/webp"
-                               "&nsfw=false&humor=false&limit=" + std::to_string(limit), !forPicker});
+                               "&nsfw=false&humor=false&limit=" + std::to_string(limit), false});
             queries.push_back({base + "grids/game/" + std::to_string(gameId) +
                                "?types=static&limit=" + std::to_string(limit), true});
             break;
@@ -3969,10 +4678,10 @@ std::vector<SgdbCandidate> SteamGridDbClient::querySgdbCandidatesForGame(
             queries.push_back({base + "grids/game/" + std::to_string(gameId) +
                                "?dimensions=512x512,1024x1024&types=static&mimes=image/png,image/jpeg,image/webp"
                                "&nsfw=false&humor=false&limit=" + std::to_string(limit), false});
-            queries.push_back({base + "grids/game/" + std::to_string(gameId) +
-                               "?dimensions=512x512,1024x1024&types=static&limit=" + std::to_string(limit), !forPicker});
             queries.push_back({base + "icons/game/" + std::to_string(gameId) +
                                "?types=static&mimes=image/png,image/jpeg,image/webp&limit=" + std::to_string(limit), false});
+            queries.push_back({base + "grids/game/" + std::to_string(gameId) +
+                               "?dimensions=512x512,1024x1024&types=static&limit=" + std::to_string(limit), true});
             queries.push_back({base + "grids/game/" + std::to_string(gameId) +
                                "?types=static&limit=" + std::to_string(limit), true});
             break;
@@ -4002,7 +4711,7 @@ std::vector<SgdbCandidate> SteamGridDbClient::querySgdbCandidatesForGame(
         if (m_stop.load() || (cancel && cancel->load())) return {};
         if (qs.onlyIfEmpty && !ranked.empty()) continue;
 
-        HttpResult r = httpGetEx(qs.url, true, apiKey, cancel, true, bypassBackoff);
+        HttpResult r = httpGetEx(qs.url, true, apiKey, cancel, true, bypassBackoff, overrideCurl);
         if (outLastHttp) *outLastHttp = r.status;
         if (outLastCurlRc) *outLastCurlRc = r.curlRc;
         if (r.status == 0 || r.status == 429 || r.status >= 500 || r.status == 401 || r.status == 403) {
@@ -4117,7 +4826,7 @@ std::vector<SgdbCandidate> SteamGridDbClient::querySgdbCandidatesForGame(
 }
 
 int SteamGridDbClient::resolveSteamAppId(const ArtRequest& req, const std::atomic<bool>* cancel,
-                                         bool bypassBackoff, bool* outNetErr) {
+                                         bool bypassBackoff, bool* outNetErr, void* overrideCurl) {
     if (outNetErr) *outNetErr = false;
     int queryYear = 0;
     const auto queries = buildSearchQueries(req, queryYear);
@@ -4128,7 +4837,7 @@ int SteamGridDbClient::resolveSteamAppId(const ArtRequest& req, const std::atomi
         if (qWords.size() == 1 && isGenericHomebrewWord(qWords[0])) return -1;
     }
 
-    const std::string cacheKey = toLowerAscii(foldUtf8Title(queries[0])) + (req.isHomebrew ? "|hb" : "");
+    const std::string cacheKey = idCacheKey(req);
     {
         std::lock_guard<std::mutex> lk(m_idCacheMutex);
         auto it = m_steamAppIdCache.find(cacheKey);
@@ -4147,7 +4856,7 @@ int SteamGridDbClient::resolveSteamAppId(const ArtRequest& req, const std::atomi
         const std::string url =
             "https://store.steampowered.com/api/storesearch/?term=" + urlEncode(queries[qi]) +
             "&l=english&cc=US";
-        HttpResult r = httpGetEx(url, false, "", cancel, false, bypassBackoff);
+        HttpResult r = httpGetEx(url, false, "", cancel, false, bypassBackoff, overrideCurl);
         if (r.status == 0 || r.status == 429 || r.status >= 500) {
             if (outNetErr) *outNetErr = true;
             return -1; // Transient error — don't negative-cache!
@@ -4216,10 +4925,9 @@ bool SteamGridDbClient::fetchSlotFromSgdb(const ArtRequest& req,
     bool anyNetErr = false;
     bool hadConfirmed200Empty = false;
     std::vector<uint8_t> fallbackOpaqueBytes;
-    img::DecodedImage fallbackOpaqueImg;
 
     for (int gid : gameIds) {
-        if (m_stop.load() || (cancel && cancel->load())) return false;
+        if (m_stop.load() || m_clearing.load() || (cancel && cancel->load())) return false;
         bool netErr = false;
         auto cands = querySgdbCandidatesForGame(gid, type, apiKey, false, cancel, netErr, bypassBackoff);
         if (netErr) { anyNetErr = true; break; }
@@ -4230,7 +4938,7 @@ bool SteamGridDbClient::fetchSlotFromSgdb(const ArtRequest& req,
 
         int tried = 0;
         for (const auto& c : cands) {
-            if (tried >= 5 || m_stop.load() || (cancel && cancel->load())) break;
+            if (tried >= 5 || m_stop.load() || m_clearing.load() || (cancel && cancel->load())) break;
             ++tried;
 
             std::vector<uint8_t> bytes;
@@ -4243,40 +4951,51 @@ bool SteamGridDbClient::fetchSlotFromSgdb(const ArtRequest& req,
             img::DecodedImage baked = bakeAssetFromBytes(bytes, type, /*rejectRemovedNotice=*/true, &edgesClear);
             if (!baked.valid()) continue;
 
-            // For logos, prefer true transparent edges; remember opaque fallback in case none are transparent
+            // For logos, prefer true transparent edges; keep only compressed bytes (not decoded pixels)
+            // as opaque fallback to avoid holding both buffers across extra candidate downloads!
             if (type == ArtAssetType::Logo && !edgesClear && tried < 3) {
-                if (!fallbackOpaqueImg.valid()) {
+                if (fallbackOpaqueBytes.empty()) {
                     fallbackOpaqueBytes = std::move(bytes);
-                    fallbackOpaqueImg = std::move(baked);
                 }
                 continue;
             }
 
-            if (writeAtomicFile(dstPath, bytes.data(), bytes.size())) {
+            if (m_stop.load() || m_clearing.load() || (cancel && cancel->load())) return false;
+            const size_t srcBytes = bytes.size();
+            const bool wrote = writeAtomicFile(dstPath, bytes.data(), srcBytes);
+            std::vector<uint8_t>().swap(bytes);
+            if (wrote) {
                 if (type == ArtAssetType::Hero) {
                     std::error_code ec;
                     fs::remove(cacheDir + (hq ? "/hero.640x360.raw" : "/hero.1280x720.raw"), ec);
                 }
                 if (decodeImage) {
-                    enqueueDiskSave(rawPath, bytes.size(), baked);
+                    enqueueDiskSave(rawPath, srcBytes, baked);
                     outImg = std::move(baked);
-                } else if (!m_stop.load() && !m_clearing.load() && !(cancel && cancel->load())) {
-                    saveChrysalisRaw(rawPath, bytes.size(), baked);
+                } else {
+                    enqueueDiskSaveWithBackpressure(rawPath, srcBytes, std::move(baked), cancel);
                 }
                 return true;
             }
         }
     }
 
-    if (fallbackOpaqueImg.valid() &&
-        writeAtomicFile(dstPath, fallbackOpaqueBytes.data(), fallbackOpaqueBytes.size())) {
-        if (decodeImage) {
-            enqueueDiskSave(rawPath, fallbackOpaqueBytes.size(), fallbackOpaqueImg);
-            outImg = std::move(fallbackOpaqueImg);
-        } else if (!m_stop.load() && !m_clearing.load() && !(cancel && cancel->load())) {
-            saveChrysalisRaw(rawPath, fallbackOpaqueBytes.size(), fallbackOpaqueImg);
+    if (!fallbackOpaqueBytes.empty() && !m_stop.load() && !m_clearing.load() && !(cancel && cancel->load())) {
+        img::DecodedImage fallbackImg = bakeAssetFromBytes(fallbackOpaqueBytes, type, /*rejectRemovedNotice=*/true, nullptr);
+        if (fallbackImg.valid()) {
+            const size_t srcBytes = fallbackOpaqueBytes.size();
+            const bool wrote = writeAtomicFile(dstPath, fallbackOpaqueBytes.data(), srcBytes);
+            std::vector<uint8_t>().swap(fallbackOpaqueBytes);
+            if (wrote) {
+                if (decodeImage) {
+                    enqueueDiskSave(rawPath, srcBytes, fallbackImg);
+                    outImg = std::move(fallbackImg);
+                } else {
+                    enqueueDiskSaveWithBackpressure(rawPath, srcBytes, std::move(fallbackImg), cancel);
+                }
+                return true;
+            }
         }
-        return true;
     }
 
     // Confirmed miss ONLY on HTTP 200 with 0 results and zero transport/TLS/HTTP errors!
@@ -4330,16 +5049,20 @@ bool SteamGridDbClient::fetchSlotZeroKey(const ArtRequest& req, ArtAssetType typ
         img::DecodedImage baked = bakeAssetFromBytes(bytes, type, /*rejectRemovedNotice=*/true, nullptr);
         if (!baked.valid()) return false;
 
-        if (!writeAtomicFile(dstPath, bytes.data(), bytes.size())) return false;
+        if (m_stop.load() || m_clearing.load() || (cancel && cancel->load())) return false;
+        const size_t srcBytes = bytes.size();
+        const bool wrote = writeAtomicFile(dstPath, bytes.data(), srcBytes);
+        std::vector<uint8_t>().swap(bytes);
+        if (!wrote) return false;
         if (type == ArtAssetType::Hero) {
             std::error_code ec;
             fs::remove(cacheDir + (hq ? "/hero.640x360.raw" : "/hero.1280x720.raw"), ec);
         }
         if (decodeImage) {
-            enqueueDiskSave(rawPath, bytes.size(), baked);
+            enqueueDiskSave(rawPath, srcBytes, baked);
             outImg = std::move(baked);
-        } else if (!m_stop.load() && !m_clearing.load() && !(cancel && cancel->load())) {
-            saveChrysalisRaw(rawPath, bytes.size(), baked);
+        } else {
+            enqueueDiskSaveWithBackpressure(rawPath, srcBytes, std::move(baked), cancel);
         }
         return true;
     };
@@ -4501,7 +5224,7 @@ bool SteamGridDbClient::fetchFromApi(const ArtRequest& req, bool forceNetwork,
 
         if (ok) {
             downloadedAny = true;
-            clearNegCacheForKey(req.key);
+            clearNegCacheForSlot(req.key, type);
         } else if (forceNetwork) {
             // Safe refresh fallback: restore previous kept/ art if network refresh failed/taken down!
             if (restoreFromKept(req.key, type)) {
@@ -4511,8 +5234,9 @@ bool SteamGridDbClient::fetchFromApi(const ArtRequest& req, bool forceNetwork,
             }
         } else if (!sgdbNetErr && !zeroKeyNetErr && !m_authError.load() &&
                    !(cancel && cancel->load()) && !m_stop.load()) {
-            // NEVER negative-cache on network/TLS/HTTP error — ONLY on confirmed HTTP 200 with 0 results!
-            if (!useSgdb || sgdbHardMiss) {
+            // NEVER negative-cache on network/TLS/HTTP error, and NEVER persist 24h neg-cache
+            // when SGDB was skipped purely because autoFetch==false while an API key is configured!
+            if ((useSgdb && sgdbHardMiss) || (!useSgdb && apiKey.empty())) {
                 markNegCached(req.key, type);
             }
         }
@@ -4681,18 +5405,23 @@ void SteamGridDbClient::workerLoop() {
             std::atomic<bool>& flag;
             std::atomic<bool>& focusedFlag;
             bool isFocusedJob;
+            std::mutex& saveMu;
             std::condition_variable& saveCv;
-            BusyGuard(std::atomic<bool>& f, std::atomic<bool>& ff, bool foc, std::condition_variable& cv)
-                : flag(f), focusedFlag(ff), isFocusedJob(foc), saveCv(cv) {
+            BusyGuard(std::atomic<bool>& f, std::atomic<bool>& ff, bool foc,
+                      std::mutex& mu, std::condition_variable& cv)
+                : flag(f), focusedFlag(ff), isFocusedJob(foc), saveMu(mu), saveCv(cv) {
                 flag.store(true);
                 if (isFocusedJob) focusedFlag.store(true);
             }
             ~BusyGuard() {
-                if (isFocusedJob) focusedFlag.store(false);
-                flag.store(false);
+                {
+                    std::lock_guard<std::mutex> lk(saveMu);
+                    if (isFocusedJob) focusedFlag.store(false);
+                    flag.store(false);
+                }
                 saveCv.notify_one();
             }
-        } busyGuard(m_busy, m_focusedBusy, job.isFocused, m_saveCv);
+        } busyGuard(m_busy, m_focusedBusy, job.isFocused, m_saveMutex, m_saveCv);
 
         // ── Cover-only job for CinemaCovers grid ─────────────────────────────
         if (job.coverOnly) {
@@ -4817,22 +5546,29 @@ void SteamGridDbClient::workerLoop() {
         }
 
         if (!cancelledLocal && wantNetworkFetch) {
-            // Instantly preempt background auto-cache / bgDisk so the currently highlighted game
+            // Instantly preempt background auto-cache / bulk / bgDisk so the currently highlighted game
             // never waits behind a background download on m_httpMutex!
             struct FocusNetGuard {
                 std::atomic<bool>& flag;
+                std::mutex& bulkMu;
                 std::condition_variable& bulkCv;
-                explicit FocusNetGuard(std::atomic<bool>& f, std::condition_variable& cv)
-                    : flag(f), bulkCv(cv) {
+                explicit FocusNetGuard(std::atomic<bool>& f, std::mutex& mu, std::condition_variable& cv)
+                    : flag(f), bulkMu(mu), bulkCv(cv) {
                     flag.store(true, std::memory_order_release);
                 }
                 ~FocusNetGuard() {
-                    flag.store(false, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(bulkMu);
+                        flag.store(false, std::memory_order_release);
+                    }
                     bulkCv.notify_all();
                 }
-            } focusGuard(m_focusedNetWanted, m_bulkCv);
+            } focusGuard(m_focusedNetWanted, m_bulkMutex, m_bulkCv);
             {
                 std::lock_guard<std::mutex> blkLk(m_bulkMutex);
+                if (m_bulkItemCancel) {
+                    m_bulkItemCancel->store(true, std::memory_order_release);
+                }
                 if (m_autoCacheCancel) {
                     m_autoCacheCancel->store(true, std::memory_order_release);
                 }
@@ -4907,8 +5643,9 @@ void SteamGridDbClient::workerLoop() {
                 m_saveJobs.clear();
                 m_saveQueueBytes = 0;
             }
+            m_saveSpaceCv.notify_all();
             logDiag("[hero] OOM caught in workerLoop; trimmed caches");
-            flushDiagLogToDisk(false);
+            requestDiagFlush(false);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         } catch (...) {
             m_focusedBusy.store(false);
@@ -4940,6 +5677,7 @@ void SteamGridDbClient::enqueueBgDiskCache(const ArtRequest& req, bool wantHero,
         if (m_bulkStatus.active || m_autoCacheActive.load(std::memory_order_acquire)) return;
         if (m_bgDiskSeenKeys.count(req.key) > 0) return;
         if (m_bgDiskQueue.size() >= kMaxBgDiskQueue) {
+            m_bgDiskSeenKeys.erase(m_bgDiskQueue.front().req.key);
             m_bgDiskQueue.pop_front();
         }
         m_bgDiskSeenKeys.insert(req.key);
@@ -4954,6 +5692,9 @@ void SteamGridDbClient::setArtPickerActive(bool active) {
     if (prev == active) return;
     if (active) {
         std::lock_guard<std::mutex> lk(m_bulkMutex);
+        if (m_bulkItemCancel) {
+            m_bulkItemCancel->store(true, std::memory_order_release);
+        }
         if (m_autoCacheCancel) {
             m_autoCacheCancel->store(true, std::memory_order_release);
         }
@@ -4962,7 +5703,13 @@ void SteamGridDbClient::setArtPickerActive(bool active) {
             m_bgDiskCancel.reset();
         }
     } else {
+        {
+            std::lock_guard<std::mutex> lk(m_bulkMutex);
+        }
         m_bulkCv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(m_candMutex);
+        }
         m_candCv.notify_one();
     }
 }
@@ -5012,6 +5759,7 @@ void SteamGridDbClient::startAutoLibraryCache(std::vector<ArtTarget> targets) {
             m_autoCacheIdx = 0;
             m_autoCacheRunDownloaded = 0;
             m_autoCacheRunBaked = 0;
+            m_autoCacheNotBeforeMs = 0;
             m_autoCacheDone.store(0, std::memory_order_release);
             m_autoCacheTotal.store(0, std::memory_order_release);
             m_autoCacheDownloaded.store(0, std::memory_order_release);
@@ -5024,6 +5772,8 @@ void SteamGridDbClient::startAutoLibraryCache(std::vector<ArtTarget> targets) {
         m_autoCacheIdx = 0;
         m_autoCacheRunDownloaded = 0;
         m_autoCacheRunBaked = 0;
+        // Defer auto-cache SD walk by 2.5s so boot first-screen icons & focused hero settle uncontested!
+        m_autoCacheNotBeforeMs = nowSteadyMs() + 2500;
         m_autoCacheDone.store(0, std::memory_order_release);
         m_autoCacheTotal.store(static_cast<int>(totalTargets), std::memory_order_release);
         m_autoCacheDownloaded.store(0, std::memory_order_release);
@@ -5033,7 +5783,7 @@ void SteamGridDbClient::startAutoLibraryCache(std::vector<ArtTarget> targets) {
     logDiag("[autocache] start total=%zu apiKey=%d zeroKey=%d hq=%d",
             totalTargets, hasKey ? 1 : 0, m_zeroKeyFallback.load() ? 1 : 0,
             m_highQuality.load(std::memory_order_relaxed) ? 1 : 0);
-    flushDiagLogToDisk(true);
+    requestDiagFlush(true);
     m_bulkCv.notify_all();
 }
 
@@ -5072,7 +5822,6 @@ void SteamGridDbClient::startFetchAll(std::vector<ArtTarget> targets) {
         m_missingKeys.clear();
         m_preloadSkipped.clear();
         m_preloadAttempted.clear();
-        m_apiTriedKeys.clear();
         m_coverMissingKeys.clear();
         m_preloadExhausted = false;
         m_ringExhausted = false;
@@ -5082,6 +5831,10 @@ void SteamGridDbClient::startFetchAll(std::vector<ArtTarget> targets) {
     {
         std::lock_guard<std::mutex> lk(m_bulkMutex);
         if (m_bulkBatchCancel) m_bulkBatchCancel->store(true);
+        if (m_bulkItemCancel) {
+            m_bulkItemCancel->store(true, std::memory_order_release);
+            m_bulkItemCancel.reset();
+        }
         // Cleanly take over from any active background auto-library cache pass
         m_autoCacheGen.fetch_add(1, std::memory_order_acq_rel);
         if (m_autoCacheCancel) {
@@ -5092,6 +5845,7 @@ void SteamGridDbClient::startFetchAll(std::vector<ArtTarget> targets) {
         m_autoCacheIdx = 0;
         m_autoCacheRunDownloaded = 0;
         m_autoCacheRunBaked = 0;
+        m_autoCacheNotBeforeMs = 0;
         m_autoCacheDone.store(m_autoCacheTotal.load(std::memory_order_relaxed), std::memory_order_release);
         m_autoCacheActive.store(false, std::memory_order_release);
         if (m_bgDiskCancel) {
@@ -5114,7 +5868,7 @@ void SteamGridDbClient::startFetchAll(std::vector<ArtTarget> targets) {
     logDiag("[bulk] start total=%zu apiKey=%d zeroKey=%d cover=%d",
             totalTargets, hasKey ? 1 : 0, m_zeroKeyFallback.load() ? 1 : 0,
             m_coverPreloadEnabled.load(std::memory_order_relaxed) ? 1 : 0);
-    flushDiagLogToDisk(true);
+    requestDiagFlush(true);
     m_bulkCv.notify_all();
 }
 
@@ -5125,6 +5879,10 @@ void SteamGridDbClient::cancelFetchAll() {
     {
         std::lock_guard<std::mutex> lk(m_bulkMutex);
         if (m_bulkBatchCancel) m_bulkBatchCancel->store(true);
+        if (m_bulkItemCancel) {
+            m_bulkItemCancel->store(true, std::memory_order_release);
+            m_bulkItemCancel.reset();
+        }
         m_bulkStatus.active = false;
         m_bulkStatus.currentTitle.clear();
     }
@@ -5157,11 +5915,13 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
             auto hasExplicit = [&]() {
                 return !m_clearing.load() &&
                        !m_bulkCancel.load() &&
+                       !m_artPickerActive.load(std::memory_order_acquire) &&
+                       !m_focusedNetWanted.load(std::memory_order_acquire) &&
                        m_bulkBatchGen != lastProcessedGen &&
                        m_bulkBatchGen == m_bulkGen.load() &&
                        !m_bulkTargets.empty();
             };
-            auto hasAutoCache = [&]() {
+            auto autoCachePending = [&]() {
                 return !m_clearing.load() &&
                        !m_bulkStatus.active &&
                        !m_artPickerActive.load(std::memory_order_acquire) &&
@@ -5169,6 +5929,9 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                        m_autoCacheActive.load(std::memory_order_acquire) &&
                        m_autoCacheBatchGen == m_autoCacheGen.load(std::memory_order_acquire) &&
                        m_autoCacheIdx < m_autoCacheTargets.size();
+            };
+            auto hasAutoCacheReady = [&]() {
+                return autoCachePending() && nowSteadyMs() >= m_autoCacheNotBeforeMs;
             };
             auto hasBg = [&]() {
                 return !m_clearing.load() &&
@@ -5179,9 +5942,16 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                        !m_autoCacheActive.load(std::memory_order_acquire) &&
                        !m_bgDiskQueue.empty();
             };
-            m_bulkCv.wait(lk, [&] {
-                return m_stop.load() || hasExplicit() || hasAutoCache() || hasBg();
-            });
+            while (!m_stop.load() && !hasExplicit() && !hasAutoCacheReady() && !hasBg()) {
+                if (autoCachePending() && m_autoCacheNotBeforeMs > nowSteadyMs()) {
+                    const int64_t waitMs = std::min<int64_t>(500, m_autoCacheNotBeforeMs - nowSteadyMs());
+                    m_bulkCv.wait_for(lk, std::chrono::milliseconds(std::max<int64_t>(10, waitMs)));
+                } else {
+                    m_bulkCv.wait(lk, [&] {
+                        return m_stop.load() || hasExplicit() || autoCachePending() || hasBg();
+                    });
+                }
+            }
             if (m_stop.load()) break;
 
             if (hasExplicit()) {
@@ -5190,7 +5960,7 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                 batchCancel = m_bulkBatchCancel;
                 totalCount = m_bulkTargets.size();
                 runExplicitBulk = true;
-            } else if (hasAutoCache()) {
+            } else if (hasAutoCacheReady()) {
                 myAutoGen = m_autoCacheBatchGen;
                 runAutoCache = true;
             } else if (hasBg()) {
@@ -5218,18 +5988,50 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
             int errCount = 0;
             int processedSinceFlush = 0;
 
+            size_t idx = m_bulkNextIdx.load();
             while (!m_stop.load() && !m_clearing.load() && !m_bulkCancel.load() &&
-                   m_bulkGen.load() == myGen && !(batchCancel && batchCancel->load())) {
-                const size_t idx = m_bulkNextIdx.fetch_add(1);
-                if (idx >= totalCount) break;
+                   m_bulkGen.load() == myGen && !(batchCancel && batchCancel->load()) &&
+                   idx < totalCount) {
+                // Yield cleanly to Artwork Studio or focused game network fetches!
+                if (m_artPickerActive.load(std::memory_order_acquire) ||
+                    m_focusedNetWanted.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lk(m_bulkMutex);
+                    m_bulkCv.wait(lk, [&] {
+                        return m_stop.load() || m_clearing.load() || m_bulkCancel.load() ||
+                               m_bulkGen.load() != myGen || (batchCancel && batchCancel->load()) ||
+                               (!m_artPickerActive.load(std::memory_order_acquire) &&
+                                !m_focusedNetWanted.load(std::memory_order_acquire));
+                    });
+                    continue;
+                }
+
+                if (!ensureHeapHeadroom(18u * 1024u * 1024u)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    continue;
+                }
 
                 ArtTarget t;
+                std::shared_ptr<std::atomic<bool>> itemCancel;
                 {
                     std::lock_guard<std::mutex> lk(m_bulkMutex);
                     if (m_bulkBatchGen != myGen || idx >= m_bulkTargets.size()) break;
+                    if (m_artPickerActive.load(std::memory_order_acquire) ||
+                        m_focusedNetWanted.load(std::memory_order_acquire)) {
+                        continue;
+                    }
                     t = m_bulkTargets[idx];
                     m_bulkStatus.currentTitle = t.title;
+                    itemCancel = std::make_shared<std::atomic<bool>>(false);
+                    m_bulkItemCancel = itemCancel;
                 }
+
+                auto isBatchAborted = [&]() {
+                    return m_stop.load() || m_clearing.load() || m_bulkCancel.load() ||
+                           m_bulkGen.load() != myGen || (batchCancel && batchCancel->load());
+                };
+                auto isYielded = [&]() {
+                    return !isBatchAborted() && (itemCancel && itemCancel->load(std::memory_order_acquire));
+                };
 
                 // Skip homebrew apps during bulk fetch; only fetch missing Hero+Logo
                 // (plus Cover ONLY if CinemaCovers cover preloading is enabled!).
@@ -5239,7 +6041,7 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                     ++skippedCount;
                 } else {
                     const ArtRequest req = ArtRequest::fromTarget(t);
-                    const ResolvedPaths rp = resolveLocalPathsImpl(req, false);
+                    const ResolvedPaths rp = resolveLocalPathsCached(req, false);
                     const bool needH = rp.heroPath.empty();
                     const bool needL = rp.logoPath.empty();
                     const bool needC = wantCoverBulk && rp.coverPath.empty();
@@ -5253,12 +6055,15 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                         const bool fetched = fetchFromApi(
                             req, /*forceNetwork=*/false, needH, needL, needC,
                             dummyHero, dummyLogo, dummyCover,
-                            /*decodeImages=*/false, batchCancel.get(),
+                            /*decodeImages=*/false, itemCancel.get(),
                             &hadNetErr, /*allowSgdbWithoutAutoFetch=*/true);
 
-                        const bool aborted = m_stop.load() || m_clearing.load() || m_bulkCancel.load() ||
-                                             m_bulkGen.load() != myGen || (batchCancel && batchCancel->load());
-                        if (!aborted) {
+                        if (isYielded()) {
+                            std::lock_guard<std::mutex> lk(m_bulkMutex);
+                            if (m_bulkItemCancel == itemCancel) m_bulkItemCancel.reset();
+                            continue; // Pause and retry this exact game when Artwork Studio / focus finishes!
+                        }
+                        if (!isBatchAborted()) {
                             if (fetched) {
                                 ++okCount;
                                 logDiag("[bulk] ok key=%s title=%.48s", t.key.c_str(), t.title.c_str());
@@ -5275,7 +6080,6 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                                     m_missingKeys.erase(t.key);
                                     m_preloadSkipped.erase(t.key);
                                     m_preloadAttempted.erase(t.key);
-                                    m_apiTriedKeys.erase(t.key);
                                     m_coverMissingKeys.erase(t.key);
                                     m_preloadExhausted = false; m_ringExhausted = false;
                                     if (m_workerFocusedKey == t.key) {
@@ -5292,14 +6096,17 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                             }
                             if (++processedSinceFlush >= 8) {
                                 processedSinceFlush = 0;
-                                flushDiagLogToDisk(false);
+                                requestDiagFlush(false);
                             }
                         }
                     }
                 }
 
+                ++idx;
+                m_bulkNextIdx.store(idx);
                 {
                     std::lock_guard<std::mutex> lk(m_bulkMutex);
+                    if (m_bulkItemCancel == itemCancel) m_bulkItemCancel.reset();
                     if (m_bulkBatchGen == myGen) {
                         ++m_bulkStatus.done;
                         if (m_bulkStatus.done >= m_bulkStatus.total) {
@@ -5319,14 +6126,17 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                     break;
                 }
 
-                // Polite rate-limit stagger between network fetches
-                if (didNetwork && !m_stop.load() && !m_bulkCancel.load() && !(batchCancel && batchCancel->load())) {
+                // Polite rate-limit stagger between network fetches (interruptible)
+                if (didNetwork && !isBatchAborted() &&
+                    !m_artPickerActive.load(std::memory_order_acquire) &&
+                    !m_focusedNetWanted.load(std::memory_order_acquire)) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(80));
                 }
             }
 
             {
                 std::lock_guard<std::mutex> lk(m_bulkMutex);
+                m_bulkItemCancel.reset();
                 if (m_bulkBatchGen == myGen) {
                     m_bulkStatus.active = false;
                     m_bulkStatus.currentTitle.clear();
@@ -5336,7 +6146,7 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                                    m_bulkGen.load() != myGen || (batchCancel && batchCancel->load());
             logDiag("[bulk] done total=%zu skipped=%d ok=%d miss=%d err=%d cancelled=%d",
                     totalCount, skippedCount, okCount, missCount, errCount, cancelled ? 1 : 0);
-            flushDiagLogToDisk(true);
+            requestDiagFlush(true);
         } else if (runAutoCache) {
             ActiveWorkerGuard guard(m_bulkActiveWorkers);
             int processedSinceFlush = 0;
@@ -5345,6 +6155,11 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                    !m_artPickerActive.load(std::memory_order_acquire) &&
                    !m_focusedNetWanted.load(std::memory_order_acquire) &&
                    m_autoCacheGen.load(std::memory_order_acquire) == myAutoGen) {
+                if (!ensureHeapHeadroom(20u * 1024u * 1024u)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    continue;
+                }
+
                 ArtTarget t;
                 size_t curIdx = 0;
                 size_t curTotal = 0;
@@ -5376,8 +6191,9 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                 };
 
                 // Step 1: Check local art across ChrysalisNX, SwitchU, CardsNX, HeliumNX, custom & Tico
+                // and populate m_pathCache so subsequent focus/prefetch hits avoid re-stating SD!
                 const ArtRequest req = ArtRequest::fromTarget(t);
-                const ResolvedPaths rp = resolveLocalPathsImpl(req, false);
+                const ResolvedPaths rp = resolveLocalPathsCached(req, false);
                 const bool hadLocalHero = !rp.heroPath.empty();
                 const bool hadLocalLogo = !rp.logoPath.empty();
 
@@ -5417,7 +6233,6 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                             m_missingKeys.erase(req.key);
                             m_preloadSkipped.erase(req.key);
                             m_preloadAttempted.erase(req.key);
-                            m_apiTriedKeys.erase(req.key);
                             m_preloadExhausted = false;
                             m_ringExhausted = false;
                             if (m_workerFocusedKey == req.key) {
@@ -5428,7 +6243,7 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                 }
 
                 // Step 3: If Hero or Logo ALREADY exists on SD disk without fast .raw or SwitchU .rgba-cache,
-                // pre-bake & save .raw quietly to SD disk (zero RAM hoarding!) so scrolling loads in <50ms.
+                // pre-bake & offload .raw save to m_saveThread (zero blocking on next HTTP transfer!).
                 if ((hadLocalHero || hadLocalLogo) && !isItemAborted()) {
                     for (int w = 0; w < 10 && m_focusedBusy.load(std::memory_order_relaxed) && !isItemAborted(); ++w) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -5457,7 +6272,7 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                             if (!hasFast && !isItemAborted()) {
                                 img::DecodedImage baked = bakeAssetFromFile(rp.heroPath, ArtAssetType::Hero, itemCancel.get());
                                 if (baked.valid() && !isItemAborted()) {
-                                    saveChrysalisRaw(heroRawPath, srcSize, baked);
+                                    enqueueDiskSaveWithBackpressure(heroRawPath, srcSize, std::move(baked), itemCancel.get());
                                     bakedThis = true;
                                 }
                             }
@@ -5480,7 +6295,7 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                             if (!hasFast && !isItemAborted()) {
                                 img::DecodedImage baked = bakeAssetFromFile(rp.logoPath, ArtAssetType::Logo, itemCancel.get());
                                 if (baked.valid() && !isItemAborted()) {
-                                    saveChrysalisRaw(logoRawPath, srcSize, baked);
+                                    enqueueDiskSaveWithBackpressure(logoRawPath, srcSize, std::move(baked), itemCancel.get());
                                     bakedThis = true;
                                 }
                             }
@@ -5536,13 +6351,13 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
                 if (finishedBatch) {
                     logDiag("[autocache] done total=%d downloaded=%d baked=%d",
                             finalTotal, finalDownloaded, finalBaked);
-                    flushDiagLogToDisk(true);
+                    requestDiagFlush(true);
                     break;
                 }
 
                 if (++processedSinceFlush >= 12) {
                     processedSinceFlush = 0;
-                    flushDiagLogToDisk(false);
+                    requestDiagFlush(false);
                 }
 
                 // Polite rate-limit stagger only after network transfers
@@ -5554,7 +6369,13 @@ void SteamGridDbClient::bulkWorkerLoop(int /*workerIndex*/) {
             }
         } else if (runBgDisk) {
             ActiveWorkerGuard guard(m_bulkActiveWorkers);
-            const ResolvedPaths rp = resolveLocalPathsImpl(bgJob.req, false);
+            if (!ensureHeapHeadroom(20u * 1024u * 1024u)) {
+                std::lock_guard<std::mutex> lk(m_bulkMutex);
+                m_bgDiskSeenKeys.erase(bgJob.req.key);
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                continue;
+            }
+            const ResolvedPaths rp = resolveLocalPathsCached(bgJob.req, false);
             const bool needH = bgJob.wantHero && rp.heroPath.empty() && !isNegCached(bgJob.req.key, ArtAssetType::Hero);
             const bool needL = bgJob.wantLogo && rp.logoPath.empty() && !isNegCached(bgJob.req.key, ArtAssetType::Logo);
 
@@ -5640,6 +6461,17 @@ std::string SteamGridDbClient::gameSearchStatus() const {
 
 void SteamGridDbClient::gameSearchWorkerLoop() {
     moveToWorkerCores();
+    CURL* gsCurl = nullptr;
+    struct GsCurlGuard {
+        CURL*& c;
+        ~GsCurlGuard() {
+            if (c) {
+                curl_easy_cleanup(c);
+                c = nullptr;
+            }
+        }
+    } gsCurlGuard{gsCurl};
+
     while (!m_stop.load()) {
         try {
         GameSearchJob job;
@@ -5668,9 +6500,10 @@ void SteamGridDbClient::gameSearchWorkerLoop() {
         } else if (clean.empty()) {
             status = "Enter a game title to search.";
         } else {
+            if (!gsCurl) gsCurl = curl_easy_init();
             const std::string url =
                 "https://www.steamgriddb.com/api/v2/search/autocomplete/" + urlEncode(clean);
-            HttpResult r = httpGetEx(url, true, apiKey, job.cancel.get(), true, /*bypassBackoff=*/true);
+            HttpResult r = httpGetEx(url, true, apiKey, job.cancel.get(), true, /*bypassBackoff=*/true, gsCurl);
             if (r.status == 401 || r.status == 403) {
                 status = "Invalid SteamGridDB API key (HTTP " + std::to_string(r.status) + ").";
             } else if (r.status == 429) {
@@ -5728,8 +6561,8 @@ void SteamGridDbClient::setGameOverride(const std::string& key, int sgdbGameId, 
     {
         std::lock_guard<std::mutex> lk(m_overrideMutex);
         m_gameOverrides[key] = GameOverride{sgdbGameId, gameName};
-        saveOverridesLocked();
     }
+    scheduleOverridesSave();
     clearNegCacheForKey(key);
     {
         std::lock_guard<std::mutex> lk(m_bulkMutex);
@@ -5740,7 +6573,6 @@ void SteamGridDbClient::setGameOverride(const std::string& key, int sgdbGameId, 
         m_missingKeys.erase(key);
         m_preloadSkipped.erase(key);
         m_preloadAttempted.erase(key);
-        m_apiTriedKeys.erase(key);
         m_coverMissingKeys.erase(key);
         m_preloadExhausted = false; m_ringExhausted = false;
     }
@@ -5748,12 +6580,14 @@ void SteamGridDbClient::setGameOverride(const std::string& key, int sgdbGameId, 
 
 void SteamGridDbClient::clearGameOverride(const std::string& key) {
     if (key.empty()) return;
+    bool changed = false;
     {
         std::lock_guard<std::mutex> lk(m_overrideMutex);
         if (m_gameOverrides.erase(key) > 0) {
-            saveOverridesLocked();
+            changed = true;
         }
     }
+    if (changed) scheduleOverridesSave();
     clearNegCacheForKey(key);
     {
         std::lock_guard<std::mutex> lk(m_bulkMutex);
@@ -5764,7 +6598,6 @@ void SteamGridDbClient::clearGameOverride(const std::string& key) {
         m_missingKeys.erase(key);
         m_preloadSkipped.erase(key);
         m_preloadAttempted.erase(key);
-        m_apiTriedKeys.erase(key);
         m_coverMissingKeys.erase(key);
         m_preloadExhausted = false; m_ringExhausted = false;
     }
@@ -5796,6 +6629,7 @@ void SteamGridDbClient::ensureCandThreadLocked() {
 
 bool SteamGridDbClient::hasNextWantedThumbLocked() const {
     if (m_clearing.load(std::memory_order_relaxed)) return false;
+    if (m_thumbReady.size() >= std::max<size_t>(4u, m_maxThumbGpuSlots)) return false;
     for (const auto& w : m_thumbWanted) {
         if (!w.first.empty() && m_thumbCompletedUrls.count(w.first) == 0) {
             return true;
@@ -5807,6 +6641,7 @@ bool SteamGridDbClient::hasNextWantedThumbLocked() const {
 bool SteamGridDbClient::nextWantedThumbLocked(std::string& outThumbUrl,
                                               std::string& outFallbackUrl) const {
     if (m_clearing.load(std::memory_order_relaxed)) return false;
+    if (m_thumbReady.size() >= std::max<size_t>(4u, m_maxThumbGpuSlots)) return false;
     for (const auto& w : m_thumbWanted) {
         if (!w.first.empty() && m_thumbCompletedUrls.count(w.first) == 0) {
             outThumbUrl = w.first;
@@ -5857,7 +6692,8 @@ bool SteamGridDbClient::candCurlDownload(void* curlHandle, const std::string& ur
         CURL* curl = nullptr;
         std::vector<uint8_t>* out = nullptr;
         size_t maxBytes = 10u * 1024u * 1024u;
-    } wctx{curl, &outBytes, maxBytes};
+        bool reserved = false;
+    } wctx{curl, &outBytes, maxBytes, false};
 
     struct CandCancelCtx {
         const std::atomic<bool>* stop;
@@ -5869,7 +6705,7 @@ bool SteamGridDbClient::candCurlDownload(void* curlHandle, const std::string& ur
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     if (headers) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.1.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.2.0");
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 4L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -5883,16 +6719,30 @@ bool SteamGridDbClient::candCurlDownload(void* curlHandle, const std::string& ur
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,
         +[](void* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
             auto* ctx = static_cast<CandWriteCtx*>(userdata);
+            if (!ctx || !ctx->out || (size != 0 && nmemb > SIZE_MAX / size)) return 0;
             const size_t n = size * nmemb;
-            if (!ctx || !ctx->out) return 0;
             if (ctx->curl) {
                 long st = 0;
                 curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &st);
                 if (st >= 300 && st < 400) return n;
             }
-            if (ctx->out->size() + n > ctx->maxBytes) return 0;
-            const auto* b = static_cast<const uint8_t*>(ptr);
-            ctx->out->insert(ctx->out->end(), b, b + n);
+            if (n > ctx->maxBytes || ctx->out->size() > ctx->maxBytes - n) return 0;
+            try {
+                if (!ctx->reserved && ctx->curl) {
+                    ctx->reserved = true;
+                    curl_off_t cl = -1;
+                    if (curl_easy_getinfo(ctx->curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK &&
+                        cl > 0 && static_cast<uint64_t>(cl) <= ctx->maxBytes) {
+                        ctx->out->reserve(static_cast<size_t>(cl));
+                    }
+                }
+                const auto* b = static_cast<const uint8_t*>(ptr);
+                ctx->out->insert(ctx->out->end(), b, b + n);
+            } catch (const std::bad_alloc&) {
+                return 0;
+            } catch (...) {
+                return 0;
+            }
             return n;
         });
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
@@ -5911,9 +6761,10 @@ bool SteamGridDbClient::candCurlDownload(void* curlHandle, const std::string& ur
 
     auto resetCb = [&]() {
         outBytes.clear();
+        wctx.reserved = false;
     };
     const CURLcode rc = performTlsRequest(curl, url, resetCb, &m_stop, cancel, &m_clearing,
-                                          genAtom, expectedGen);
+                                          genAtom, expectedGen, /*allowInsecureFallback=*/bearer.empty());
     outRc = static_cast<int>(rc);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &outHttp);
 
@@ -5944,19 +6795,21 @@ void SteamGridDbClient::fetchCandidates(const ArtRequest& req, ArtAssetType type
     m_candLoading.store(true);
     const char* label = (type == ArtAssetType::Logo)  ? "Logos"
                       : (type == ArtAssetType::Cover) ? "Covers"
+                      : (type == ArtAssetType::Icon)  ? "Tile Covers"
                                                       : "Heroes";
     {
         std::lock_guard<std::mutex> lk(m_candMutex);
-        if (m_candActiveCancel) m_candActiveCancel->store(true);
+        // Cancel ONLY in-flight candidate searches — NEVER cancel in-flight applyCandidateAsync() jobs!
+        if (m_candSearchCancel) m_candSearchCancel->store(true);
         auto cancel = std::make_shared<std::atomic<bool>>(false);
-        m_candActiveCancel = cancel;
+        m_candSearchCancel = cancel;
         m_candidates.clear();
         m_candStatus = std::string("Searching ") + label + "...";
         m_thumbWanted.clear();
         m_thumbCompletedUrls.clear();
         m_thumbReady.clear();
         m_thumbLastError.clear();
-        // Drop any stale non-apply search jobs while preserving queued applies
+        // Drop any stale non-apply search jobs while preserving queued applies untouched
         std::deque<CandJob> kept;
         for (auto& j : m_candJobs) {
             if (j.isApply) kept.push_back(std::move(j));
@@ -6002,25 +6855,32 @@ std::string SteamGridDbClient::candidateStatus() const {
 void SteamGridDbClient::applyCandidateAsync(const ArtRequest& req, const std::string& imageUrl, ArtAssetType type) {
     if (req.key.empty() || imageUrl.empty()) return;
     clearAllHostBackoffs();
+    purgeSaveJobsForKey(req.key, type);
 
-    // Monotonic generation token ensures stale downloads NEVER overwrite newer picks!
+    // Per-(key, type) cancel token ensures re-selecting the same slot cancels only that slot
+    // without cancelling searches or concurrent applies for other slots!
     const uint64_t gen = m_applyGen.fetch_add(1) + 1;
     m_candApplying.store(true);
     const char* label = (type == ArtAssetType::Logo)  ? "logo"
                       : (type == ArtAssetType::Cover) ? "box art"
                       : (type == ArtAssetType::Icon)  ? "tile cover"
                                                       : "hero";
+    const std::string applyKey = req.key + "#" + std::to_string(static_cast<int>(type));
     {
         std::lock_guard<std::mutex> lk(m_candMutex);
-        // Cancel older apply for the same key+type if still queued/running
-        if (m_candActiveCancel) m_candActiveCancel->store(true);
+        auto prevIt = m_candApplyCancels.find(applyKey);
+        if (prevIt != m_candApplyCancels.end() && prevIt->second) {
+            prevIt->second->store(true);
+        }
         auto cancel = std::make_shared<std::atomic<bool>>(false);
-        m_candActiveCancel = cancel;
+        m_candApplyCancels[applyKey] = cancel;
         m_candStatus = std::string("Downloading selected ") + label + "...";
         std::deque<CandJob> kept;
         for (auto& j : m_candJobs) {
             if (!j.isApply || j.req.key != req.key || j.type != type) {
                 kept.push_back(std::move(j));
+            } else if (j.cancel) {
+                j.cancel->store(true);
             }
         }
         m_candJobs.swap(kept);
@@ -6040,16 +6900,22 @@ void SteamGridDbClient::applyCandidateAsync(const std::string& key, uint64_t tit
 void SteamGridDbClient::setWantedCandidateThumbs(
     const std::vector<std::pair<std::string, std::string>>& wanted) {
     const int64_t now = nowSteadySec();
+    const size_t cap = std::max<size_t>(1u, m_maxThumbGpuSlots);
     std::vector<std::pair<std::string, std::string>> newWanted;
-    newWanted.reserve(wanted.size());
+    newWanted.reserve(std::min(wanted.size(), cap));
     std::vector<std::string> retryUrls;
     std::unordered_set<std::string> seenWanted;
-    seenWanted.reserve(wanted.size());
+    seenWanted.reserve(std::min(wanted.size(), cap));
 
+    // Cap active window to m_maxThumbGpuSlots (visible rows come first in wanted!) so
+    // offscreen prefetch rows never evict visible thumbnails on low-RAM Switch 1 heaps.
+    size_t considered = 0;
     for (const auto& entry : wanted) {
+        if (considered >= cap) break;
         const std::string& thumbUrl = entry.first;
         if (thumbUrl.empty()) continue;
         if (!seenWanted.insert(thumbUrl).second) continue;
+        ++considered;
 
         auto it = m_thumbGpuCache.find(thumbUrl);
         if (it != m_thumbGpuCache.end()) {
@@ -6253,11 +7119,13 @@ void SteamGridDbClient::candWorkerLoop() {
             };
 
             if (!isThumbStale()) {
+                ensureHeapHeadroom(16u * 1024u * 1024u);
+
                 if (!m_thumbLoggedFirstStart.exchange(true, std::memory_order_relaxed)) {
                     logDiag("[thumb] start gen=%llu host=%s",
                             static_cast<unsigned long long>(thumbGen),
                             switchu::tls::hostOf(thumbUrl).c_str());
-                    flushDiagLogToDisk(true);
+                    requestDiagFlush(false);
                 }
 
                 std::vector<uint8_t> bytes;
@@ -6278,8 +7146,20 @@ void SteamGridDbClient::candWorkerLoop() {
                     decoded = img::decodeMemory(bytes.data(), bytes.size(), kThumbMaxSide);
                 }
 
+                unsigned magicB[4] = {
+                    bytes.size() > 0 ? bytes[0] : 0u,
+                    bytes.size() > 1 ? bytes[1] : 0u,
+                    bytes.size() > 2 ? bytes[2] : 0u,
+                    bytes.size() > 3 ? bytes[3] : 0u,
+                };
+                size_t diagBytes = bytes.size();
+
                 if (!decoded.valid() && !isThumbStale() &&
                     !fallbackUrl.empty() && fallbackUrl != thumbUrl) {
+                    // Release failed primary bytes BEFORE downloading up to 10 MiB fallback!
+                    std::vector<uint8_t>().swap(bytes);
+                    ensureHeapHeadroom(16u * 1024u * 1024u);
+
                     std::vector<uint8_t> fbBytes;
                     long fbHttp = 0;
                     int fbRc = 0;
@@ -6289,15 +7169,20 @@ void SteamGridDbClient::candWorkerLoop() {
                     if (fbDlOk && !isThumbStale() && img::isSupportedImageMagic(fbBytes.data(), fbBytes.size())) {
                         decoded = img::decodeMemory(fbBytes.data(), fbBytes.size(), kThumbMaxSide);
                     }
+                    diagBytes = fbBytes.size();
+                    magicB[0] = fbBytes.size() > 0 ? fbBytes[0] : 0u;
+                    magicB[1] = fbBytes.size() > 1 ? fbBytes[1] : 0u;
+                    magicB[2] = fbBytes.size() > 2 ? fbBytes[2] : 0u;
+                    magicB[3] = fbBytes.size() > 3 ? fbBytes[3] : 0u;
                     if (!decoded.valid()) {
-                        bytes = std::move(fbBytes);
                         http = fbHttp;
                         rc = fbRc;
                         dlOk = fbDlOk;
                         diagHostUrl = fallbackUrl;
-                    } else {
-                        bytes = std::move(fbBytes);
                     }
+                    std::vector<uint8_t>().swap(fbBytes);
+                } else {
+                    std::vector<uint8_t>().swap(bytes);
                 }
 
                 const bool stale = isThumbStale();
@@ -6305,18 +7190,14 @@ void SteamGridDbClient::candWorkerLoop() {
                 if (decoded.valid() && !stale) {
                     if (!m_thumbLoggedFirstDec.exchange(true, std::memory_order_relaxed)) {
                         logDiag("[thumb] dec ok w=%d h=%d bytes=%zu",
-                                decoded.width, decoded.height, bytes.size());
-                        flushDiagLogToDisk(true);
+                                decoded.width, decoded.height, diagBytes);
+                        requestDiagFlush(false);
                     }
                 } else if (!stale) {
-                    const unsigned b0 = bytes.size() > 0 ? bytes[0] : 0u;
-                    const unsigned b1 = bytes.size() > 1 ? bytes[1] : 0u;
-                    const unsigned b2 = bytes.size() > 2 ? bytes[2] : 0u;
-                    const unsigned b3 = bytes.size() > 3 ? bytes[3] : 0u;
                     logDiag("[thumb] fail host=%s http=%ld rc=%d bytes=%zu magic=%02X%02X%02X%02X",
-                            switchu::tls::hostOf(diagHostUrl).c_str(), http, rc, bytes.size(),
-                            b0, b1, b2, b3);
-                    flushDiagLogToDisk(false);
+                            switchu::tls::hostOf(diagHostUrl).c_str(), http, rc, diagBytes,
+                            magicB[0], magicB[1], magicB[2], magicB[3]);
+                    requestDiagFlush(false);
                     if (!dlOk) {
                         if (http > 0 && (http < 200 || http >= 300)) {
                             failReason = "HTTP " + std::to_string(http);
@@ -6342,13 +7223,11 @@ void SteamGridDbClient::candWorkerLoop() {
                     if (!decodedOk && !failReason.empty()) {
                         m_thumbLastError = failReason;
                     }
-                    if (m_thumbReady.size() < m_maxThumbGpuSlots * 2) {
-                        m_thumbCompletedUrls.insert(thumbUrl);
-                        m_thumbReady.push_back(ThumbReady{
-                            thumbGen, std::move(thumbUrl), std::move(decoded),
-                            !decodedOk, std::move(failReason)
-                        });
-                    }
+                    m_thumbCompletedUrls.insert(thumbUrl);
+                    m_thumbReady.push_back(ThumbReady{
+                        thumbGen, std::move(thumbUrl), std::move(decoded),
+                        !decodedOk, std::move(failReason)
+                    });
                 }
             }
             continue;
@@ -6356,38 +7235,72 @@ void SteamGridDbClient::candWorkerLoop() {
 
         // ── Priority 1A: Apply Selected Artwork Job (persistent candCurl!) ───
         if (job.isApply) {
-            if (m_applyGen.load() != job.gen || m_clearing.load()) {
-                if (m_applyGen.load() == job.gen) m_candApplying.store(false);
+            const std::string applyKey = job.req.key + "#" + std::to_string(static_cast<int>(job.type));
+            struct ApplyStateGuard {
+                SteamGridDbClient* self;
+                const std::string& key;
+                const std::shared_ptr<std::atomic<bool>>& cancel;
+                ~ApplyStateGuard() {
+                    std::lock_guard<std::mutex> lk(self->m_candMutex);
+                    auto cit = self->m_candApplyCancels.find(key);
+                    if (cit != self->m_candApplyCancels.end() && cit->second == cancel) {
+                        self->m_candApplyCancels.erase(cit);
+                    }
+                    bool anyQueuedApply = false;
+                    for (const auto& j : self->m_candJobs) {
+                        if (j.isApply) { anyQueuedApply = true; break; }
+                    }
+                    if (!anyQueuedApply) {
+                        self->m_candApplying.store(false);
+                    }
+                }
+            } applyGuard{this, applyKey, job.cancel};
+
+            auto isApplyCancelled = [&]() {
+                return m_stop.load() || m_clearing.load() ||
+                       (job.cancel && job.cancel->load(std::memory_order_acquire));
+            };
+
+            if (isApplyCancelled()) {
                 continue;
             }
+
+            ensureHeapHeadroom(18u * 1024u * 1024u);
+
             std::vector<uint8_t> bytes;
             long status = 0;
             int curlRc = 0;
             const bool dlOk = candCurlDownload(candCurl, job.imageUrl, "", bytes, status, curlRc,
                                                10u * 1024u * 1024u, job.cancel.get(),
-                                               &m_applyGen, job.gen);
-            img::DecodedImage baked;
-            if (dlOk && bytes.size() >= 64) {
-                baked = bakeAssetFromBytes(bytes, job.type, /*rejectRemovedNotice=*/false, nullptr);
-            } else if (!m_stop.load() && !(job.cancel && job.cancel->load()) && m_applyGen.load() == job.gen) {
+                                               nullptr, 0);
+
+            if (!dlOk && !isApplyCancelled()) {
                 logDiag("[picker] apply dl fail host=%s http=%ld rc=%d bytes=%zu",
                         switchu::tls::hostOf(job.imageUrl).c_str(), status, curlRc, bytes.size());
-                flushDiagLogToDisk(true);
+                requestDiagFlush(false);
             }
 
-            const bool stale = (m_applyGen.load() != job.gen) || m_stop.load() || m_clearing.load();
-            if (!stale && baked.valid()) {
-                if (job.type == ArtAssetType::Icon) {
-                    // SwitchU-style Replacement Cover (HOME tile icon): save directly to
-                    // custom_art/<skey>/icon.img (and clean older icon.* overrides) so
-                    // LibraryManager immediately loads it on EVERY HOME layout!
+            // Icon apply: validate via stbi_info/WebPGetInfo (header-only!) — ZERO double full-res decode!
+            if (job.type == ArtAssetType::Icon) {
+                const bool stale = isApplyCancelled();
+                const bool validIcon = (!stale && dlOk && validateImageHeaderFast(bytes));
+                if (!stale && validIcon) {
                     const std::string skey = sanitizeKey(job.req.key);
+                    const std::string legacy = legacySanitizeKey(job.req.key);
                     const std::string customDir = std::string(Config::kCustomArtDir) + "/" + skey;
                     const std::string dstPath   = customDir + "/icon.img";
-                    if (writeAtomicFile(dstPath, bytes.data(), bytes.size())) {
+                    if (!m_clearing.load() && writeAtomicFile(dstPath, bytes.data(), bytes.size())) {
                         std::error_code ec;
                         for (const char* altExt : {".png", ".jpg", ".jpeg", ".webp"}) {
                             fs::remove(customDir + "/icon" + altExt, ec);
+                            ec.clear();
+                        }
+                        if (!legacy.empty() && legacy != skey) {
+                            const std::string ldir = std::string(Config::kCustomArtDir) + "/" + legacy;
+                            for (const char* altExt : {".png", ".jpg", ".jpeg", ".webp", ".img"}) {
+                                fs::remove(ldir + "/icon" + altExt, ec);
+                                ec.clear();
+                            }
                         }
                         if (job.req.titleId != 0) {
                             char tidHex[20]{};
@@ -6397,6 +7310,7 @@ void SteamGridDbClient::candWorkerLoop() {
                                 const std::string tidDir = std::string(Config::kCustomArtDir) + "/" + tidHex;
                                 for (const char* altExt : {".png", ".jpg", ".jpeg", ".webp", ".img"}) {
                                     fs::remove(tidDir + "/icon" + altExt, ec);
+                                    ec.clear();
                                 }
                             }
                         }
@@ -6410,17 +7324,44 @@ void SteamGridDbClient::candWorkerLoop() {
                         std::lock_guard<std::mutex> lk(m_candMutex);
                         if (m_applyGen.load() == job.gen) m_candStatus = "Failed saving Tile Cover to SD card.";
                     }
-                    if (m_applyGen.load() == job.gen) {
-                        m_candApplying.store(false);
+                } else if (!stale) {
+                    std::string errMsg = "Download failed";
+                    if (!dlOk) {
+                        if (curlRc != 0) {
+                            errMsg += " (curl " + std::to_string(curlRc) + ": " +
+                                      curl_easy_strerror(static_cast<CURLcode>(curlRc)) + ")";
+                        } else if (status > 0) {
+                            errMsg += " (HTTP " + std::to_string(status) + ")";
+                        } else {
+                            errMsg += " (check Wi-Fi)";
+                        }
+                    } else {
+                        errMsg = "Image decode failed (unsupported or oversized image).";
                     }
-                    continue;
+                    std::lock_guard<std::mutex> lk(m_candMutex);
+                    if (m_applyGen.load() == job.gen) m_candStatus = std::move(errMsg);
                 }
+                continue;
+            }
+
+            img::DecodedImage baked;
+            if (!isApplyCancelled() && dlOk && bytes.size() >= 64) {
+                baked = bakeAssetFromBytes(bytes, job.type, /*rejectRemovedNotice=*/false, nullptr);
+            }
+
+            const bool stale = isApplyCancelled();
+            if (!stale && baked.valid()) {
+                // Purge any pending stale .raw writes for this key+slot BEFORE writing new pick!
+                purgeSaveJobsForKey(job.req.key, job.type);
 
                 // 1. Back up existing local art into kept/ before writing new pick
                 backupToKept(job.req.key, job.type);
 
-                const std::string cacheDir = std::string(Config::kSgdbCacheDir) + "/" + sanitizeKey(job.req.key);
-                const std::string dstPath  = cacheDir + "/" + slotFileStem(job.type) + ".img";
+                const std::string skey     = sanitizeKey(job.req.key);
+                const std::string legacy   = legacySanitizeKey(job.req.key);
+                const std::string stem     = slotFileStem(job.type);
+                const std::string cacheDir = std::string(Config::kSgdbCacheDir) + "/" + skey;
+                const std::string dstPath  = cacheDir + "/" + stem + ".img";
                 const bool hq = m_highQuality.load(std::memory_order_relaxed);
                 const std::string rawPath  = (job.type == ArtAssetType::Hero)
                                                  ? (cacheDir + (hq ? "/hero.1280x720.raw" : "/hero.640x360.raw"))
@@ -6428,23 +7369,68 @@ void SteamGridDbClient::candWorkerLoop() {
                                                        ? (cacheDir + "/logo.chrysalis.raw")
                                                        : (cacheDir + "/cover.300x450.raw");
 
-                if (writeAtomicFile(dstPath, bytes.data(), bytes.size())) {
-                    // Remove stale raw caches & write fresh raw BEFORE notifying UI reload (zero double-decode race!)
+                const size_t srcBytes = bytes.size();
+                if (!m_clearing.load() && writeAtomicFile(dstPath, bytes.data(), srcBytes)) {
+                    std::vector<uint8_t>().swap(bytes);
                     std::error_code ec;
-                    if (job.type == ArtAssetType::Hero) {
-                        fs::remove(cacheDir + "/hero.640x360.raw", ec);
-                        fs::remove(cacheDir + "/hero.1280x720.raw", ec);
-                    } else {
-                        fs::remove(rawPath, ec);
+                    // Remove conflicting custom_art/<skey>/<stem>.* (and custom_art/<tid>/<stem>.*)
+                    // so Local SD / QR Companion overrides NEVER silently shadow newly applied SGDB picks!
+                    auto removeConflictingOverrides = [&](const std::string& dir) {
+                        for (const char* ext : {".img", ".png", ".jpg", ".jpeg", ".webp"}) {
+                            fs::remove(dir + "/" + stem + ext, ec);
+                            ec.clear();
+                        }
+                        if (job.type == ArtAssetType::Cover) {
+                            for (const char* ext : {".img", ".png", ".jpg", ".jpeg", ".webp"}) {
+                                fs::remove(dir + "/grid" + ext, ec);
+                                ec.clear();
+                            }
+                        }
+                    };
+                    removeConflictingOverrides(std::string(Config::kCustomArtDir) + "/" + skey);
+                    if (!legacy.empty() && legacy != skey) {
+                        removeConflictingOverrides(std::string(Config::kCustomArtDir) + "/" + legacy);
                     }
-                    saveChrysalisRaw(rawPath, bytes.size(), baked);
+                    if (job.req.titleId != 0) {
+                        char tidUpper[20]{};
+                        std::snprintf(tidUpper, sizeof(tidUpper), "%016llX",
+                                      static_cast<unsigned long long>(job.req.titleId));
+                        if (skey != tidUpper) {
+                            removeConflictingOverrides(std::string(Config::kCustomArtDir) + "/" + tidUpper);
+                        }
+#ifndef __SWITCH__
+                        char tidLower[20]{};
+                        std::snprintf(tidLower, sizeof(tidLower), "%016llx",
+                                      static_cast<unsigned long long>(job.req.titleId));
+                        if (skey != tidLower && std::strcmp(tidUpper, tidLower) != 0) {
+                            removeConflictingOverrides(std::string(Config::kCustomArtDir) + "/" + tidLower);
+                        }
+#endif
+                    }
+                    // Also remove alternate extensions in cacheDir so <stem>.img is unambiguous
+                    for (const char* altExt : {".png", ".jpg", ".jpeg", ".webp"}) {
+                        fs::remove(cacheDir + "/" + stem + altExt, ec);
+                        ec.clear();
+                    }
+
+                    // Remove stale raw caches & write fresh raw BEFORE notifying UI reload (zero double-decode race!)
+                    if (job.type == ArtAssetType::Hero) {
+                        fs::remove(cacheDir + "/hero.640x360.raw", ec); ec.clear();
+                        fs::remove(cacheDir + "/hero.1280x720.raw", ec); ec.clear();
+                    } else {
+                        fs::remove(rawPath, ec); ec.clear();
+                    }
+                    if (!m_clearing.load()) {
+                        saveChrysalisRaw(rawPath, srcBytes, baked);
+                        switchu::commitSdCard("art_studio_apply");
+                    }
 
                     if (job.type == ArtAssetType::Hero || job.type == ArtAssetType::Cover) {
                         nxui::Color acc = img::extractAccentColor(baked);
                         if (acc.a > 0.01f) recordAccent(job.req.key, acc);
                     }
 
-                    clearNegCacheForKey(job.req.key);
+                    clearNegCacheForSlot(job.req.key, job.type);
                     {
                         std::lock_guard<std::mutex> lk(m_pathMutex);
                         m_pathCache.erase(job.req.key);
@@ -6460,9 +7446,11 @@ void SteamGridDbClient::candWorkerLoop() {
                         m_missingKeys.erase(job.req.key);
                         m_preloadSkipped.erase(job.req.key);
                         m_preloadAttempted.erase(job.req.key);
-                        m_apiTriedKeys.erase(job.req.key);
                         m_coverMissingKeys.erase(job.req.key);
                         m_preloadExhausted = false; m_ringExhausted = false;
+                        if (m_workerFocusedKey == job.req.key && m_activeCancel) {
+                            m_activeCancel->store(true);
+                        }
                         m_pendingArtReloadKeys.push_back(job.req.key);
                     }
                     const char* label = (job.type == ArtAssetType::Logo)  ? "Logo"
@@ -6494,13 +7482,10 @@ void SteamGridDbClient::candWorkerLoop() {
                 if (m_applyGen.load() == job.gen) m_candStatus = std::move(errMsg);
             }
 
-            if (m_applyGen.load() == job.gen) {
-                m_candApplying.store(false);
-            }
             continue;
         }
 
-        // ── Priority 1B: Candidate Search Job ────────────────────────────────
+        // ── Priority 1B: Candidate Search Job (uses dedicated candCurl — zero m_httpMutex stall!) ──
         if (m_candGen.load() != job.gen) continue;
 
         std::string apiKey;
@@ -6521,14 +7506,14 @@ void SteamGridDbClient::candWorkerLoop() {
                 matchedGids.push_back(job.explicitGameId);
             } else {
                 matchedGids = resolveSgdbGameIds(job.req, apiKey, job.cancel.get(), netErr,
-                                                 /*bypassBackoff=*/true, &lastHttp, &lastCurlRc);
+                                                 /*bypassBackoff=*/true, &lastHttp, &lastCurlRc, candCurl);
             }
             for (int gid : matchedGids) {
                 bool qNetErr = false;
                 long qHttp = 0;
                 int qRc = 0;
                 auto cands = querySgdbCandidatesForGame(gid, job.type, apiKey, true, job.cancel.get(),
-                                                        qNetErr, /*bypassBackoff=*/true, &qHttp, &qRc);
+                                                        qNetErr, /*bypassBackoff=*/true, &qHttp, &qRc, candCurl);
                 if (qHttp != 0) lastHttp = qHttp;
                 if (qRc != 0) lastCurlRc = qRc;
                 if (qNetErr) netErr = true;
@@ -6543,7 +7528,7 @@ void SteamGridDbClient::candWorkerLoop() {
         // Populate Zero-Key instant sources in Artwork Studio too if enabled & SGDB had none!
         if (out.empty() && m_zeroKeyFallback.load() && !m_stop.load() &&
             !(job.cancel && job.cancel->load())) {
-            const int appId = resolveSteamAppId(job.req, job.cancel.get(), /*bypassBackoff=*/true);
+            const int appId = resolveSteamAppId(job.req, job.cancel.get(), /*bypassBackoff=*/true, nullptr, candCurl);
             if (appId > 0) {
                 const std::string cdn =
                     "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
@@ -6626,7 +7611,7 @@ void SteamGridDbClient::candWorkerLoop() {
             logDiag("[picker] search key=%s type=%d found=%zu gids=%zu netErr=%d http=%ld rc=%d",
                     job.req.key.c_str(), static_cast<int>(job.type),
                     out.size(), matchedGids.size(), netErr ? 1 : 0, lastHttp, lastCurlRc);
-            flushDiagLogToDisk(true);
+            requestDiagFlush(false);
         }
 
         // Store candidates, bump candidateVersion(), and AUTO-SEED first 8 thumbnails immediately

@@ -79,8 +79,12 @@ struct LibraryEntry {
     std::vector<uint8_t> rawIcon;
     std::unique_ptr<nxui::Texture> iconTex;
     uint64_t iconLastUsed = 0;
+    uint64_t iconGen = 0;
+    uint64_t iconNextRetryTick = 0;
+    uint8_t iconRetryCount = 0;
     bool iconRequested = false;
     bool iconFailed = false;
+    bool metadataEnriched = false;
 };
 
 struct SoftwareStorageInfo {
@@ -120,6 +124,7 @@ public:
                                          const std::string& searchFilter = "",
                                          const std::unordered_map<uint64_t, uint64_t>* playSecByTid = nullptr);
     std::string folderTitleForId(const std::string& folderId, const Config* cfg = nullptr) const;
+    bool isRetroEntry(const LibraryEntry& e) const;
     static std::string displayTitle(const LibraryEntry& e, const Config& cfg);
     static const std::string& lookupTitle(const LibraryEntry& e) {
         return !e.englishTitle.empty() ? e.englishTitle : e.title;
@@ -168,9 +173,18 @@ private:
         std::string filePath;
         std::string nroPath;
         std::vector<uint8_t> rawBytes;
+        uint64_t gen = 0;
+        bool purgeRawCache = false;
+    };
+    struct IconClearJob {
+        std::string key;
+        uint64_t titleId = 0;
     };
     struct IconReady {
         std::string key;
+        uint64_t gen = 0;
+        bool ok = false;
+        bool retryable = false;
         img::DecodedImage img;
     };
     struct SoftInfoJob {
@@ -180,14 +194,17 @@ private:
         std::string nroPath;
         std::string romPath;
         bool isGameCard = false;
+        uint64_t keyGen = 0;
+        uint64_t clearGen = 0;
     };
 
-    void scanWorker(bool includeHomebrew);
+    void scanWorker(bool includeHomebrew, bool deferStage2);
     void iconWorkerLoop();
     void softInfoWorkerLoop();
     void rebuildFolders();
     void rebuildCustomFolders(const Config& cfg);
     void rebuildIndices();
+    void requestIconInternal(LibraryEntry& entry, bool purgeRawCache);
 
     static bool parseNroEntry(const std::string& path, LibraryEntry& out, bool readIcon = false);
     static bool readNroIconBytes(const std::string& path, std::vector<uint8_t>& outBytes);
@@ -209,6 +226,8 @@ private:
     std::atomic<bool> m_stage2Ready{false};
     std::atomic<bool> m_ready{false};
     std::atomic<bool> m_stop{false};
+    bool m_rescanPending = false;
+    bool m_rescanIncludeHomebrew = false;
 
     int m_switchCount = 0;
     int m_homebrewCount = 0;
@@ -225,8 +244,15 @@ private:
     std::deque<SoftInfoJob> m_softInfoJobs;
     std::unordered_map<std::string, SoftwareStorageInfo> m_softInfoCache;
     std::unordered_set<std::string> m_softInfoInFlight;
-    std::mutex m_mutex;
+    uint64_t m_softInfoClearGen = 0;
+    std::unordered_map<std::string, uint64_t> m_softInfoKeyGen;
+    mutable std::mutex m_mutex;
+    std::condition_variable m_scanCv;
     std::condition_variable m_iconCv;
+    static constexpr size_t kMaxIconJobs = 48;
+    static constexpr size_t kMaxIconReady = 16;
+    std::deque<IconClearJob> m_iconClearJobs;
+    std::unordered_set<std::string> m_pendingCustomIconClears;
     std::deque<IconJob> m_iconJobs;
     std::deque<IconReady> m_iconReady;
     uint64_t m_iconLruCounter = 0;

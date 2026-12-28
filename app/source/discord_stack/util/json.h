@@ -20,6 +20,22 @@ inline Doc Parse(const char* data, size_t len) {
     return Doc(d, yyjson_doc_free);
 }
 inline Doc Parse(const std::string& s) { return Parse(s.data(), s.size()); }
+// In-situ parse: moves the string buffer into the Doc deleter (avoids a full copy of multi-MB READY JSON).
+inline Doc ParseInSitu(std::string&& s) {
+    const size_t len = s.size();
+    if (len == 0) return nullptr;
+    try {
+        auto holder = std::make_shared<std::string>(std::move(s));
+        holder->resize(len + YYJSON_PADDING_SIZE, '\0');
+        yyjson_doc* d = yyjson_read_opts(holder->data(), len, YYJSON_READ_INSITU, nullptr, nullptr);
+        if (!d) return nullptr;
+        return Doc(d, [holder = std::move(holder)](yyjson_doc* doc) {
+            yyjson_doc_free(doc);
+        });
+    } catch (...) {
+        return nullptr;
+    }
+}
 inline yyjson_val* Root(const Doc& d) { return d ? yyjson_doc_get_root(d.get()) : nullptr; }
 
 inline yyjson_val* Get(yyjson_val* o, const char* k) { return yyjson_is_obj(o) ? yyjson_obj_get(o, k) : nullptr; }

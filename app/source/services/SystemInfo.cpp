@@ -1,4 +1,5 @@
 #include "services/SystemInfo.hpp"
+#include "services/DaemonBridge.hpp"
 #include "core/ClockWrap.hpp"
 #include "core/ImageUtil.hpp"
 #include "core/WorkerAffinity.hpp"
@@ -20,6 +21,243 @@ namespace chrysalis {
 namespace {
 constexpr uint64_t kNsPerSec  = 1000000000ULL;
 constexpr uint64_t kSecPerDay = 86400ULL;
+
+constexpr const char* kPdmCachePath = "sdmc:/switch/ChrysalisNX/cache/pdm_stats.bin";
+constexpr const char* kPdmCacheTmp  = "sdmc:/switch/ChrysalisNX/cache/pdm_stats.bin.tmp";
+constexpr const char* kPdmCacheBak  = "sdmc:/switch/ChrysalisNX/cache/pdm_stats.bin.bak";
+constexpr uint32_t kPdmCacheMagic   = 0x50444D31u; // "PDM1"
+constexpr uint32_t kPdmCacheVersion = 1u;
+constexpr uint32_t kMaxCachedStats  = 4096u;
+constexpr uint32_t kMaxCachedSess   = 4096u;
+
+struct PdmCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t accountHash;
+    int32_t  lastStartIdx;
+    int32_t  lastEndIdx;
+    uint32_t statsCount;
+    uint32_t sessionCount;
+    uint8_t  fullScanComplete;
+    uint8_t  _pad[3];
+    uint32_t checksum;
+};
+
+struct PdmCachedStat {
+    uint64_t titleId;
+    uint64_t totalPlaySec;
+    uint32_t timesPlayed;
+    uint32_t hasData;
+    uint64_t firstPlayedPosix;
+    uint64_t lastPlayedPosix;
+};
+
+struct PdmPlaySession {
+    uint64_t titleId;
+    uint64_t startPosix;
+    uint64_t endPosix;
+
+    bool operator==(const PdmPlaySession& o) const {
+        return titleId == o.titleId && startPosix == o.startPosix && endPosix == o.endPosix;
+    }
+};
+
+uint32_t pdmFnv1a32(const uint8_t* data, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+uint64_t computeAccountSetHash(std::vector<AccountUid> uids) {
+    std::sort(uids.begin(), uids.end(), [](const AccountUid& a, const AccountUid& b) {
+        if (a.uid[0] != b.uid[0]) return a.uid[0] < b.uid[0];
+        return a.uid[1] < b.uid[1];
+    });
+    uint64_t h = 14695981039346656037ULL;
+    for (const auto& u : uids) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&u);
+        for (size_t i = 0; i < sizeof(u); ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+void bucketSessions(const std::vector<PdmPlaySession>& sessions, uint64_t midnight,
+                    std::unordered_map<uint64_t, std::array<float, 7>>& outByTid,
+                    std::array<float, 7>& outTotal) {
+    outByTid.clear();
+    outTotal = {};
+    if (midnight == 0) return;
+    const uint64_t windowStart = (midnight > 6 * kSecPerDay) ? (midnight - 6 * kSecPerDay) : 0;
+    for (const auto& s : sessions) {
+        if (s.titleId == 0 || s.endPosix <= s.startPosix) continue;
+        if ((s.endPosix - s.startPosix) >= 16 * 3600ULL || s.endPosix < windowStart) continue;
+        uint64_t cur = std::max(s.startPosix, windowStart);
+        while (cur < s.endPosix) {
+            const int dayIdx = static_cast<int>((cur - windowStart) / kSecPerDay);
+            if (dayIdx < 0 || dayIdx >= 7) break;
+            const uint64_t dayEnd = windowStart + static_cast<uint64_t>(dayIdx + 1) * kSecPerDay;
+            const uint64_t segEnd = std::min(s.endPosix, dayEnd);
+            const float hrs = static_cast<float>(segEnd - cur) / 3600.f;
+            outByTid[s.titleId][dayIdx] += hrs;
+            outTotal[dayIdx] += hrs;
+            cur = segEnd;
+        }
+    }
+}
+
+void pruneAndDedupeSessions(std::vector<PdmPlaySession>& sessions, uint64_t midnight) {
+    const uint64_t keepAfter = (midnight > 8 * kSecPerDay) ? (midnight - 8 * kSecPerDay) : 0;
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(), [&](const PdmPlaySession& s) {
+        return s.titleId == 0 || s.endPosix <= s.startPosix ||
+               (s.endPosix - s.startPosix) >= 16 * 3600ULL ||
+               (keepAfter > 0 && s.endPosix < keepAfter);
+    }), sessions.end());
+    std::sort(sessions.begin(), sessions.end(), [](const PdmPlaySession& a, const PdmPlaySession& b) {
+        if (a.endPosix != b.endPosix) return a.endPosix < b.endPosix;
+        if (a.startPosix != b.startPosix) return a.startPosix < b.startPosix;
+        return a.titleId < b.titleId;
+    });
+    sessions.erase(std::unique(sessions.begin(), sessions.end()), sessions.end());
+    if (sessions.size() > kMaxCachedSess) {
+        sessions.erase(sessions.begin(), sessions.end() - kMaxCachedSess);
+    }
+}
+
+bool loadPdmCache(uint64_t expectedAccHash,
+                  int32_t& outStartIdx, int32_t& outEndIdx, bool& outFullScan,
+                  std::unordered_map<uint64_t, GameActivityStats>& outStats,
+                  std::vector<PdmPlaySession>& outSessions) {
+    for (const char* path : {kPdmCachePath, kPdmCacheBak}) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f.is_open()) continue;
+        PdmCacheHeader hdr{};
+        f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        if (!f || hdr.magic != kPdmCacheMagic || hdr.version != kPdmCacheVersion ||
+            hdr.accountHash != expectedAccHash ||
+            hdr.statsCount > kMaxCachedStats || hdr.sessionCount > kMaxCachedSess) {
+            continue;
+        }
+        const size_t statsBytes = static_cast<size_t>(hdr.statsCount) * sizeof(PdmCachedStat);
+        const size_t sessBytes  = static_cast<size_t>(hdr.sessionCount) * sizeof(PdmPlaySession);
+        std::vector<uint8_t> payload(statsBytes + sessBytes);
+        if (!payload.empty()) {
+            f.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+            if (!f) continue;
+        }
+        if (pdmFnv1a32(payload.data(), payload.size()) != hdr.checksum) continue;
+
+        outStats.clear();
+        outStats.reserve(hdr.statsCount * 2 + 1);
+        for (uint32_t i = 0; i < hdr.statsCount; ++i) {
+            PdmCachedStat rec{};
+            std::memcpy(&rec, payload.data() + static_cast<size_t>(i) * sizeof(PdmCachedStat), sizeof(rec));
+            if (rec.titleId == 0) continue;
+            GameActivityStats gs{};
+            gs.titleId          = rec.titleId;
+            gs.totalPlaySec     = rec.totalPlaySec;
+            gs.timesPlayed      = rec.timesPlayed;
+            gs.avgPlaySec       = (rec.timesPlayed > 0) ? (rec.totalPlaySec / rec.timesPlayed) : 0;
+            gs.firstPlayedPosix = rec.firstPlayedPosix;
+            gs.lastPlayedPosix  = rec.lastPlayedPosix;
+            gs.hasData          = (rec.hasData != 0);
+            outStats[rec.titleId] = gs;
+        }
+
+        outSessions.resize(hdr.sessionCount);
+        if (sessBytes > 0) {
+            std::memcpy(outSessions.data(), payload.data() + statsBytes, sessBytes);
+        }
+        outStartIdx = hdr.lastStartIdx;
+        outEndIdx   = hdr.lastEndIdx;
+        outFullScan = (hdr.fullScanComplete != 0);
+        return true;
+    }
+    return false;
+}
+
+bool savePdmCache(uint64_t accHash, int32_t startIdx, int32_t endIdx, bool fullScanComplete,
+                  const std::unordered_map<uint64_t, GameActivityStats>& stats,
+                  const std::vector<PdmPlaySession>& sessions) {
+    std::vector<PdmCachedStat> recs;
+    recs.reserve(std::min<size_t>(stats.size(), kMaxCachedStats));
+    for (const auto& [tid, gs] : stats) {
+        if (tid == 0) continue;
+        if (recs.size() >= kMaxCachedStats) break;
+        PdmCachedStat r{};
+        r.titleId          = tid;
+        r.totalPlaySec     = gs.totalPlaySec;
+        r.timesPlayed      = gs.timesPlayed;
+        r.hasData          = gs.hasData ? 1u : 0u;
+        r.firstPlayedPosix = gs.firstPlayedPosix;
+        r.lastPlayedPosix  = gs.lastPlayedPosix;
+        recs.push_back(r);
+    }
+    const size_t sessCount = std::min<size_t>(sessions.size(), kMaxCachedSess);
+    const size_t statsBytes = recs.size() * sizeof(PdmCachedStat);
+    const size_t sessBytes  = sessCount * sizeof(PdmPlaySession);
+
+    std::vector<uint8_t> payload(statsBytes + sessBytes);
+    if (statsBytes > 0) std::memcpy(payload.data(), recs.data(), statsBytes);
+    if (sessBytes > 0)  std::memcpy(payload.data() + statsBytes, sessions.data(), sessBytes);
+
+    PdmCacheHeader hdr{};
+    hdr.magic            = kPdmCacheMagic;
+    hdr.version          = kPdmCacheVersion;
+    hdr.accountHash      = accHash;
+    hdr.lastStartIdx     = startIdx;
+    hdr.lastEndIdx       = endIdx;
+    hdr.statsCount       = static_cast<uint32_t>(recs.size());
+    hdr.sessionCount     = static_cast<uint32_t>(sessCount);
+    hdr.fullScanComplete = fullScanComplete ? 1u : 0u;
+    hdr.checksum         = pdmFnv1a32(payload.data(), payload.size());
+
+    std::error_code ec;
+    fs::create_directories("sdmc:/switch/ChrysalisNX/cache", ec);
+    {
+        std::ofstream f(kPdmCacheTmp, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        if (!payload.empty()) {
+            f.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        }
+        f.flush();
+        f.close();
+        if (f.fail()) {
+            fs::remove(kPdmCacheTmp, ec);
+            return false;
+        }
+    }
+    ec.clear();
+    const bool hadOld = fs::exists(kPdmCachePath, ec) && !ec;
+    if (hadOld) {
+        ec.clear();
+        fs::remove(kPdmCacheBak, ec);
+        ec.clear();
+        fs::rename(kPdmCachePath, kPdmCacheBak, ec);
+    }
+    ec.clear();
+    fs::rename(kPdmCacheTmp, kPdmCachePath, ec);
+    if (ec) {
+        if (hadOld) {
+            std::error_code rec;
+            fs::rename(kPdmCacheBak, kPdmCachePath, rec);
+        }
+        std::error_code tec;
+        fs::remove(kPdmCacheTmp, tec);
+        return false;
+    }
+    if (hadOld) {
+        ec.clear();
+        fs::remove(kPdmCacheBak, ec);
+    }
+    return true;
+}
 
 const char* weekdayShort(int wday) {
     static constexpr const char* kNames[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
@@ -116,7 +354,10 @@ void SystemInfo::initialize(nxui::GpuDevice& gpu, nxui::Renderer& ren,
 }
 
 void SystemInfo::requestStop() {
-    m_stop.store(true);
+    {
+        std::lock_guard<std::mutex> lk(m_pdmMutex);
+        m_stop.store(true);
+    }
     m_pdmCv.notify_all();
 }
 
@@ -128,7 +369,28 @@ void SystemInfo::shutdown() {
     m_activeAccountIdx = -1;
 }
 
+void SystemInfo::setSleeping(bool sleeping) {
+    const bool prev = m_sleeping.load(std::memory_order_relaxed);
+    if (prev == sleeping) return;
+    {
+        std::lock_guard<std::mutex> lk(m_pdmMutex);
+        m_sleeping.store(sleeping, std::memory_order_relaxed);
+    }
+    if (!sleeping && m_wantThermal.load(std::memory_order_relaxed)) {
+        m_pdmCv.notify_one();
+    }
+}
+
 void SystemInfo::update(float dt, bool use24Hour, bool wantThermal) {
+    // Mirror wantThermal to background PDM worker so ts sensors are never polled when disabled (M-02).
+    if (wantThermal != m_wantThermal.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lk(m_pdmMutex);
+            m_wantThermal.store(wantThermal, std::memory_order_relaxed);
+        }
+        if (wantThermal) m_pdmCv.notify_one();
+    }
+
     // Mirror latest background-polled SoC/PCB temperatures into status snapshot (lock-free)
     const float soc = m_socTempC.load(std::memory_order_relaxed);
     if (soc > 0.f) m_status.socTempC = static_cast<int>(soc + 0.5f);
@@ -385,9 +647,15 @@ void SystemInfo::setActiveAccountByHex(const std::string& uidHex) {
 
 void SystemInfo::scanRecentPlayEventsAsync() {
     if (m_pdmThread.joinable()) {
-        m_stop.store(true);
+        {
+            std::lock_guard<std::mutex> lk(m_pdmMutex);
+            m_stop.store(true);
+        }
         m_pdmCv.notify_all();
         m_pdmThread.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_pdmMutex);
         m_stop.store(false);
     }
     const uint64_t midnight = m_todayMidnightUtc;
@@ -396,13 +664,19 @@ void SystemInfo::scanRecentPlayEventsAsync() {
     for (const auto& a : m_accounts) {
         if (accountUidIsValid(&a.uid)) accUids.push_back(a.uid);
     }
-    m_pdmThread = std::thread([this, midnight, accUids = std::move(accUids)]() {
+    const uint64_t accHash = computeAccountSetHash(accUids);
+
+    m_pdmThread = std::thread([this, midnight, accHash, accUids = std::move(accUids)]() {
         moveToWorkerCores();
 
-        // Poll initial SoC temperature immediately (scoped open-query-close) and schedule every ~3s
-        pollSocTempScoped();
-        auto nextTempPoll = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        // Only poll ts thermal sensors when explicitly requested (wantThermal && !sleeping) (M-02).
+        auto nextTempPoll = std::chrono::steady_clock::now();
+        auto thermalActive = [&]() -> bool {
+            return m_wantThermal.load(std::memory_order_relaxed) &&
+                   !m_sleeping.load(std::memory_order_relaxed);
+        };
         auto maybePollTemp = [&]() {
+            if (!thermalActive()) return;
             const auto now = std::chrono::steady_clock::now();
             if (now >= nextTempPoll) {
                 pollSocTempScoped();
@@ -410,7 +684,7 @@ void SystemInfo::scanRecentPlayEventsAsync() {
             }
         };
 
-        auto queryOneTitle = [&](uint64_t tid) -> GameActivityStats {
+        auto queryOneTitle = [&](uint64_t tid, bool allowAccountFallback) -> GameActivityStats {
             GameActivityStats gs{};
             gs.titleId = tid;
             if (tid != 0 && !m_stop.load()) {
@@ -428,9 +702,9 @@ void SystemInfo::scanRecentPlayEventsAsync() {
                     }
                 }
                 if (m_stop.load()) return gs;
-                // Full account-level fallback: sum lifetime playtime/launches across all console accounts
-                // when the system-wide query returns zero/filtered stats.
-                if (R_FAILED(rc) || (st.playtime == 0 && st.total_launches == 0)) {
+                // Account-level fallback ONLY for titles seen in RecentlyPlayed / applet events
+                // or explicit priority lookups — skips 2*N wasted IPCs on unplayed titles (H-01).
+                if (allowAccountFallback && (R_FAILED(rc) || (st.playtime == 0 && st.total_launches == 0))) {
                     PdmPlayStatistics sumAcc{};
                     bool anyAccOk = false;
                     for (const AccountUid& uid : accUids) {
@@ -485,7 +759,8 @@ void SystemInfo::scanRecentPlayEventsAsync() {
                     m_pdmPriorityQueue.pop_front();
                     if (m_statsCache.find(tid) != m_statsCache.end()) continue;
                 }
-                GameActivityStats gs = queryOneTitle(tid);
+                GameActivityStats gs = queryOneTitle(tid, true);
+                if (m_stop.load()) break;
                 {
                     std::lock_guard<std::mutex> lk(m_pdmMutex);
                     auto dit = m_dailyByTid.find(tid);
@@ -500,141 +775,10 @@ void SystemInfo::scanRecentPlayEventsAsync() {
             }
         };
 
-        // Brief settle so boot & first-frame focus requests get priority immediately
-        for (int w = 0; w < 8 && !m_stop.load(); ++w) {
-            drainPriority();
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-
-        // 1. Discover FULL lifetime Title ID set (installed apps + account play history + applet events)
-        std::set<uint64_t> allTids;
-
-        // 1a. All installed Switch applications via already-open ns session (ensures MostPlayed covers entire library!)
-        {
-            constexpr s32 kNsChunk = 32;
-            NsApplicationRecord records[kNsChunk]{};
-            s32 offset = 0;
-            while (!m_stop.load() && offset < 1024) {
-                s32 count = 0;
-                if (R_FAILED(nsListApplicationRecord(records, kNsChunk, offset, &count)) || count <= 0) break;
-                for (s32 i = 0; i < count; ++i) {
-                    if (records[i].application_id != 0) allTids.insert(records[i].application_id);
-                }
-                offset += count;
-                if (count < kNsChunk) break;
-            }
-        }
-
-        // 1b. Per-account recently played applications via pdm:qry (includes previously played/uninstalled titles!)
-        {
-            std::vector<u64> recentIds(256);
-            for (const AccountUid& uid : accUids) {
-                if (m_stop.load()) break;
-                s32 got = 0;
-                Result rc = pdmqryQueryRecentlyPlayedApplication(uid, true, recentIds.data(),
-                                                                 static_cast<s32>(recentIds.size()), &got);
-                if (R_FAILED(rc) || got <= 0) {
-                    got = 0;
-                    rc = pdmqryQueryRecentlyPlayedApplication(uid, false, recentIds.data(),
-                                                              static_cast<s32>(recentIds.size()), &got);
-                }
-                if (R_SUCCEEDED(rc) && got > 0) {
-                    for (s32 i = 0; i < got; ++i) {
-                        if (recentIds[i] != 0) allTids.insert(recentIds[i]);
-                    }
-                }
-            }
-        }
-
-        // 1c. 7-day recent play-event scan + broader lifetime TID discovery across available applet events
-        if (midnight != 0 && !m_stop.load()) {
-            const uint64_t windowStart = (midnight > 6 * kSecPerDay) ? (midnight - 6 * kSecPerDay) : 0;
-            static constexpr s32 kChunk = 256;
-            std::vector<PdmAppletEvent> buf(kChunk);
-            std::unordered_map<uint64_t, uint64_t> activeStart;
+        auto publishDaily = [&](const std::vector<PdmPlaySession>& sessions) {
             std::unordered_map<uint64_t, std::array<float, 7>> dailyByTid;
             std::array<float, 7> dailyTotal{};
-
-            s32 startIdx = 0, endIdx = 0;
-            {
-                s32 totalEntries = 0;
-                if (R_SUCCEEDED(pdmqryGetAvailablePlayEventRange(&totalEntries, &startIdx, &endIdx)) && endIdx > startIdx) {
-                    // Range populated
-                }
-            }
-            const s32 recentStart = (endIdx > startIdx) ? std::max<s32>(startIdx, endIdx - 4096) : 0;
-            s32 index = recentStart;
-            bool usePolicy3 = true;
-            for (int iter = 0; iter < 24 && !m_stop.load(); ++iter) {
-                drainPriority();
-                maybePollTemp();
-                s32 outCount = 0;
-                Result rc = pdmqryQueryAppletEvent(index, usePolicy3, buf.data(), kChunk, &outCount);
-                if (R_FAILED(rc) && usePolicy3 && iter == 0) {
-                    usePolicy3 = false;
-                    rc = pdmqryQueryAppletEvent(index, false, buf.data(), kChunk, &outCount);
-                }
-                if (R_FAILED(rc) || outCount <= 0) break;
-
-                for (s32 i = 0; i < outCount; ++i) {
-                    const auto& ev = buf[i];
-                    if (ev.program_id == 0) continue;
-                    allTids.insert(ev.program_id);
-                    uint64_t ts = ev.timestamp_user ? ev.timestamp_user : ev.timestamp_network;
-                    if (ts == 0) continue;
-
-                    if (ev.event_type == PdmAppletEventType_Launch ||
-                        ev.event_type == PdmAppletEventType_InFocus) {
-                        activeStart[ev.program_id] = ts;
-                    } else if (ev.event_type == PdmAppletEventType_OutOfFocus ||
-                               ev.event_type == PdmAppletEventType_OutOfFocus4 ||
-                               ev.event_type == PdmAppletEventType_Exit ||
-                               ev.event_type == PdmAppletEventType_Exit5 ||
-                               ev.event_type == PdmAppletEventType_Exit6) {
-                        auto it = activeStart.find(ev.program_id);
-                        if (it != activeStart.end()) {
-                            const uint64_t t0 = it->second;
-                            activeStart.erase(it);
-                            if (ts > t0 && (ts - t0) < 16 * 3600ULL && ts >= windowStart) {
-                                uint64_t cur = std::max(t0, windowStart);
-                                while (cur < ts) {
-                                    const int dayIdx = static_cast<int>((cur - windowStart) / kSecPerDay);
-                                    if (dayIdx < 0 || dayIdx >= 7) break;
-                                    const uint64_t dayEnd = windowStart + static_cast<uint64_t>(dayIdx + 1) * kSecPerDay;
-                                    const uint64_t segEnd = std::min(ts, dayEnd);
-                                    const float hrs = static_cast<float>(segEnd - cur) / 3600.f;
-                                    dailyByTid[ev.program_id][dayIdx] += hrs;
-                                    dailyTotal[dayIdx] += hrs;
-                                    cur = segEnd;
-                                }
-                            }
-                        }
-                    }
-                }
-                index = static_cast<s32>(buf[outCount - 1].entry_index) + 1;
-                if (outCount < kChunk) break;
-            }
-
-            // Scan earlier history beyond the last 4096 events (up to 20,480 older events) to catch
-            // historic titles played months/years ago so lifetime totals are never truncated!
-            if (recentStart > startIdx && !m_stop.load()) {
-                s32 histIdx = std::max<s32>(startIdx, recentStart - 20480);
-                for (int iter = 0; iter < 80 && histIdx < recentStart && !m_stop.load(); ++iter) {
-                    drainPriority();
-                    maybePollTemp();
-                    s32 outCount = 0;
-                    Result rc = pdmqryQueryAppletEvent(histIdx, usePolicy3, buf.data(), kChunk, &outCount);
-                    if (R_FAILED(rc) || outCount <= 0) break;
-                    for (s32 i = 0; i < outCount; ++i) {
-                        if (buf[i].program_id != 0) allTids.insert(buf[i].program_id);
-                    }
-                    const s32 nextIdx = static_cast<s32>(buf[outCount - 1].entry_index) + 1;
-                    if (nextIdx <= histIdx) break;
-                    histIdx = nextIdx;
-                    if (outCount < kChunk) break;
-                }
-            }
-
+            bucketSessions(sessions, midnight, dailyByTid, dailyTotal);
             {
                 std::lock_guard<std::mutex> lk(m_pdmMutex);
                 m_dailyByTid = std::move(dailyByTid);
@@ -644,55 +788,373 @@ void SystemInfo::scanRecentPlayEventsAsync() {
                     if (dit != m_dailyByTid.end()) {
                         gs.dailyHours = dit->second;
                         for (float h : gs.dailyHours) if (h > 0.001f) gs.hasData = true;
+                    } else {
+                        gs.dailyHours = {};
                     }
+                }
+                m_eventsScanned = true;
+            }
+            m_statsRevision.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        // 0. Load persisted PDM stats cache (~3-5 ms) so HOME opens with instant playtime & MostPlayed (H-01).
+        int32_t cachedStartIdx = 0;
+        int32_t cachedEndIdx   = 0;
+        bool cachedFullScan    = false;
+        std::unordered_map<uint64_t, GameActivityStats> loadedStats;
+        std::vector<PdmPlaySession> recentSessions;
+        const bool cacheLoaded = loadPdmCache(accHash, cachedStartIdx, cachedEndIdx, cachedFullScan,
+                                              loadedStats, recentSessions);
+        if (cacheLoaded && !m_stop.load()) {
+            pruneAndDedupeSessions(recentSessions, midnight);
+            std::unordered_map<uint64_t, std::array<float, 7>> dailyByTid;
+            std::array<float, 7> dailyTotal{};
+            bucketSessions(recentSessions, midnight, dailyByTid, dailyTotal);
+            {
+                std::lock_guard<std::mutex> lk(m_pdmMutex);
+                m_dailyByTid = std::move(dailyByTid);
+                m_dailyTotal = dailyTotal;
+                for (auto& [tid, gs] : loadedStats) {
+                    auto dit = m_dailyByTid.find(tid);
+                    if (dit != m_dailyByTid.end()) {
+                        gs.dailyHours = dit->second;
+                        for (float h : gs.dailyHours) if (h > 0.001f) gs.hasData = true;
+                    }
+                    m_statsCache[tid] = gs;
                 }
                 m_eventsScanned = true;
             }
             m_statsRevision.fetch_add(1, std::memory_order_relaxed);
         }
 
-        std::vector<uint64_t> backgroundTids(allTids.begin(), allTids.end());
+        // Probe current pdm:qry event range (~1 ms IPC) to determine if incremental delta suffices!
+        s32 curStartIdx = 0, curEndIdx = 0;
+        bool curRangeOk = false;
+        if (!m_stop.load()) {
+            s32 totalEntries = 0;
+            if (R_SUCCEEDED(pdmqryGetAvailablePlayEventRange(&totalEntries, &curStartIdx, &curEndIdx)) &&
+                curEndIdx >= curStartIdx) {
+                curRangeOk = true;
+            }
+        }
 
-        // 2. Gently pre-warm full lifetime stats off the UI thread (always yielding to priority hover requests!)
-        int batchCount = 0;
-        for (uint64_t tid : backgroundTids) {
-            if (m_stop.load()) break;
-            drainPriority();
-            maybePollTemp();
-            bool alreadyCached = false;
-            {
-                std::lock_guard<std::mutex> lk(m_pdmMutex);
-                alreadyCached = (m_statsCache.find(tid) != m_statsCache.end());
-            }
-            if (alreadyCached) continue;
-            GameActivityStats gs = queryOneTitle(tid);
-            {
-                std::lock_guard<std::mutex> lk(m_pdmMutex);
-                auto dit = m_dailyByTid.find(tid);
-                if (dit != m_dailyByTid.end()) {
-                    gs.dailyHours = dit->second;
-                    for (float h : gs.dailyHours) if (h > 0.001f) gs.hasData = true;
+        const bool canUseIncremental = (cacheLoaded && cachedFullScan && curRangeOk &&
+                                        curEndIdx >= cachedEndIdx && curStartIdx <= cachedEndIdx);
+
+        if (canUseIncremental && !m_stop.load()) {
+            // Fast path: 0 IPCs when unchanged, or 1 delta chunk + stats ONLY for newly played titles!
+            if (curEndIdx > cachedEndIdx) {
+                static constexpr s32 kChunk = 256;
+                std::vector<PdmAppletEvent> buf(kChunk);
+                std::unordered_map<uint64_t, uint64_t> activeStart;
+                std::set<uint64_t> dirtyTids;
+                // Start slightly before cachedEndIdx so a Launch/InFocus before the boundary pairs cleanly.
+                s32 index = std::max<s32>(curStartIdx, cachedEndIdx - 32);
+                bool usePolicy3 = true;
+                for (int iter = 0; iter < 16 && !m_stop.load(); ++iter) {
+                    drainPriority();
+                    maybePollTemp();
+                    s32 outCount = 0;
+                    Result rc = pdmqryQueryAppletEvent(index, usePolicy3, buf.data(), kChunk, &outCount);
+                    if (R_FAILED(rc) && usePolicy3 && iter == 0) {
+                        usePolicy3 = false;
+                        rc = pdmqryQueryAppletEvent(index, false, buf.data(), kChunk, &outCount);
+                    }
+                    if (R_FAILED(rc) || outCount <= 0) break;
+
+                    for (s32 i = 0; i < outCount; ++i) {
+                        const auto& ev = buf[i];
+                        if (ev.program_id == 0) continue;
+                        if (static_cast<s32>(ev.entry_index) >= cachedEndIdx) {
+                            dirtyTids.insert(ev.program_id);
+                        }
+                        const uint64_t ts = ev.timestamp_user ? ev.timestamp_user : ev.timestamp_network;
+                        if (ts == 0) continue;
+                        if (ev.event_type == PdmAppletEventType_Launch ||
+                            ev.event_type == PdmAppletEventType_InFocus) {
+                            activeStart[ev.program_id] = ts;
+                        } else if (ev.event_type == PdmAppletEventType_OutOfFocus ||
+                                   ev.event_type == PdmAppletEventType_OutOfFocus4 ||
+                                   ev.event_type == PdmAppletEventType_Exit ||
+                                   ev.event_type == PdmAppletEventType_Exit5 ||
+                                   ev.event_type == PdmAppletEventType_Exit6) {
+                            auto it = activeStart.find(ev.program_id);
+                            if (it != activeStart.end()) {
+                                const uint64_t t0 = it->second;
+                                activeStart.erase(it);
+                                if (ts > t0 && (ts - t0) < 16 * 3600ULL) {
+                                    recentSessions.push_back(PdmPlaySession{ev.program_id, t0, ts});
+                                }
+                            }
+                        }
+                    }
+                    const s32 nextIdx = static_cast<s32>(buf[outCount - 1].entry_index) + 1;
+                    if (nextIdx <= index || outCount < kChunk) break;
+                    index = nextIdx;
                 }
-                m_statsCache[tid] = gs;
+
+                if (!m_stop.load()) {
+                    pruneAndDedupeSessions(recentSessions, midnight);
+                    publishDaily(recentSessions);
+                    for (uint64_t tid : dirtyTids) {
+                        if (m_stop.load()) break;
+                        drainPriority();
+                        maybePollTemp();
+                        GameActivityStats gs = queryOneTitle(tid, true);
+                        if (m_stop.load()) break;
+                        {
+                            std::lock_guard<std::mutex> lk(m_pdmMutex);
+                            auto dit = m_dailyByTid.find(tid);
+                            if (dit != m_dailyByTid.end()) {
+                                gs.dailyHours = dit->second;
+                                for (float h : gs.dailyHours) if (h > 0.001f) gs.hasData = true;
+                            }
+                            m_statsCache[tid] = gs;
+                        }
+                        m_statsRevision.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (!m_stop.load()) {
+                        std::unordered_map<uint64_t, GameActivityStats> snapStats;
+                        {
+                            std::lock_guard<std::mutex> lk(m_pdmMutex);
+                            snapStats = m_statsCache;
+                        }
+                        savePdmCache(accHash, curStartIdx, curEndIdx, true, snapStats, recentSessions);
+                    }
+                }
             }
-            if (++batchCount >= 8) {
-                batchCount = 0;
+        } else if (!m_stop.load()) {
+            // Cold / first-time / reset full scan.
+            // Replace 8x50ms uninterruptible sleep_for with a single CV wait_for that wakes immediately on stop! (H-01)
+            {
+                const auto settleDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+                while (!m_stop.load()) {
+                    drainPriority();
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= settleDeadline) break;
+                    std::unique_lock<std::mutex> lk(m_pdmMutex);
+                    m_pdmCv.wait_until(lk, settleDeadline, [&] {
+                        return m_stop.load() || !m_pdmPriorityQueue.empty();
+                    });
+                }
+            }
+
+            // 1. Discover FULL lifetime Title ID set (installed apps + account play history + applet events)
+            std::set<uint64_t> allTids;
+            std::unordered_set<uint64_t> playedTids;
+            std::unordered_set<uint64_t> dirtyColdTids;
+
+            // 1a. All installed Switch applications via already-open ns session
+            if (!m_stop.load()) {
+                constexpr s32 kNsChunk = 32;
+                NsApplicationRecord records[kNsChunk]{};
+                s32 offset = 0;
+                while (!m_stop.load() && offset < 1024) {
+                    s32 count = 0;
+                    if (R_FAILED(nsListApplicationRecord(records, kNsChunk, offset, &count)) || count <= 0) break;
+                    for (s32 i = 0; i < count; ++i) {
+                        if (records[i].application_id != 0) allTids.insert(records[i].application_id);
+                    }
+                    offset += count;
+                    if (count < kNsChunk) break;
+                }
+            }
+
+            // 1b. Per-account recently played applications via pdm:qry (also seeds playedTids)
+            if (!m_stop.load()) {
+                std::vector<u64> recentIds(256);
+                for (const AccountUid& uid : accUids) {
+                    if (m_stop.load()) break;
+                    s32 got = 0;
+                    Result rc = pdmqryQueryRecentlyPlayedApplication(uid, true, recentIds.data(),
+                                                                     static_cast<s32>(recentIds.size()), &got);
+                    if (R_FAILED(rc) || got <= 0) {
+                        got = 0;
+                        rc = pdmqryQueryRecentlyPlayedApplication(uid, false, recentIds.data(),
+                                                                  static_cast<s32>(recentIds.size()), &got);
+                    }
+                    if (R_SUCCEEDED(rc) && got > 0) {
+                        for (s32 i = 0; i < got; ++i) {
+                            if (recentIds[i] != 0) {
+                                allTids.insert(recentIds[i]);
+                                playedTids.insert(recentIds[i]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1c. 7-day recent play-event scan + broader lifetime TID discovery across available applet events
+            if (midnight != 0 && !m_stop.load()) {
+                const uint64_t keepAfter = (midnight > 8 * kSecPerDay) ? (midnight - 8 * kSecPerDay) : 0;
+                static constexpr s32 kChunk = 256;
+                std::vector<PdmAppletEvent> buf(kChunk);
+                std::unordered_map<uint64_t, uint64_t> activeStart;
+                recentSessions.clear();
+
+                const s32 recentStart = (curRangeOk && curEndIdx > curStartIdx)
+                    ? std::max<s32>(curStartIdx, curEndIdx - 4096) : 0;
+                s32 index = recentStart;
+                bool usePolicy3 = true;
+                for (int iter = 0; iter < 24 && !m_stop.load(); ++iter) {
+                    drainPriority();
+                    maybePollTemp();
+                    s32 outCount = 0;
+                    Result rc = pdmqryQueryAppletEvent(index, usePolicy3, buf.data(), kChunk, &outCount);
+                    if (R_FAILED(rc) && usePolicy3 && iter == 0) {
+                        usePolicy3 = false;
+                        rc = pdmqryQueryAppletEvent(index, false, buf.data(), kChunk, &outCount);
+                    }
+                    if (R_FAILED(rc) || outCount <= 0) break;
+
+                    for (s32 i = 0; i < outCount; ++i) {
+                        const auto& ev = buf[i];
+                        if (ev.program_id == 0) continue;
+                        allTids.insert(ev.program_id);
+                        playedTids.insert(ev.program_id);
+                        if (cacheLoaded && (!curRangeOk || static_cast<s32>(ev.entry_index) >= cachedEndIdx)) {
+                            dirtyColdTids.insert(ev.program_id);
+                        }
+                        uint64_t ts = ev.timestamp_user ? ev.timestamp_user : ev.timestamp_network;
+                        if (ts == 0) continue;
+
+                        if (ev.event_type == PdmAppletEventType_Launch ||
+                            ev.event_type == PdmAppletEventType_InFocus) {
+                            activeStart[ev.program_id] = ts;
+                        } else if (ev.event_type == PdmAppletEventType_OutOfFocus ||
+                                   ev.event_type == PdmAppletEventType_OutOfFocus4 ||
+                                   ev.event_type == PdmAppletEventType_Exit ||
+                                   ev.event_type == PdmAppletEventType_Exit5 ||
+                                   ev.event_type == PdmAppletEventType_Exit6) {
+                            auto it = activeStart.find(ev.program_id);
+                            if (it != activeStart.end()) {
+                                const uint64_t t0 = it->second;
+                                activeStart.erase(it);
+                                if (ts > t0 && (ts - t0) < 16 * 3600ULL && ts >= keepAfter) {
+                                    recentSessions.push_back(PdmPlaySession{ev.program_id, t0, ts});
+                                }
+                            }
+                        }
+                    }
+                    index = static_cast<s32>(buf[outCount - 1].entry_index) + 1;
+                    if (outCount < kChunk) break;
+                }
+
+                // Scan earlier history beyond the last 4096 events (up to 20,480 older events)
+                if (curRangeOk && recentStart > curStartIdx && !m_stop.load()) {
+                    s32 histIdx = std::max<s32>(curStartIdx, recentStart - 20480);
+                    for (int iter = 0; iter < 80 && histIdx < recentStart && !m_stop.load(); ++iter) {
+                        drainPriority();
+                        maybePollTemp();
+                        s32 outCount = 0;
+                        Result rc = pdmqryQueryAppletEvent(histIdx, usePolicy3, buf.data(), kChunk, &outCount);
+                        if (R_FAILED(rc) || outCount <= 0) break;
+                        for (s32 i = 0; i < outCount; ++i) {
+                            if (buf[i].program_id != 0) {
+                                allTids.insert(buf[i].program_id);
+                                playedTids.insert(buf[i].program_id);
+                            }
+                        }
+                        const s32 nextIdx = static_cast<s32>(buf[outCount - 1].entry_index) + 1;
+                        if (nextIdx <= histIdx) break;
+                        histIdx = nextIdx;
+                        if (outCount < kChunk) break;
+                    }
+                }
+
+                if (!m_stop.load()) {
+                    pruneAndDedupeSessions(recentSessions, midnight);
+                    publishDaily(recentSessions);
+                }
+            }
+
+            // Order played titles first so MostPlayed / Activity populates immediately.
+            std::vector<uint64_t> backgroundTids;
+            backgroundTids.reserve(allTids.size());
+            for (uint64_t tid : allTids) {
+                if (playedTids.count(tid)) backgroundTids.push_back(tid);
+            }
+            for (uint64_t tid : allTids) {
+                if (!playedTids.count(tid)) backgroundTids.push_back(tid);
+            }
+
+            // 2. Gently pre-warm lifetime stats (yielding to priority hover requests & checkpointing to SD)
+            int batchCount = 0;
+            int sinceCheckpoint = 0;
+            bool completedAll = true;
+            for (uint64_t tid : backgroundTids) {
+                if (m_stop.load()) { completedAll = false; break; }
+                drainPriority();
+                maybePollTemp();
+                bool alreadyCached = false;
+                if (dirtyColdTids.count(tid) == 0) {
+                    std::lock_guard<std::mutex> lk(m_pdmMutex);
+                    alreadyCached = (m_statsCache.find(tid) != m_statsCache.end());
+                }
+                if (alreadyCached) continue;
+                const bool seenPlayed = (playedTids.count(tid) > 0);
+                GameActivityStats gs = queryOneTitle(tid, seenPlayed);
+                if (m_stop.load()) { completedAll = false; break; }
+                {
+                    std::lock_guard<std::mutex> lk(m_pdmMutex);
+                    auto dit = m_dailyByTid.find(tid);
+                    if (dit != m_dailyByTid.end()) {
+                        gs.dailyHours = dit->second;
+                        for (float h : gs.dailyHours) if (h > 0.001f) gs.hasData = true;
+                    }
+                    m_statsCache[tid] = gs;
+                }
+                if (++batchCount >= 8) {
+                    batchCount = 0;
+                    m_statsRevision.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (++sinceCheckpoint >= 24 && !m_stop.load()) {
+                    sinceCheckpoint = 0;
+                    std::unordered_map<uint64_t, GameActivityStats> snapStats;
+                    {
+                        std::lock_guard<std::mutex> lk(m_pdmMutex);
+                        snapStats = m_statsCache;
+                    }
+                    savePdmCache(accHash, curStartIdx, curEndIdx, false, snapStats, recentSessions);
+                }
+                {
+                    std::unique_lock<std::mutex> lk(m_pdmMutex);
+                    m_pdmCv.wait_for(lk, std::chrono::milliseconds(5), [&] {
+                        return m_stop.load() || !m_pdmPriorityQueue.empty();
+                    });
+                }
+            }
+            if (batchCount > 0) {
                 m_statsRevision.fetch_add(1, std::memory_order_relaxed);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        if (batchCount > 0) {
-            m_statsRevision.fetch_add(1, std::memory_order_relaxed);
+            if (completedAll && !m_stop.load()) {
+                std::unordered_map<uint64_t, GameActivityStats> snapStats;
+                {
+                    std::lock_guard<std::mutex> lk(m_pdmMutex);
+                    snapStats = m_statsCache;
+                }
+                savePdmCache(accHash, curStartIdx, curEndIdx, true, snapStats, recentSessions);
+            }
         }
 
-        // 3. Keep serving on-demand priority focus queries + 3s scoped SoC temp poll until shutdown
+        // 3. Serve on-demand priority focus queries; park at 0 wakeups/sec unless thermal telemetry is enabled (M-02)
         while (!m_stop.load()) {
             drainPriority();
-            maybePollTemp();
-            std::unique_lock<std::mutex> lk(m_pdmMutex);
-            m_pdmCv.wait_until(lk, nextTempPoll, [&] {
-                return m_stop.load() || !m_pdmPriorityQueue.empty();
-            });
+            if (thermalActive()) {
+                maybePollTemp();
+                std::unique_lock<std::mutex> lk(m_pdmMutex);
+                m_pdmCv.wait_until(lk, nextTempPoll, [&] {
+                    return m_stop.load() || !m_pdmPriorityQueue.empty() || !thermalActive();
+                });
+            } else {
+                std::unique_lock<std::mutex> lk(m_pdmMutex);
+                m_pdmCv.wait(lk, [&] {
+                    return m_stop.load() || !m_pdmPriorityQueue.empty() || thermalActive();
+                });
+                if (thermalActive()) {
+                    nextTempPoll = std::chrono::steady_clock::now();
+                }
+            }
         }
     });
 }
@@ -727,7 +1189,8 @@ GameActivityStats SystemInfo::getOverallActivity() {
     std::lock_guard<std::mutex> lk(m_pdmMutex);
     GameActivityStats out{};
     out.dailyHours = m_dailyTotal;
-    for (const auto& [tid, st] : m_statsCache) {
+    for (const auto& kv : m_statsCache) {
+        const auto& st = kv.second;
         out.totalPlaySec += st.totalPlaySec;
         out.timesPlayed += st.timesPlayed;
         if (st.firstPlayedPosix > 0 && (out.firstPlayedPosix == 0 || st.firstPlayedPosix < out.firstPlayedPosix))
@@ -804,14 +1267,28 @@ bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>
     }
     std::string headers;
     auto hdrCb = +[](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
-        static_cast<std::string*>(userdata)->append(ptr, size * nmemb);
-        return size * nmemb;
+        auto* out = static_cast<std::string*>(userdata);
+        const size_t n = size * nmemb;
+        if (out->size() + n > 65536u) return 0;
+        try {
+            out->append(ptr, n);
+        } catch (...) {
+            return 0;
+        }
+        return n;
     };
     curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, hdrCb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L); // Intentional: clock may be skewed before sync!
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChrysalisNX/1.0");
@@ -822,7 +1299,7 @@ bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>
     }
 
     uint64_t utcSec = 0;
-    for (const char* url : {"https://cloudflare.com/", "https://google.com/", "http://neverssl.com/"}) {
+    for (const char* url : {"https://cloudflare.com/", "https://google.com/"}) {
         if (stop && stop->load()) break;
         headers.clear();
         curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -836,6 +1313,13 @@ bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>
     if (utcSec == 0) {
         outMsg = "Clock sync failed — check Wi-Fi connection.";
         return false;
+    }
+
+    // Under QLaunch, route clock sync through the daemon's time:s worker (menu lacks NetworkSystemClock rights) (M-02).
+    if (DaemonBridge::isQLaunchBuild() && DaemonBridge::sendPosixNetworkTimeStatic(utcSec)) {
+        chrysalis::clock::seedTime(utcSec, chrysalis::clock::tzOffsetSec());
+        outMsg = "System clock synced via HTTPS (" + formatDate(utcSec) + ")!";
+        return true;
     }
 
     Result rc1 = MAKERESULT(Module_Libnx, 1);

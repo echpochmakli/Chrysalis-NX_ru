@@ -6,6 +6,7 @@
 #include <nxui/core/Texture.hpp>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -61,6 +62,7 @@ public:
 
     SocialSnapshot snapshot() const;
     const nxui::Texture* getAvatarTexture(const std::string& avatarUrl, int maxDim = 96);
+    void trimForSleep();
 
 private:
     struct PresenceJob {
@@ -83,36 +85,49 @@ private:
         size_t bytes = 0;
     };
 
-    void workerLoop();
-    void fetchRaFriends(const std::string& user, const std::string& key);
-    void fetchDiscordSocial(const std::string& companionUrl,
-                            const std::string& botToken,
-                            const std::string& channelId);
-    std::string httpRequest(const std::string& url,
-                            const std::string* postJson = nullptr,
-                            const std::string& authHeader = "") const;
-    bool downloadAvatar(const std::string& url, int maxDim, img::DecodedImage& out) const;
+    // Shared with the background worker so shutdown() can safely abandon a thread blocked in DNS (C-05).
+    struct State {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> wantRefresh{false};
+        std::atomic<bool> done{true};
 
-    std::atomic<bool> m_stop{false};
-    std::atomic<bool> m_wantRefresh{false};
+        mutable std::mutex mutex;
+        std::condition_variable cv;
+        std::condition_variable doneCv;
+
+        bool rpcEnabled = true;
+        std::string companionUrl;
+        std::string webhookUrl;
+        std::string botToken;
+        std::string channelId;
+        std::string raUser;
+        std::string raKey;
+        int64_t lastRefreshSec = 0;
+
+        SocialSnapshot snap;
+        std::deque<PresenceJob> presenceQueue;
+        std::deque<AvatarJob> avatarQueue;
+        std::unordered_map<std::string, bool> avatarRequested;
+        std::unordered_map<std::string, int64_t> avatarFailedUntil; // 60s backoff prevents 60 FPS storms!
+        std::deque<ReadyAvatar> readyAvatars;
+    };
+
+    static void workerLoop(std::shared_ptr<State> st);
+    static void fetchRaFriends(void* curlHandle, const std::shared_ptr<State>& st,
+                               const std::string& user, const std::string& key);
+    static void fetchDiscordSocial(void* curlHandle, const std::shared_ptr<State>& st,
+                                   const std::string& companionUrl,
+                                   const std::string& botToken,
+                                   const std::string& channelId);
+    static std::string httpRequest(void* curlHandle, const std::shared_ptr<State>& st,
+                                   const std::string& url,
+                                   const std::string* postJson = nullptr,
+                                   const std::string& authHeader = "");
+    static bool downloadAvatar(void* curlHandle, const std::shared_ptr<State>& st,
+                               const std::string& url, int maxDim, img::DecodedImage& out);
+
+    std::shared_ptr<State> m_state = std::make_shared<State>();
     std::thread m_worker;
-
-    mutable std::mutex m_mutex;
-    std::condition_variable m_cv;
-    bool m_rpcEnabled = true;
-    std::string m_companionUrl;
-    std::string m_webhookUrl;
-    std::string m_botToken;
-    std::string m_channelId;
-    std::string m_raUser;
-    std::string m_raKey;
-
-    SocialSnapshot m_snap;
-    std::deque<PresenceJob> m_presenceQueue;
-    std::deque<AvatarJob> m_avatarQueue;
-    std::unordered_map<std::string, bool> m_avatarRequested;
-    std::unordered_map<std::string, int64_t> m_avatarFailedUntil; // 60s backoff prevents 60 FPS storms!
-    std::deque<ReadyAvatar> m_readyAvatars;
 
     uint64_t m_avatarTick = 0;
     size_t m_avatarBytes = 0;

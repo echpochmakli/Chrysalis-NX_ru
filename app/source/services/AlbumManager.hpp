@@ -93,7 +93,11 @@ private:
     std::deque<DecodeJob> m_jobs;
     std::deque<DecodedReady> m_ready;
     std::unordered_map<std::string, bool> m_inFlight;
-    std::unordered_map<std::string, bool> m_failedKeys; // Negative cache prevents 60 FPS decode storms!
+    std::unordered_map<std::string, int64_t> m_failedUntil; // Timed backoff prevents 60 FPS decode/VRAM storms (M-04)
+
+    bool m_hasCachedCounts = false;
+    uint64_t m_cachedSdCount = 0;
+    uint64_t m_cachedNandCount = 0;
 
     struct LruEntry {
         std::string key;

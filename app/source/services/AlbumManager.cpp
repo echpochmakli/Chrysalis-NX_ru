@@ -2,16 +2,50 @@
 #include "core/WorkerAffinity.hpp"
 #include <switchu/sd_commit.hpp>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <new>
+#include <utility>
 
 namespace fs = std::filesystem;
 
 namespace chrysalis {
 
 namespace {
+constexpr const char* kAlbumIndexPath = "sdmc:/switch/ChrysalisNX/cache/album_index.bin";
+constexpr const char* kAlbumIndexTmp  = "sdmc:/switch/ChrysalisNX/cache/album_index.bin.tmp";
+constexpr const char* kAlbumIndexBak  = "sdmc:/switch/ChrysalisNX/cache/album_index.bin.bak";
+constexpr uint32_t kAlbumIndexMagic   = 0x414C4232u; // "ALB2"
+constexpr uint32_t kAlbumIndexVersion = 1u;
+constexpr size_t   kMaxAlbumShots     = 2000;
+
+struct AlbumIndexHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t sdCount;
+    uint64_t nandCount;
+    uint32_t shotCount;
+    uint32_t checksum;
+};
+
+int64_t albumNowSec() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+uint32_t fnv1a32(const uint8_t* data, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
 const char* monthShort(int m) {
     static constexpr const char* kM[12] = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -37,18 +71,92 @@ std::string findAlbumMovieOnSd(const CapsAlbumFileId& fid) {
     };
     for (const char* root : roots) {
         fs::path dir = std::string(root) + subDir;
-        if (!fs::is_directory(dir, ec)) continue;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            std::string fn = entry.path().filename().string();
-            auto ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        ec.clear();
+        if (!fs::is_directory(dir, ec) || ec) continue;
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        fs::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) continue;
+            std::string fn = it->path().filename().string();
+            auto ext = it->path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (ext == ".mp4" && fn.rfind(prefix, 0) == 0) {
-                return entry.path().string();
+                return it->path().string();
             }
         }
     }
     return {};
+}
+
+bool saveAlbumIndexCache(uint64_t sdCount, uint64_t nandCount, const std::vector<AlbumShot>& shots) {
+    std::vector<uint8_t> payload;
+    payload.reserve(shots.size() * (sizeof(CapsAlbumFileId) + 2));
+    const size_t count = std::min(shots.size(), kMaxAlbumShots);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& s = shots[i];
+        const uint8_t flags = (s.useCapsa ? 1u : 0u) | (s.isVideo ? 2u : 0u);
+        payload.push_back(flags);
+        if (s.useCapsa) {
+            const auto* raw = reinterpret_cast<const uint8_t*>(&s.fileId);
+            payload.insert(payload.end(), raw, raw + sizeof(CapsAlbumFileId));
+        } else {
+            const uint16_t len = static_cast<uint16_t>(std::min<size_t>(s.path.size(), 1024));
+            payload.push_back(static_cast<uint8_t>(len & 0xFF));
+            payload.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+            payload.insert(payload.end(), s.path.data(), s.path.data() + len);
+        }
+    }
+
+    AlbumIndexHeader hdr{};
+    hdr.magic     = kAlbumIndexMagic;
+    hdr.version   = kAlbumIndexVersion;
+    hdr.sdCount   = sdCount;
+    hdr.nandCount = nandCount;
+    hdr.shotCount = static_cast<uint32_t>(count);
+    hdr.checksum  = fnv1a32(payload.data(), payload.size());
+
+    std::error_code ec;
+    fs::create_directories("sdmc:/switch/ChrysalisNX/cache", ec);
+    {
+        std::ofstream f(kAlbumIndexTmp, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        if (!payload.empty()) {
+            f.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        }
+        f.flush();
+        f.close();
+        if (f.fail()) {
+            fs::remove(kAlbumIndexTmp, ec);
+            return false;
+        }
+    }
+    ec.clear();
+    const bool hadOld = fs::exists(kAlbumIndexPath, ec) && !ec;
+    if (hadOld) {
+        ec.clear();
+        fs::remove(kAlbumIndexBak, ec);
+        ec.clear();
+        fs::rename(kAlbumIndexPath, kAlbumIndexBak, ec);
+    }
+    ec.clear();
+    fs::rename(kAlbumIndexTmp, kAlbumIndexPath, ec);
+    if (ec) {
+        if (hadOld) {
+            std::error_code rec;
+            fs::rename(kAlbumIndexBak, kAlbumIndexPath, rec);
+        }
+        std::error_code tec;
+        fs::remove(kAlbumIndexTmp, tec);
+        return false;
+    }
+    if (hadOld) {
+        ec.clear();
+        fs::remove(kAlbumIndexBak, ec);
+    }
+    return true;
 }
 } // namespace
 
@@ -135,26 +243,131 @@ void AlbumManager::rebuildTitleIndexLocked() {
 
 void AlbumManager::startScan() {
     if (m_scanning.exchange(true)) return;
-    m_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_stop.store(false);
+    }
 
     if (m_scanThread.joinable()) m_scanThread.join();
     m_scanThread = std::thread([this]() {
+        struct ScanGuard {
+            std::atomic<bool>& flag;
+            ~ScanGuard() { flag.store(false); }
+        } scanGuard{m_scanning};
+
         moveToWorkerCores();
         std::vector<AlbumShot> found;
+
+        // 0. Fast O(1) caps:a count probe (~1 ms) + persistent index cache (H-02).
+        // Avoids the 1.1–3.65 s uninterruptible capsaGetAlbumFileList() IPC whenever counts match!
+        u64 sdCount = 0;
+        u64 nandCount = 0;
+        const Result rcSd   = capsaGetAlbumFileCount(CapsAlbumStorage_Sd, &sdCount);
+        if (m_stop.load()) return;
+        const Result rcNand = capsaGetAlbumFileCount(CapsAlbumStorage_Nand, &nandCount);
+        if (m_stop.load()) return;
+
+        const bool sdOk = R_SUCCEEDED(rcSd);
+        const bool nandOk = R_SUCCEEDED(rcNand);
+        const bool capsaOk = sdOk || nandOk;
+        if (!sdOk) sdCount = 0;
+        if (!nandOk) nandCount = 0;
+
+        if (capsaOk && (sdCount > 0 || nandCount > 0)) {
+            // Fast in-RAM hit: already scanned with identical SD+NAND counts this session.
+            {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                if (m_hasCachedCounts && m_cachedSdCount == sdCount && m_cachedNandCount == nandCount) {
+                    return;
+                }
+            }
+            // Fast disk cache hit (~3–5 ms instead of 1.1–3.65 s caps:a IPC).
+            auto tryLoadCache = [&](const char* path) -> bool {
+                std::ifstream f(path, std::ios::binary | std::ios::ate);
+                if (!f.is_open()) return false;
+                const std::streamoff totalSize = f.tellg();
+                constexpr size_t kMaxIndexFileBytes = sizeof(AlbumIndexHeader) + kMaxAlbumShots * 1040u;
+                if (totalSize < static_cast<std::streamoff>(sizeof(AlbumIndexHeader)) ||
+                    static_cast<size_t>(totalSize) > kMaxIndexFileBytes) {
+                    return false;
+                }
+                f.seekg(0, std::ios::beg);
+                AlbumIndexHeader hdr{};
+                f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+                if (!f || hdr.magic != kAlbumIndexMagic || hdr.version != kAlbumIndexVersion ||
+                    hdr.sdCount != sdCount || hdr.nandCount != nandCount || hdr.shotCount > kMaxAlbumShots) {
+                    return false;
+                }
+                const size_t payloadSize = static_cast<size_t>(totalSize) - sizeof(AlbumIndexHeader);
+                std::vector<uint8_t> payload(payloadSize);
+                if (payloadSize > 0) {
+                    f.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payloadSize));
+                    if (!f) return false;
+                }
+                if (fnv1a32(payload.data(), payload.size()) != hdr.checksum) return false;
+                std::vector<AlbumShot> parsed;
+                parsed.reserve(hdr.shotCount);
+                size_t pos = 0;
+                for (uint32_t i = 0; i < hdr.shotCount; ++i) {
+                    if (m_stop.load()) return false;
+                    if (pos >= payload.size()) return false;
+                    const uint8_t flags = payload[pos++];
+                    const bool useCapsa = (flags & 1u) != 0;
+                    const bool isVideo  = (flags & 2u) != 0;
+                    if (useCapsa) {
+                        if (pos + sizeof(CapsAlbumFileId) > payload.size()) return false;
+                        CapsAlbumEntry ent{};
+                        std::memcpy(&ent.file_id, payload.data() + pos, sizeof(CapsAlbumFileId));
+                        pos += sizeof(CapsAlbumFileId);
+                        parsed.push_back(makeCapsaShot(ent, isVideo));
+                    } else {
+                        if (pos + 2 > payload.size()) return false;
+                        const uint16_t len = static_cast<uint16_t>(payload[pos]) |
+                                             (static_cast<uint16_t>(payload[pos + 1]) << 8);
+                        pos += 2;
+                        if (len > 1024 || pos + len > payload.size()) return false;
+                        std::string p(reinterpret_cast<const char*>(payload.data() + pos), len);
+                        pos += len;
+                        parsed.push_back(parseFsShotPath(p, isVideo));
+                    }
+                }
+                if (pos != payload.size()) return false;
+                found = std::move(parsed);
+                return true;
+            };
+
+            if (tryLoadCache(kAlbumIndexPath) || tryLoadCache(kAlbumIndexBak)) {
+                if (m_stop.load()) return;
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_shots = std::move(found);
+                m_failedUntil.clear();
+                rebuildTitleIndexLocked();
+                m_cachedSdCount = sdCount;
+                m_cachedNandCount = nandCount;
+                m_hasCachedCounts = true;
+                return;
+            }
+        }
 
         // 1. Primary: Horizon OS caps:a service (gives exact ApplicationId per screenshot & movie!)
         // P1 FIX: capsaGetAlbumFileList returns entries oldest-first! Read the full list (up to 20,000
         // entries ~= 640 KiB transient buffer) and sort newest-first BEFORE capping at 2000 so recent
         // screenshots/videos are NEVER dropped on large albums.
         constexpr u64 kMaxRawCapsaEntries = 20000;
-        constexpr size_t kMaxAlbumShots   = 2000;
-        for (CapsAlbumStorage stor : {CapsAlbumStorage_Sd, CapsAlbumStorage_Nand}) {
-            if (m_stop.load()) break;
-            u64 count = 0;
-            if (R_FAILED(capsaGetAlbumFileCount(stor, &count)) || count == 0)
-                continue;
+        const std::pair<CapsAlbumStorage, u64> storages[2] = {
+            {CapsAlbumStorage_Sd, sdCount},
+            {CapsAlbumStorage_Nand, nandCount}
+        };
+        for (const auto& [stor, count] : storages) {
+            if (m_stop.load()) return;
+            if (count == 0) continue;
             const u64 fetchCap = std::min<u64>(count, kMaxRawCapsaEntries);
-            std::vector<CapsAlbumEntry> entries(fetchCap);
+            std::vector<CapsAlbumEntry> entries;
+            try {
+                entries.resize(fetchCap);
+            } catch (const std::bad_alloc&) {
+                continue;
+            }
             u64 outCount = 0;
             if (R_SUCCEEDED(capsaGetAlbumFileList(stor, &outCount, entries.data(), fetchCap))) {
                 found.reserve(found.size() + static_cast<size_t>(outCount));
@@ -180,23 +393,31 @@ void AlbumManager::startScan() {
                 "sdmc:/emuMMC/SD00/Nintendo/Album"
             };
             for (const char* root : roots) {
-                if (!fs::is_directory(root, ec)) continue;
-                for (const auto& entry : fs::recursive_directory_iterator(
-                         root, fs::directory_options::skip_permission_denied, ec)) {
-                    if (m_stop.load()) break;
-                    if (!entry.is_regular_file(ec)) continue;
-                    auto ext = entry.path().extension().string();
-                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                if (m_stop.load()) return;
+                ec.clear();
+                if (!fs::is_directory(root, ec) || ec) continue;
+                fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+                fs::recursive_directory_iterator end;
+                for (; !ec && it != end; it.increment(ec)) {
+                    if (m_stop.load()) return;
+                    std::error_code fec;
+                    if (!it->is_regular_file(fec) || fec) continue;
+                    auto ext = it->path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                     if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") {
-                        found.push_back(parseFsShotPath(entry.path().string(), false));
+                        found.push_back(parseFsShotPath(it->path().string(), false));
                     } else if (ext == ".mp4") {
-                        found.push_back(parseFsShotPath(entry.path().string(), true));
+                        found.push_back(parseFsShotPath(it->path().string(), true));
                     }
                     if (found.size() >= kMaxRawCapsaEntries) break;
                 }
                 if (!found.empty()) break;
             }
         }
+
+        // Skip expensive O(N log N) sort & publish when stop was requested (L-09).
+        if (m_stop.load()) return;
 
         std::sort(found.begin(), found.end(),
                   [](const AlbumShot& a, const AlbumShot& b) {
@@ -206,6 +427,9 @@ void AlbumManager::startScan() {
             found.resize(kMaxAlbumShots);
         }
 
+        if (m_stop.load()) return;
+
+        std::vector<AlbumShot> cacheCopy;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
             bool changed = (found.size() != m_shots.size());
@@ -219,11 +443,19 @@ void AlbumManager::startScan() {
             }
             if (changed || m_shots.empty()) {
                 m_shots = std::move(found);
-                m_failedKeys.clear();
+                m_failedUntil.clear();
                 rebuildTitleIndexLocked();
             }
+            if (capsaOk) {
+                m_cachedSdCount = sdCount;
+                m_cachedNandCount = nandCount;
+                m_hasCachedCounts = true;
+                cacheCopy = m_shots;
+            }
         }
-        m_scanning.store(false);
+        if (capsaOk && !m_stop.load()) {
+            saveAlbumIndexCache(sdCount, nandCount, cacheCopy);
+        }
     });
 
     if (!m_decodeThread.joinable()) {
@@ -232,7 +464,10 @@ void AlbumManager::startScan() {
 }
 
 void AlbumManager::requestStop() {
-    m_stop.store(true);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_stop.store(true);
+    }
     m_decodeCv.notify_all();
 }
 
@@ -245,6 +480,7 @@ void AlbumManager::shutdown() {
         m_jobs.clear();
         m_ready.clear();
         m_inFlight.clear();
+        m_failedUntil.clear();
     }
     m_previewMap.clear();
     m_previewLru.clear();
@@ -322,11 +558,31 @@ std::string AlbumManager::deleteShot(int index) {
         m_fullMap.erase(it);
     }
 
-    std::lock_guard<std::mutex> lk(m_mutex);
-    if (index >= 0 && index < static_cast<int>(m_shots.size()) &&
-        m_shots[index].uniqueKey == target.uniqueKey) {
-        m_shots.erase(m_shots.begin() + index);
-        rebuildTitleIndexLocked();
+    bool updateCache = false;
+    uint64_t sdCnt = 0, nandCnt = 0;
+    std::vector<AlbumShot> cacheShots;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (index >= 0 && index < static_cast<int>(m_shots.size()) &&
+            m_shots[index].uniqueKey == target.uniqueKey) {
+            m_shots.erase(m_shots.begin() + index);
+            rebuildTitleIndexLocked();
+            if (m_hasCachedCounts && target.useCapsa) {
+                const auto stg = static_cast<CapsAlbumStorage>(target.fileId.storage);
+                if (stg == CapsAlbumStorage_Sd && m_cachedSdCount > 0) --m_cachedSdCount;
+                else if (stg == CapsAlbumStorage_Nand && m_cachedNandCount > 0) --m_cachedNandCount;
+                sdCnt = m_cachedSdCount;
+                nandCnt = m_cachedNandCount;
+                cacheShots = m_shots;
+                updateCache = true;
+            }
+        }
+    }
+    if (updateCache) {
+        saveAlbumIndexCache(sdCnt, nandCnt, cacheShots);
+    } else {
+        std::error_code ec;
+        fs::remove(kAlbumIndexPath, ec);
     }
     return {};
 }
@@ -392,7 +648,9 @@ void AlbumManager::workerLoop() {
                 m_ready.push_back({job.key, job.maxSide > 640, std::move(decoded)});
             } else {
                 m_inFlight.erase(job.key);
-                m_failedKeys[job.key] = true; // Never re-attempt broken/unsupported local media at 60 FPS!
+                if (!m_stop.load()) {
+                    m_failedUntil[job.key] = albumNowSec() + 300; // 5 min backoff on broken/unsupported media
+                }
             }
         }
         } catch (const std::bad_alloc&) {
@@ -400,12 +658,14 @@ void AlbumManager::workerLoop() {
             if (!job.key.empty()) {
                 std::lock_guard<std::mutex> lk(m_mutex);
                 m_inFlight.erase(job.key);
+                m_failedUntil[job.key] = albumNowSec() + 15;
             }
             svcSleepThread(50'000'000ULL);
         } catch (...) {
             if (!job.key.empty()) {
                 std::lock_guard<std::mutex> lk(m_mutex);
                 m_inFlight.erase(job.key);
+                m_failedUntil[job.key] = albumNowSec() + 30;
             }
             svcSleepThread(20'000'000ULL);
         }
@@ -424,8 +684,12 @@ void AlbumManager::pumpUploads(nxui::GpuDevice& gpu, nxui::Renderer& ren, int ma
         }
 
         auto tex = std::make_unique<nxui::Texture>();
-        if (!tex->loadFromPixels(gpu, ren, item.img.rgba.data(), item.img.width, item.img.height))
+        if (!tex->loadFromPixels(gpu, ren, item.img.rgba.data(), item.img.width, item.img.height)) {
+            // Back off 30s on VRAM exhaustion so failed uploads don't trigger 60 FPS decode storms (M-04).
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_failedUntil[item.key] = albumNowSec() + 30;
             continue;
+        }
 
         auto& lru = item.fullRes ? m_fullLru : m_previewLru;
         auto& map = item.fullRes ? m_fullMap : m_previewMap;
@@ -461,11 +725,16 @@ const nxui::Texture* AlbumManager::getTexture(int index, bool fullRes) {
         return it->second->tex.get();
     }
 
+    bool wakeDecode = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
+        const int64_t nowSec = albumNowSec();
         auto enqueuePriority = [&](const std::string& jkey, int jmax) {
-            if (m_failedKeys.find(jkey) != m_failedKeys.end() ||
-                m_inFlight.find(jkey) != m_inFlight.end()) {
+            if (auto fit = m_failedUntil.find(jkey); fit != m_failedUntil.end()) {
+                if (nowSec < fit->second) return;
+                m_failedUntil.erase(fit);
+            }
+            if (m_inFlight.find(jkey) != m_inFlight.end()) {
                 return;
             }
             if (m_jobs.size() >= 10) {
@@ -475,7 +744,7 @@ const nxui::Texture* AlbumManager::getTexture(int index, bool fullRes) {
             }
             m_inFlight[jkey] = true;
             m_jobs.push_front({jkey, shot.useCapsa, shot.isVideo, shot.fileId, shot.path, jmax});
-            m_decodeCv.notify_one();
+            wakeDecode = true;
         };
         enqueuePriority(key, maxSide);
         // When requesting full-res and preview isn't cached yet, queue the 15x faster thumbnail ON TOP
@@ -487,6 +756,7 @@ const nxui::Texture* AlbumManager::getTexture(int index, bool fullRes) {
             }
         }
     }
+    if (wakeDecode) m_decodeCv.notify_one();
 
     // Never flash black in fullscreen while full-res decodes: return preview texture as fallback!
     if (fullRes) {

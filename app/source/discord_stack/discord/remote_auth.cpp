@@ -4,9 +4,12 @@
 
 #include "core/BackgroundThread.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <vector>
+
+#include <switch.h>
 
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/pk.h>
@@ -30,7 +33,8 @@ int Entropy(void*, unsigned char* out, size_t len) {
     return 0;
 }
 
-int64_t Now() { return Platform::NowMs(); }
+// Monotonic tick clock so wall-clock jumps never break QR heartbeat/expiry intervals (L-08).
+int64_t Now() { return static_cast<int64_t>(armTicksToNs(armGetSystemTick()) / 1000000ULL); }
 
 }  // namespace
 
@@ -49,12 +53,22 @@ struct RemoteAuth::Key {
         mbedtls_ctr_drbg_free(&drbg);
     }
 
-    bool Generate() {
+    bool Generate(const std::atomic<bool>* stopFlag) {
+        if (stopFlag && stopFlag->load(std::memory_order_relaxed)) return false;
         static const unsigned char kPers[] = "switchcord-remote-auth";
         if (mbedtls_ctr_drbg_seed(&drbg, Entropy, nullptr, kPers, sizeof(kPers) - 1) != 0) return false;
         if (mbedtls_pk_setup(&pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) != 0) return false;
         mbedtls_rsa_context* rsa = mbedtls_pk_rsa(pk);
-        if (mbedtls_rsa_gen_key(rsa, mbedtls_ctr_drbg_random, &drbg, 2048, 65537) != 0) return false;
+        struct RngCtx {
+            mbedtls_ctr_drbg_context* drbg;
+            const std::atomic<bool>* stop;
+        } rngCtx{&drbg, stopFlag};
+        auto abortableRng = +[](void* p, unsigned char* out, size_t len) -> int {
+            auto* ctx = static_cast<RngCtx*>(p);
+            if (ctx->stop && ctx->stop->load(std::memory_order_relaxed)) return MBEDTLS_ERR_RSA_RNG_FAILED;
+            return mbedtls_ctr_drbg_random(ctx->drbg, out, len);
+        };
+        if (mbedtls_rsa_gen_key(rsa, abortableRng, &rngCtx, 2048, 65537) != 0) return false;
         mbedtls_rsa_set_padding(rsa, MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
         unsigned char der[1024];
         int len = mbedtls_pk_write_pubkey_der(&pk, der, sizeof(der));
@@ -107,7 +121,12 @@ void RemoteAuth::Start() {
 
 bool RemoteAuth::StopFor(int timeoutMs) {
     stop_ = true;
-    for (int t = 0; t < timeoutMs && !done_; t += 5) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (timeoutMs > 0 && !done_) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (!done_ && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     if (!thread_.joinable()) return true;
     if (!done_) {
         abandonThread(thread_); // libnx can't detach
@@ -136,13 +155,18 @@ void RemoteAuth::Run() {
     LOG("remote auth: key generation start");
     Platform::SetCpuBoost(true);
     Key key;
-    bool generated = key.Generate();
+    bool generated = key.Generate(&stop_);
     Platform::SetCpuBoost(false);
     LOG("remote auth: key generation done (ok=%d)", generated ? 1 : 0);
+    if (stop_) {
+        Http::ThreadCleanup();
+        return;
+    }
     if (!generated) {
         std::lock_guard<std::mutex> lk(mu_);
         snap_.phase = Phase::Failed;
         snap_.error = "Couldn't create the login key.";
+        Http::ThreadCleanup();
         return;
     }
     // A QR code only lives for a couple of minutes; keep offering fresh ones.
@@ -245,8 +269,12 @@ bool RemoteAuth::Session(Key& key) {
             } else if (op == "pending_login") {
                 Set(Phase::LoggingIn);
                 std::string ticket = J::S(root, "ticket");
-                Http::Response r =
-                    Api::Call("POST", "/users/@me/remote-auth/login", "{\"ticket\":" + Str::Json(ticket) + "}", "");
+                Http::Response r = Api::Call("POST", "/users/@me/remote-auth/login",
+                                             "{\"ticket\":" + Str::Json(ticket) + "}", "", &stop_);
+                if (stop_) {
+                    ws.Close();
+                    return false;
+                }
                 std::string encrypted;
                 if (r.Ok()) {
                     auto rdoc = J::Parse(r.body);
@@ -282,11 +310,21 @@ bool RemoteAuth::Session(Key& key) {
             }
             return true;  // timeout (4003) or network drop: new code
         }
-        if (nextHb && Now() >= nextHb) {
+        const int64_t now = Now();
+        if (nextHb && now >= nextHb) {
             ws.SendText("{\"op\":\"heartbeat\"}");
-            nextHb = Now() + hbInterval;
+            nextHb = now + hbInterval;
         }
-        if (msgs.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (msgs.empty()) {
+            int64_t waitMs = 150;
+            if (nextHb) waitMs = std::min<int64_t>(waitMs, std::max<int64_t>(1, nextHb - now));
+            const int64_t before = Now();
+            if (!ws.WaitReadable(static_cast<int>(waitMs))) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            } else if (Now() - before < 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
     }
     ws.Close();
     return false;

@@ -3,17 +3,47 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace chrysalis {
 
 namespace {
 constexpr const char* kActiveFullRamMetaPath = "sdmc:/switch/ChrysalisNX/cache/active_fullram.txt";
+constexpr const char* kActiveFullRamMetaTmp  = "sdmc:/switch/ChrysalisNX/cache/active_fullram.txt.tmp";
+constexpr const char* kActiveFullRamMetaBak  = "sdmc:/switch/ChrysalisNX/cache/active_fullram.txt.bak";
+
+std::mutex& daemonIpcMutex() {
+    static std::mutex& mu = *new std::mutex;
+    return mu;
 }
+
+bool sendRawCommandStatic(uint32_t msgId, const void* payload, size_t payloadSize) {
+#ifdef CHRYSALIS_QLAUNCH
+    std::lock_guard<std::mutex> lk(daemonIpcMutex());
+    switchu::smi::StorageWriter w(static_cast<switchu::smi::SystemMessage>(msgId));
+    if (payload && payloadSize > 0) {
+        w.pushBytes(payload, payloadSize);
+    }
+    AppletStorage st{};
+    if (R_FAILED(w.createStorage(st))) return false;
+    Result rc = appletPushInteractiveOutData(&st);
+    if (R_FAILED(rc)) {
+        appletStorageClose(&st);
+        return false;
+    }
+    return true;
+#else
+    (void)msgId; (void)payload; (void)payloadSize;
+    return false;
+#endif
+}
+} // namespace
 
 void DaemonBridge::loadActiveFullRamMeta() {
     m_suspendedHbKey.clear();
     m_suspendedHbTitle.clear();
     FILE* f = std::fopen(kActiveFullRamMetaPath, "rb");
+    if (!f) f = std::fopen(kActiveFullRamMetaBak, "rb");
     if (!f) return;
     char l1[512]{}, l2[512]{};
     if (std::fgets(l1, sizeof(l1), f)) {
@@ -36,10 +66,41 @@ void DaemonBridge::recordFullRamLaunch(const std::string& entryKey, const std::s
     m_suspendedHbTitle = displayTitle;
     std::error_code ec;
     std::filesystem::create_directories("sdmc:/switch/ChrysalisNX/cache", ec);
-    if (FILE* f = std::fopen(kActiveFullRamMetaPath, "wb")) {
-        std::fprintf(f, "%s\n%s\n", entryKey.c_str(), displayTitle.c_str());
-        std::fflush(f);
-        std::fclose(f);
+    bool writeOk = false;
+    if (FILE* f = std::fopen(kActiveFullRamMetaTmp, "wb")) {
+        const int r1 = std::fprintf(f, "%s\n%s\n", entryKey.c_str(), displayTitle.c_str());
+        const int fl = std::fflush(f);
+        const int err = std::ferror(f);
+        const int cl = std::fclose(f);
+        writeOk = (r1 > 0 && fl == 0 && err == 0 && cl == 0);
+    }
+    if (!writeOk) {
+        ec.clear();
+        std::filesystem::remove(kActiveFullRamMetaTmp, ec);
+        return;
+    }
+    ec.clear();
+    const bool hadExisting = std::filesystem::exists(kActiveFullRamMetaPath, ec) && !ec;
+    if (hadExisting) {
+        ec.clear();
+        std::filesystem::remove(kActiveFullRamMetaBak, ec);
+        ec.clear();
+        std::filesystem::rename(kActiveFullRamMetaPath, kActiveFullRamMetaBak, ec);
+    }
+    ec.clear();
+    std::filesystem::rename(kActiveFullRamMetaTmp, kActiveFullRamMetaPath, ec);
+    if (ec) {
+        if (hadExisting) {
+            std::error_code rec;
+            std::filesystem::rename(kActiveFullRamMetaBak, kActiveFullRamMetaPath, rec);
+        }
+        std::error_code tec;
+        std::filesystem::remove(kActiveFullRamMetaTmp, tec);
+        return;
+    }
+    if (hadExisting) {
+        ec.clear();
+        std::filesystem::remove(kActiveFullRamMetaBak, ec);
     }
 }
 
@@ -48,6 +109,8 @@ void DaemonBridge::clearFullRamLaunch() {
     m_suspendedHbKey.clear();
     m_suspendedHbTitle.clear();
     std::remove(kActiveFullRamMetaPath);
+    std::remove(kActiveFullRamMetaBak);
+    std::remove(kActiveFullRamMetaTmp);
 }
 
 void DaemonBridge::initialize() {
@@ -115,23 +178,13 @@ void DaemonBridge::initialize() {
 }
 
 bool DaemonBridge::sendRawCommand(uint32_t msgId, const void* payload, size_t payloadSize) {
-#ifdef CHRYSALIS_QLAUNCH
-    switchu::smi::StorageWriter w(static_cast<switchu::smi::SystemMessage>(msgId));
-    if (payload && payloadSize > 0) {
-        w.pushBytes(payload, payloadSize);
-    }
-    AppletStorage st{};
-    if (R_FAILED(w.createStorage(st))) return false;
-    Result rc = appletPushInteractiveOutData(&st);
-    if (R_FAILED(rc)) {
-        appletStorageClose(&st);
-        return false;
-    }
-    return true;
-#else
-    (void)msgId; (void)payload; (void)payloadSize;
-    return false;
-#endif
+    return sendRawCommandStatic(msgId, payload, payloadSize);
+}
+
+bool DaemonBridge::sendPosixNetworkTimeStatic(uint64_t posixUtc) {
+    switchu::smi::PosixTimeArgs args{posixUtc};
+    return sendRawCommandStatic(static_cast<uint32_t>(switchu::smi::SystemMessage::SetPosixNetworkTime),
+                                &args, sizeof(args));
 }
 
 void DaemonBridge::notifyMenuReady() {
@@ -162,19 +215,39 @@ std::vector<switchu::smi::DaemonNotification> DaemonBridge::pollNotifications() 
         appletStorageGetSize(&st, &sz);
         if (sz >= static_cast<s64>(sizeof(switchu::smi::DaemonNotification))) {
             switchu::smi::DaemonNotification notif{};
-            if (R_SUCCEEDED(appletStorageRead(&st, 0, &notif, sizeof(notif))) &&
-                notif.magic == switchu::smi::kNotifyMagic) {
-                if (notif.msg == switchu::smi::MenuMessage::ApplicationSuspended) {
-                    m_suspendedAppId = notif.app_id;
-                } else if (notif.msg == switchu::smi::MenuMessage::ApplicationExited) {
-                    if (m_suspendedAppId == notif.app_id || notif.app_id == 0) {
-                        m_suspendedAppId = 0;
-                        m_suspendedIsHomebrew = false;
-                        m_suspendedHbKey.clear();
-                        m_suspendedHbTitle.clear();
+            if (R_SUCCEEDED(appletStorageRead(&st, 0, &notif, sizeof(notif)))) {
+                if (notif.magic == switchu::smi::kNotifyMagic) {
+                    if (notif.msg == switchu::smi::MenuMessage::ApplicationSuspended) {
+                        m_suspendedAppId = notif.app_id;
+                    } else if (notif.msg == switchu::smi::MenuMessage::ApplicationExited) {
+                        if (m_suspendedAppId == notif.app_id || notif.app_id == 0) {
+                            m_suspendedAppId = 0;
+                            m_suspendedIsHomebrew = false;
+                            m_suspendedHbKey.clear();
+                            m_suspendedHbTitle.clear();
+                        }
+                    }
+                    out.push_back(notif);
+                } else if (notif.magic == switchu::smi::kCommandMagic) {
+                    switchu::smi::CommandHeader hdr{};
+                    std::memcpy(&hdr, &notif, sizeof(hdr));
+                    if (R_FAILED(static_cast<Result>(hdr.message))) {
+                        m_lastFailure.request_id = hdr.request_id;
+                        m_lastFailure.title_id = 0;
+                        m_lastFailure.command = 0;
+                        m_lastFailure.result = hdr.message;
                     }
                 }
-                out.push_back(notif);
+            }
+        } else if (sz >= static_cast<s64>(sizeof(switchu::smi::CommandHeader))) {
+            switchu::smi::CommandHeader hdr{};
+            if (R_SUCCEEDED(appletStorageRead(&st, 0, &hdr, sizeof(hdr))) &&
+                hdr.magic == switchu::smi::kCommandMagic &&
+                R_FAILED(static_cast<Result>(hdr.message))) {
+                m_lastFailure.request_id = hdr.request_id;
+                m_lastFailure.title_id = 0;
+                m_lastFailure.command = 0;
+                m_lastFailure.result = hdr.message;
             }
         }
         appletStorageClose(&st);

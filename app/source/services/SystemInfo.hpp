@@ -77,6 +77,7 @@ public:
     void shutdown();
 
     void update(float dt, bool use24Hour, bool wantThermal = false);
+    void setSleeping(bool sleeping);
     void forcePollNow() { m_pollTimer = 99.f; }
 
     const SystemStatusSnapshot& status() const { return m_status; }
@@ -138,6 +139,8 @@ private:
     bool m_last24h = false;
 
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_wantThermal{false};
+    std::atomic<bool> m_sleeping{false};
     std::atomic<uint64_t> m_statsRevision{0};
     std::atomic<float> m_socTempC{-1.0f};
     std::atomic<float> m_pcbTempC{-1.0f};

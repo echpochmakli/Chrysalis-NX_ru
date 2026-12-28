@@ -7,7 +7,7 @@
 
 namespace Log {
 namespace {
-std::mutex g_mu;
+std::mutex& g_mu = *new std::mutex;
 FILE* g_file = nullptr;
 }  // namespace
 

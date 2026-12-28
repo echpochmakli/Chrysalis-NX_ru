@@ -18,7 +18,7 @@ std::string Token();
 int Generation();
 
 Http::Response Call(const std::string& method, const std::string& path, const std::string& body = "",
-                    const std::string& token = "");
+                    const std::string& token = "", const std::atomic<bool>* stopFlag = nullptr);
 std::string ErrorText(const Http::Response& r);
 
 using Done = std::function<void(bool ok, const std::string& err)>;

@@ -59,7 +59,8 @@ public:
         bool mine = false;
         bool pending = false;
         bool failed = false;
-        // Emoji are U+F0000 + i in `text`; emojis[i] is the picture for it.
+        bool hasEmoji = false;
+        // Kept for UI compatibility (`emojis.empty()` check); populated with at most one empty marker (L-08).
         std::vector<std::string> emojis;
         struct Media {
             std::string url;      // tried first (the animated GIF when there is one)
@@ -130,6 +131,7 @@ public:
 
     // Messages of one DM (loads the newest page the first time).
     void openChannel(Snowflake channelId);
+    void closeChannel() { m_viewedChannelId = 0; m_viewedChannelTick = 0; }
     std::vector<Line> lines(Snowflake channelId, size_t max = 40) const;
     bool loading(Snowflake channelId) const;
     bool canSend(Snowflake channelId) const;
@@ -151,9 +153,8 @@ private:
     void loadAccounts();
     void saveAccounts() const;
     void rememberMe();
-    std::string plainText(const std::string& content, std::vector<std::string>* emojis = nullptr) const;
+    std::string plainText(const std::string& content, bool* hasEmoji = nullptr) const;
     void noteAlert(const Store::Change& ch, yyjson_val* d);
-    void saveListsForOverlay();
 
     std::unique_ptr<Store> m_store;
     std::unique_ptr<Gateway> m_gateway;
@@ -161,10 +162,11 @@ private:
     std::vector<std::unique_ptr<Gateway>> m_oldGateways;  // closing, see retire()
     std::vector<std::unique_ptr<RemoteAuth>> m_oldAuths;
     std::vector<Account> m_accounts;
-    std::vector<std::string> m_signedOut; // ids not to take back from SwitchCord
+    std::vector<std::string> m_signedOut; // ids (or tok:<hash>) not to take back
     std::string m_current;  // account id ("" until Discord says who a new token is)
     std::string m_token;
     uint64_t m_accountsVersion = 0;
+    uint64_t m_tokenLoginSeq = 0;
     bool m_rememberedMe = false;
     State m_state = State::SignedOut;
     State m_tokenLoginReturnState = State::SignedOut;
@@ -176,6 +178,9 @@ private:
     Alert m_alert;
     bool m_hasAlert = false;
     std::deque<Gateway::Event> m_events; // waiting to be applied (a few ms of them per frame)
-    std::string m_savedLists;    // what discord_lists.json holds
-    uint64_t m_listsNextTick = 0;
+    mutable Snowflake m_viewedChannelId = 0;
+    mutable uint64_t m_viewedChannelTick = 0;
+    Snowflake m_pendingAckChan = 0;
+    Snowflake m_pendingAckMsg = 0;
+    uint64_t m_nextAckTick = 0;
 };

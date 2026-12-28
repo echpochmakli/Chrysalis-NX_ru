@@ -172,34 +172,137 @@ std::pair<std::string, bool> ExtractActivity(yyjson_val* p) {
 
 void Store::Clear() { *this = Store{}; }
 
+void Store::RebuildDmRecipients() {
+    dmRecipients.clear();
+    for (Snowflake cid : dms) {
+        auto it = channels.find(cid);
+        if (it == channels.end()) continue;
+        for (Snowflake uid : it->second.recipients) {
+            if (uid) dmRecipients.insert(uid);
+        }
+    }
+}
+
+bool Store::IsPresenceTracked(Snowflake uid) const {
+    if (!uid) return false;
+    return uid == me.id || friendSet.count(uid) > 0 || dmRecipients.count(uid) > 0;
+}
+
+void Store::PruneUsers(size_t targetCap) {
+    if (users.size() <= targetCap) return;
+    std::unordered_set<Snowflake> keep;
+    keep.insert(me.id);
+    for (Snowflake id : friendSet) keep.insert(id);
+    for (Snowflake id : dmRecipients) keep.insert(id);
+    for (const auto& [cid, cm] : messages) {
+        for (const auto& m : cm.list) {
+            if (m.author.id) keep.insert(m.author.id);
+        }
+    }
+    for (auto it = users.begin(); it != users.end() && users.size() > targetCap;) {
+        if (keep.count(it->first) == 0) {
+            it = users.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void Store::RememberUser(const User& u) {
     if (!u.id) return;
-    User& slot = users[u.id];
-    // Partial user objects (e.g. in typing events) shouldn't wipe what we know.
-    if (u.username.empty() && !slot.username.empty()) return;
-    slot = u;
+    constexpr size_t kMaxUsers = 2000;
+    auto it = users.find(u.id);
+    if (it != users.end()) {
+        // Partial user objects shouldn't wipe what we know.
+        if (u.username.empty() && !it->second.username.empty()) return;
+        it->second = u;
+        return;
+    }
+    if (users.size() >= kMaxUsers) {
+        PruneUsers(1500);
+        if (users.size() >= kMaxUsers && !IsPresenceTracked(u.id)) return;
+    }
+    users.emplace(u.id, u);
+}
+
+std::shared_ptr<Store> Store::ParseReady(yyjson_val* d) {
+    if (!d) return nullptr;
+    auto st = std::make_shared<Store>();
+    st->ApplyReady(d);
+    return st;
+}
+
+Store::Change Store::ApplyReadyPrebuilt(std::shared_ptr<Store> parsed) {
+    Change ch;
+    if (!parsed) return ch;
+    me = std::move(parsed->me);
+    users = std::move(parsed->users);
+    guilds = std::move(parsed->guilds);
+    folders = std::move(parsed->folders);
+    channels = std::move(parsed->channels);
+    dms = std::move(parsed->dms);
+    readStates = std::move(parsed->readStates);
+    guildSettings = std::move(parsed->guildSettings);
+    friends = std::move(parsed->friends);
+    friendSet = std::move(parsed->friendSet);
+    dmRecipients = std::move(parsed->dmRecipients);
+    // Clear stale session state across non-resumable READY (H-09).
+    presence.clear();
+    activity.clear();
+    activityIsGame.clear();
+    messages.clear();
+    typing.clear();
+    ready = true;
+    version++;
+    ch.kind = Change::Ready;
+    return ch;
 }
 
 Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
-    version++;
+    constexpr size_t kMaxGuildMembers = 256;
     Change ch;
+    bool mutated = false;
+
+    auto updatePresenceEntry = [&](Snowflake uid, yyjson_val* p) -> bool {
+        if (!IsPresenceTracked(uid)) return false;
+        std::string st = J::S(p, "status");
+        if (st.empty() || st == "offline" || st == "invisible") {
+            bool changed = (presence.erase(uid) > 0);
+            changed = (activity.erase(uid) > 0) || changed;
+            changed = (activityIsGame.erase(uid) > 0) || changed;
+            return changed;
+        }
+        bool changed = false;
+        auto pit = presence.find(uid);
+        if (pit == presence.end() || pit->second != st) {
+            presence[uid] = std::move(st);
+            changed = true;
+        }
+        auto [act, isGame] = ExtractActivity(p);
+        if (!act.empty()) {
+            auto ait = activity.find(uid);
+            auto git = activityIsGame.find(uid);
+            if (ait == activity.end() || ait->second != act || git == activityIsGame.end() || git->second != isGame) {
+                activity[uid] = std::move(act);
+                activityIsGame[uid] = isGame;
+                changed = true;
+            }
+        } else {
+            changed = (activity.erase(uid) > 0) || changed;
+            changed = (activityIsGame.erase(uid) > 0) || changed;
+        }
+        return changed;
+    };
+
     if (t == "READY") {
         ApplyReady(d);
         ch.kind = Change::Ready;
+        mutated = true;
     } else if (t == "READY_SUPPLEMENTAL") {
         yyjson_val* mp = J::Get(d, "merged_presences");
         for (yyjson_val* p : J::Arr(mp, "friends")) {
             Snowflake uid = J::Id(p, "user_id");
-            if (!uid) continue;
-            presence[uid] = J::S(p, "status");
-            auto [act, isGame] = ExtractActivity(p);
-            if (!act.empty()) {
-                activity[uid] = std::move(act);
-                activityIsGame[uid] = isGame;
-            } else {
-                activity.erase(uid);
-                activityIsGame.erase(uid);
-            }
+            if (uid && updatePresenceEntry(uid, p)) mutated = true;
         }
     } else if (t == "MESSAGE_CREATE") {
         Message m = Parse::MessageObj(d);
@@ -208,7 +311,11 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
         if (!m.guildId && c) m.guildId = c->guildId;
         RememberUser(m.author);
         if (m.hasMember && m.guildId) {
-            if (Guild* g = FindGuild(m.guildId)) g->members[m.author.id] = Member{m.nick, m.memberRoles};
+            if (Guild* g = FindGuild(m.guildId)) {
+                if (g->members.size() < kMaxGuildMembers || g->members.count(m.author.id) || m.author.id == me.id) {
+                    g->members[m.author.id] = Member{m.nick, m.memberRoles};
+                }
+            }
         }
         if (c && m.id > c->lastMessageId) c->lastMessageId = m.id;
         if (c && c->IsDM()) TouchDm(c->id);
@@ -220,23 +327,22 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
         ch.mentionsMe = !ch.fromMe && (MentionsMe(m) || (c && c->IsDM()));
         if (ch.fromMe) MarkRead(m.channelId, m.id);
         else if (ch.mentionsMe) readStates[m.channelId].mentions++;
-        auto tit = typing.find(m.channelId);
-        if (tit != typing.end()) tit->second.erase(m.author.id);
         auto mit = messages.find(m.channelId);
-        if (mit != messages.end() && mit->second.loaded) {
+        const bool isLoaded = (mit != messages.end() && mit->second.loaded);
+        if (isLoaded) {
             ChannelMessages& cm = mit->second;
-            bool replaced = false;
             if (!m.nonce.empty()) {
                 for (auto& old : cm.list) {
                     if ((old.pending || old.failed) && old.nonce == m.nonce) {
                         cm.list.erase(cm.list.begin() + (&old - cm.list.data()));
-                        replaced = true;
                         break;
                     }
                 }
             }
-            (void)replaced;
             InsertSorted(cm, std::move(m));
+            mutated = true;
+        } else if (ch.mentionsMe || (c && (c->IsDM() || (!GuildMuted(c->guildId) && !ChannelMuted(*c))))) {
+            mutated = true;
         }
     } else if (t == "MESSAGE_UPDATE") {
         Snowflake cid = J::Id(d, "channel_id"), id = J::Id(d, "id");
@@ -246,84 +352,35 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             ch.kind = Change::MessageEdited;
             ch.channelId = cid;
             ch.messageId = id;
+            mutated = true;
         }
     } else if (t == "MESSAGE_DELETE" || t == "MESSAGE_DELETE_BULK") {
         Snowflake cid = J::Id(d, "channel_id");
-        std::unordered_set<Snowflake> gone;
-        if (t == "MESSAGE_DELETE") gone.insert(J::Id(d, "id"));
-        for (yyjson_val* v : J::Arr(d, "ids")) gone.insert(J::U64(v));
         auto mit = messages.find(cid);
         if (mit != messages.end()) {
+            std::unordered_set<Snowflake> gone;
+            if (t == "MESSAGE_DELETE") gone.insert(J::Id(d, "id"));
+            for (yyjson_val* v : J::Arr(d, "ids")) gone.insert(J::U64(v));
             auto& list = mit->second.list;
+            const size_t before = list.size();
             list.erase(std::remove_if(list.begin(), list.end(), [&](const Message& m) { return gone.count(m.id) > 0; }),
                        list.end());
-            for (auto& m : list) {
-                if (m.replied && gone.count(m.replied->id)) {
-                    m.replied.reset();
-                    m.replyMissing = true;
-                    m.layoutKey = -1;
-                }
+            if (list.size() != before) {
+                ch.kind = Change::MessageDeleted;
+                ch.channelId = cid;
+                mutated = true;
             }
-        }
-        ch.kind = Change::MessageDeleted;
-        ch.channelId = cid;
-    } else if (t == "MESSAGE_REACTION_ADD" || t == "MESSAGE_REACTION_REMOVE") {
-        bool add = t == "MESSAGE_REACTION_ADD";
-        Snowflake cid = J::Id(d, "channel_id"), mid = J::Id(d, "message_id"), uid = J::Id(d, "user_id");
-        if (Message* m = FindMessage(cid, mid)) {
-            Reaction key = Parse::ReactionEmoji(J::Get(d, "emoji"));
-            auto it = std::find_if(m->reactions.begin(), m->reactions.end(),
-                                   [&](const Reaction& r) { return r.Key() == key.Key(); });
-            bool mine = uid == me.id;
-            if (add) {
-                if (it == m->reactions.end()) {
-                    key.count = 1;
-                    key.me = mine;
-                    m->reactions.push_back(key);
-                } else if (!(mine && it->me)) {  // our own optimistic update already counted it
-                    it->count++;
-                    if (mine) it->me = true;
-                }
-            } else if (it != m->reactions.end() && !(mine && !it->me)) {
-                it->count--;
-                if (mine) it->me = false;
-                if (it->count <= 0) m->reactions.erase(it);
-            }
-            m->layoutKey = -1;
-            ch.kind = Change::MessageEdited;
-            ch.channelId = cid;
-        }
-    } else if (t == "MESSAGE_REACTION_REMOVE_ALL" || t == "MESSAGE_REACTION_REMOVE_EMOJI") {
-        Snowflake cid = J::Id(d, "channel_id"), mid = J::Id(d, "message_id");
-        if (Message* m = FindMessage(cid, mid)) {
-            if (t == "MESSAGE_REACTION_REMOVE_ALL") {
-                m->reactions.clear();
-            } else {
-                std::string k = Parse::ReactionEmoji(J::Get(d, "emoji")).Key();
-                m->reactions.erase(std::remove_if(m->reactions.begin(), m->reactions.end(),
-                                                  [&](const Reaction& r) { return r.Key() == k; }),
-                                   m->reactions.end());
-            }
-            m->layoutKey = -1;
         }
     } else if (t == "MESSAGE_ACK") {
         Snowflake cid = J::Id(d, "channel_id");
+        const Snowflake newAck = J::Id(d, "message_id");
+        const int newMentions = (int)J::I(d, "mention_count", 0);
         ReadState& rs = readStates[cid];
-        rs.lastAcked = std::max(rs.lastAcked, J::Id(d, "message_id"));
-        rs.mentions = (int)J::I(d, "mention_count", 0);
-    } else if (t == "TYPING_START") {
-        Snowflake cid = J::Id(d, "channel_id"), uid = J::Id(d, "user_id");
-        if (yyjson_val* member = J::Get(d, "member")) {
-            RememberUser(Parse::UserObj(J::Get(member, "user")));
-            Snowflake gid = J::Id(d, "guild_id");
-            if (Guild* g = FindGuild(gid)) {
-                Member mem;
-                mem.nick = J::S(member, "nick");
-                for (yyjson_val* r : J::Arr(member, "roles")) mem.roles.push_back(J::U64(r));
-                g->members[uid] = mem;
-            }
-        }
-        if (uid != me.id) typing[cid][uid] = Platform::NowMs() + 10000;
+        const Snowflake prevAck = rs.lastAcked;
+        const int prevMentions = rs.mentions;
+        rs.lastAcked = std::max(rs.lastAcked, newAck);
+        rs.mentions = newMentions;
+        if (rs.lastAcked != prevAck || rs.mentions != prevMentions) mutated = true;
     } else if (t == "CHANNEL_CREATE" || t == "CHANNEL_UPDATE") {
         Channel c = Parse::ChannelObj(d, 0);
         for (yyjson_val* r : J::Arr(d, "recipients")) RememberUser(Parse::UserObj(r));
@@ -338,22 +395,32 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             }
         } else if (c.IsDM()) {
             if (std::find(dms.begin(), dms.end(), c.id) == dms.end()) dms.push_back(c.id);
+            for (Snowflake uid : c.recipients) {
+                if (uid) dmRecipients.insert(uid);
+            }
             SortDms();
         }
         ch.kind = Change::ChannelsChanged;
         ch.guildId = c.guildId;
         ch.channelId = c.id;
+        mutated = true;
     } else if (t == "CHANNEL_DELETE") {
         Snowflake id = J::Id(d, "id");
+        bool wasDm = false;
         auto it = channels.find(id);
         if (it != channels.end()) {
+            wasDm = it->second.IsDM();
             if (Guild* g = FindGuild(it->second.guildId))
                 g->channels.erase(std::remove(g->channels.begin(), g->channels.end(), id), g->channels.end());
             ch.guildId = it->second.guildId;
             channels.erase(it);
+            mutated = true;
         }
         dms.erase(std::remove(dms.begin(), dms.end(), id), dms.end());
         messages.erase(id);
+        readStates.erase(id);
+        typing.erase(id);
+        if (wasDm) RebuildDmRecipients();
         ch.kind = Change::ChannelsChanged;
         ch.channelId = id;
     } else if (t == "CHANNEL_RECIPIENT_ADD" || t == "CHANNEL_RECIPIENT_REMOVE") {
@@ -364,11 +431,19 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             auto& r = it->second.recipients;
             r.erase(std::remove(r.begin(), r.end(), u.id), r.end());
             if (t == "CHANNEL_RECIPIENT_ADD") r.push_back(u.id);
+            RebuildDmRecipients();
+            mutated = true;
         }
     } else if (t == "CHANNEL_UNREAD_UPDATE") {
         for (yyjson_val* u : J::Arr(d, "channel_unread_updates")) {
             auto it = channels.find(J::Id(u, "id"));
-            if (it != channels.end()) it->second.lastMessageId = std::max(it->second.lastMessageId, J::Id(u, "last_message_id"));
+            if (it != channels.end()) {
+                const Snowflake lm = J::Id(u, "last_message_id");
+                if (lm > it->second.lastMessageId) {
+                    it->second.lastMessageId = lm;
+                    if (!ChannelMuted(it->second)) mutated = true;
+                }
+            }
         }
     } else if (t == "GUILD_CREATE") {
         ApplyGuild(d, nullptr);
@@ -383,6 +458,7 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
         }
         ch.kind = Change::GuildsChanged;
         ch.guildId = gid;
+        mutated = true;
     } else if (t == "GUILD_UPDATE") {
         if (Guild* g = FindGuild(J::Id(d, "id"))) {
             yyjson_val* src = J::Get(d, "properties") ? J::Get(d, "properties") : d;
@@ -398,15 +474,27 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             }
             RecomputePermissions(g->id);
             ch.kind = Change::GuildsChanged;
+            mutated = true;
         }
     } else if (t == "GUILD_DELETE") {
         Snowflake gid = J::Id(d, "id");
         if (J::Bool(d, "unavailable")) {
-            if (Guild* g = FindGuild(gid)) g->unavailable = true;
+            if (Guild* g = FindGuild(gid)) {
+                g->unavailable = true;
+                mutated = true;
+            }
         } else {
-            if (Guild* g = FindGuild(gid))
-                for (Snowflake cid : g->channels) channels.erase(cid);
+            if (Guild* g = FindGuild(gid)) {
+                for (Snowflake cid : g->channels) {
+                    channels.erase(cid);
+                    messages.erase(cid);
+                    readStates.erase(cid);
+                    typing.erase(cid);
+                }
+                mutated = true;
+            }
             guilds.erase(gid);
+            guildSettings.erase(gid);
             for (auto& f : folders) f.guildIds.erase(std::remove(f.guildIds.begin(), f.guildIds.end(), gid), f.guildIds.end());
             folders.erase(std::remove_if(folders.begin(), folders.end(), [](const GuildFolder& f) { return f.guildIds.empty(); }),
                           folders.end());
@@ -420,6 +508,7 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             RecomputePermissions(g->id);
             ch.kind = Change::ChannelsChanged;
             ch.guildId = g->id;
+            mutated = true;
         }
     } else if (t == "GUILD_ROLE_DELETE") {
         if (Guild* g = FindGuild(J::Id(d, "guild_id"))) {
@@ -427,6 +516,7 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             RecomputePermissions(g->id);
             ch.kind = Change::ChannelsChanged;
             ch.guildId = g->id;
+            mutated = true;
         }
     } else if (t == "GUILD_MEMBER_UPDATE") {
         Snowflake gid = J::Id(d, "guild_id");
@@ -436,13 +526,18 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             Member mem;
             mem.nick = J::S(d, "nick");
             for (yyjson_val* r : J::Arr(d, "roles")) mem.roles.push_back(J::U64(r));
-            g->members[u.id] = mem;
+            const bool trackedMember = (u.id == me.id || g->members.count(u.id) > 0);
+            if (g->members.size() < kMaxGuildMembers || trackedMember) {
+                g->members[u.id] = mem;
+                if (trackedMember) mutated = true;
+            }
             if (u.id == me.id) {
                 g->myRoles = mem.roles;
                 g->myRolesKnown = true;
                 RecomputePermissions(gid);
                 ch.kind = Change::ChannelsChanged;
                 ch.guildId = gid;
+                mutated = true;
             }
         }
     } else if (t == "GUILD_MEMBERS_CHUNK") {
@@ -451,40 +546,35 @@ Store::Change Store::Apply(const std::string& t, yyjson_val* d) {
             for (yyjson_val* mv : J::Arr(d, "members")) {
                 User u = Parse::UserObj(J::Get(mv, "user"));
                 RememberUser(u);
+                if (g->members.size() >= kMaxGuildMembers && !g->members.count(u.id) && u.id != me.id) continue;
                 Member mem;
                 mem.nick = J::S(mv, "nick");
                 for (yyjson_val* r : J::Arr(mv, "roles")) mem.roles.push_back(J::U64(r));
                 g->members[u.id] = mem;
+                mutated = true;
             }
             ch.kind = Change::MembersLoaded;
             ch.guildId = gid;
         }
     } else if (t == "USER_UPDATE") {
         User u = Parse::UserObj(d);
+        const bool known = (u.id == me.id || users.count(u.id) > 0);
         if (u.id == me.id) me = u;
         RememberUser(u);
+        if (known) mutated = true;
     } else if (t == "PRESENCE_UPDATE") {
         Snowflake uid = J::Id(J::Get(d, "user"), "id");
-        if (uid) {
-            presence[uid] = J::S(d, "status");
-            auto [act, isGame] = ExtractActivity(d);
-            if (!act.empty()) {
-                activity[uid] = std::move(act);
-                activityIsGame[uid] = isGame;
-            } else {
-                activity.erase(uid);
-                activityIsGame.erase(uid);
-            }
-        }
+        if (uid && updatePresenceEntry(uid, d)) mutated = true;
     } else if (t == "USER_GUILD_SETTINGS_UPDATE") {
         ApplyGuildSettings(d);
+        mutated = true;
     }
+
+    if (mutated) version++;
     return ch;
 }
 
 void Store::ApplyReady(yyjson_val* d) {
-    Snowflake keepMe = me.id;
-    (void)keepMe;
     users.clear();
     guilds.clear();
     channels.clear();
@@ -493,12 +583,19 @@ void Store::ApplyReady(yyjson_val* d) {
     guildSettings.clear();
     folders.clear();
     typing.clear();
+    // Clear stale session state across non-resumable READY (H-09).
+    presence.clear();
+    activity.clear();
+    activityIsGame.clear();
+    messages.clear();
+    friends.clear();
+    friendSet.clear();
+    dmRecipients.clear();
 
     me = Parse::UserObj(J::Get(d, "user"));
     RememberUser(me);
     for (yyjson_val* u : J::Arr(d, "users")) RememberUser(Parse::UserObj(u));
 
-    friends.clear();
     for (yyjson_val* rel : J::Arr(d, "relationships")) {
         if (J::I(rel, "type", 0) != 1) continue; // 1 == Friend
         Snowflake uid = J::Id(rel, "user_id");
@@ -510,7 +607,9 @@ void Store::ApplyReady(yyjson_val* d) {
                 RememberUser(parsed);
             }
         }
-        if (uid && uid != me.id) friends.push_back(uid);
+        if (uid && uid != me.id && friendSet.insert(uid).second) {
+            friends.push_back(uid);
+        }
     }
 
     yyjson_val* merged = J::Get(d, "merged_members");
@@ -524,6 +623,9 @@ void Store::ApplyReady(yyjson_val* d) {
     for (yyjson_val* c : J::Arr(d, "private_channels")) {
         Channel ch = Parse::ChannelObj(c, 0);
         for (yyjson_val* r : J::Arr(c, "recipients")) RememberUser(Parse::UserObj(r));
+        for (Snowflake uid : ch.recipients) {
+            if (uid) dmRecipients.insert(uid);
+        }
         channels[ch.id] = ch;
         dms.push_back(ch.id);
     }
@@ -541,10 +643,17 @@ void Store::ApplyReady(yyjson_val* d) {
 }
 
 void Store::ApplyGuild(yyjson_val* g, yyjson_val* mergedMembers) {
+    constexpr size_t kMaxGuildMembers = 256;
     Snowflake gid = J::Id(g, "id");
     if (!gid) return;
-    if (Guild* old = FindGuild(gid))
-        for (Snowflake cid : old->channels) channels.erase(cid);
+    if (Guild* old = FindGuild(gid)) {
+        for (Snowflake cid : old->channels) {
+            channels.erase(cid);
+            messages.erase(cid);
+            readStates.erase(cid);
+            typing.erase(cid);
+        }
+    }
     Guild guild;
     guild.id = gid;
     yyjson_val* props = J::Get(g, "properties");
@@ -558,10 +667,7 @@ void Store::ApplyGuild(yyjson_val* g, yyjson_val* mergedMembers) {
         Role role = Parse::RoleObj(r);
         guild.roles[role.id] = role;
     }
-    for (yyjson_val* e : J::Arr(g, "emojis")) {
-        Emoji em = Parse::EmojiObj(e);
-        guild.emojis[em.id] = em;
-    }
+    // guild.emojis is unused in Chrysalis UI; skip parsing across all guilds to save RAM/CPU (H-07).
     for (yyjson_val* c : J::Arr(g, "channels")) {
         Channel ch = Parse::ChannelObj(c, gid);
         channels[ch.id] = ch;
@@ -581,7 +687,9 @@ void Store::ApplyGuild(yyjson_val* g, yyjson_val* mergedMembers) {
             guild.myRoles = mem.roles;
             guild.myRolesKnown = true;
         }
-        if (uid) guild.members[uid] = mem;
+        if (uid && (guild.members.size() < kMaxGuildMembers || uid == me.id || guild.members.count(uid))) {
+            guild.members[uid] = mem;
+        }
     };
     for (yyjson_val* m : J::Arr(mergedMembers)) takeMember(m);
     for (yyjson_val* m : J::Arr(g, "members")) takeMember(m);
@@ -908,6 +1016,7 @@ bool Store::MentionsMe(const Message& m) const {
 bool Store::ChannelMuted(const Channel& c) const {
     auto it = guildSettings.find(c.guildId);
     if (it == guildSettings.end()) return false;
+    if (c.guildId && it->second.muted) return true;
     const auto& mc = it->second.mutedChannels;
     return std::find(mc.begin(), mc.end(), c.id) != mc.end() ||
            (c.parentId && std::find(mc.begin(), mc.end(), c.parentId) != mc.end());
@@ -977,14 +1086,18 @@ void Store::InsertSorted(ChannelMessages& cm, Message m) {
     auto& list = cm.list;
     if (list.empty() || m.id > list.back().id) {
         list.push_back(std::move(m));
-        return;
+    } else {
+        auto it = std::lower_bound(list.begin(), list.end(), m.id, [](const Message& a, Snowflake id) { return a.id < id; });
+        if (it != list.end() && it->id == m.id) {
+            *it = std::move(m);
+            return;
+        }
+        list.insert(it, std::move(m));
     }
-    auto it = std::lower_bound(list.begin(), list.end(), m.id, [](const Message& a, Snowflake id) { return a.id < id; });
-    if (it != list.end() && it->id == m.id) {
-        *it = std::move(m);
-        return;
+    if (list.size() > 150) {
+        list.erase(list.begin(), list.end() - 120);
+        cm.reachedStart = false;
     }
-    list.insert(it, std::move(m));
 }
 
 void Store::AddHistory(Snowflake channelId, std::vector<Message> page, bool older, int requested) {
@@ -1076,18 +1189,30 @@ void Store::MarkRead(Snowflake channelId, Snowflake messageId) {
 }
 
 void Store::TrimCaches(Snowflake keepChannel) {
+    const size_t maxOtherChannels = (keepChannel == 0) ? 2 : 8;
     std::vector<std::pair<int64_t, Snowflake>> used;
     for (auto& kv : messages)
         if (kv.first != keepChannel) used.push_back({kv.second.lastUsedMs, kv.first});
     std::sort(used.begin(), used.end(), std::greater<>());
-    for (size_t i = 8; i < used.size(); i++) messages.erase(used[i].second);
+    for (size_t i = maxOtherChannels; i < used.size(); i++) messages.erase(used[i].second);
     for (auto& kv : messages) {
         auto& list = kv.second.list;
-        if (kv.first != keepChannel && list.size() > 150) {
-            list.erase(list.begin(), list.end() - 100);
+        const size_t cap = (kv.first == keepChannel) ? 120 : 80;
+        if (list.size() > cap) {
+            list.erase(list.begin(), list.end() - cap);
             kv.second.reachedStart = false;
         }
     }
+    typing.clear();
+    for (auto& [gid, g] : guilds) {
+        if (g.members.size() > 128) {
+            for (auto it = g.members.begin(); it != g.members.end() && g.members.size() > 128;) {
+                if (it->first != me.id) it = g.members.erase(it);
+                else ++it;
+            }
+        }
+    }
+    PruneUsers(1000);
 }
 
 std::vector<Snowflake> Store::UnknownMembers(Snowflake guildId, const std::vector<Message>& msgs) const {

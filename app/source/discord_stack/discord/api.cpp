@@ -15,8 +15,9 @@
 namespace Api {
 namespace {
 
-std::mutex g_mu;
-std::string g_token;
+// Immortal heap singletons: lingering API worker threads must never UAF static destructors (C-01).
+std::mutex& g_mu = *new std::mutex;
+std::string& g_token = *new std::string;
 std::atomic<int> g_gen{0};
 
 // Runs fn on the main thread unless the account was switched in the meantime.
@@ -42,11 +43,12 @@ std::string Token() {
 int Generation() { return g_gen.load(); }
 
 Http::Response Call(const std::string& method, const std::string& path, const std::string& body,
-                    const std::string& tokenOverride) {
+                    const std::string& tokenOverride, const std::atomic<bool>* stopFlag) {
     Http::Request req;
     req.method = method;
     req.url = Str::StartsWith(path, "http") ? path : std::string(kBase) + path;
     req.body = body;
+    req.stopFlag = stopFlag;
     std::string token = tokenOverride.empty() ? Token() : tokenOverride;
     if (!token.empty()) req.headers.push_back("Authorization: " + token);
     req.headers.push_back(std::string("User-Agent: ") + Client::kUserAgent);
@@ -57,10 +59,18 @@ Http::Response Call(const std::string& method, const std::string& path, const st
     if (!body.empty() || method == "POST" || method == "PATCH" || method == "PUT")
         req.headers.push_back("Content-Type: application/json");
 
+    auto aborted = [&]() {
+        return Http::IsAborted() || (stopFlag && stopFlag->load(std::memory_order_relaxed));
+    };
+
     Http::Response res;
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (aborted()) {
+            res.error = "aborted";
+            break;
+        }
         res = Http::Perform(req);
-        if (res.status != 429) break;
+        if (res.status != 429 || aborted()) break;
         double wait = res.retryAfter;
         if (auto doc = J::Parse(res.body)) {
             yyjson_val* ra = J::Get(J::Root(doc), "retry_after");
@@ -69,7 +79,11 @@ Http::Response Call(const std::string& method, const std::string& path, const st
         if (wait <= 0) wait = 1;
         if (wait > 15) break;
         LOG("rate limited on %s, waiting %.2fs", path.c_str(), wait);
-        std::this_thread::sleep_for(std::chrono::milliseconds((int)(wait * 1000) + 50));
+        const int totalMs = static_cast<int>(wait * 1000.0) + 50;
+        for (int slept = 0; slept < totalMs && !aborted(); slept += 50) {
+            const int step = (totalMs - slept < 50) ? (totalMs - slept) : 50;
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+        }
     }
     return res;
 }

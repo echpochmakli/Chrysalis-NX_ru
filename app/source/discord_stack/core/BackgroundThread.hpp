@@ -16,7 +16,7 @@ inline void runInBackground(std::function<void()> fn) {
         std::thread thread;
         std::atomic<bool> done{false};
     };
-    static std::mutex mu;
+    static std::mutex& mu = *new std::mutex;
     static auto& jobs = *new std::vector<std::unique_ptr<Job>>; // never destroyed
     std::lock_guard<std::mutex> lk(mu);
     for (auto it = jobs.begin(); it != jobs.end();) {

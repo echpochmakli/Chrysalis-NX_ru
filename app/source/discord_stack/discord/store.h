@@ -1,8 +1,10 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "discord/types.h"
@@ -38,11 +40,17 @@ public:
     std::unordered_map<Snowflake, std::string> activity; // currently playing game / rich activity name
     std::unordered_map<Snowflake, bool> activityIsGame;  // true only for Playing/Streaming (type 0/1), false for Custom Status
     std::vector<Snowflake> friends;                      // relationship type == 1 (Discord friends)
+    std::unordered_set<Snowflake> friendSet;             // fast O(1) lookup for friends
+    std::unordered_set<Snowflake> dmRecipients;          // fast O(1) lookup for 1-on-1/group DM users
     std::unordered_map<Snowflake, ChannelMessages> messages;
     std::unordered_map<Snowflake, std::map<Snowflake, int64_t>> typing;  // channel -> user -> expiry
-    uint64_t version = 0;  // bumps on every change, so the UI knows to redraw
+    uint64_t version = 0;  // bumps only on visible state mutations
 
     void Clear();
+    // Parses a READY payload into a standalone Store (safe to call on worker thread off Core 0).
+    static std::shared_ptr<Store> ParseReady(yyjson_val* d);
+    // Applies a pre-parsed READY snapshot on the main thread in O(1), clearing stale state.
+    Change ApplyReadyPrebuilt(std::shared_ptr<Store> parsed);
     Change Apply(const std::string& type, yyjson_val* d);
 
     // Queries.
@@ -95,4 +103,7 @@ private:
     uint64_t ComputePerms(const Guild& g, const Channel& c) const;
     void InsertSorted(ChannelMessages& cm, Message m);
     void RememberUser(const User& u);
+    void RebuildDmRecipients();
+    bool IsPresenceTracked(Snowflake uid) const;
+    void PruneUsers(size_t targetCap);
 };

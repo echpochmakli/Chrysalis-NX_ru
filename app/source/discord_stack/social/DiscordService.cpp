@@ -13,13 +13,10 @@
 
 #include <switch.h>
 #include <switchu/sd_commit.hpp>
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -45,21 +42,53 @@ std::string readAll(const char* path) {
     return out.str();
 }
 
+// Deterministic FNV-1a tag so legacy empty-id tokens can still be blacklisted on sign-out / AuthFailed (M-09).
+std::string tokenBlacklistTag(const std::string& token) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : token) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[24]{};
+    std::snprintf(buf, sizeof(buf), "tok:%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+bool isBlacklistedAccount(const std::vector<std::string>& signedOut,
+                          const std::string& id,
+                          const std::string& token) {
+    if (!id.empty() && std::find(signedOut.begin(), signedOut.end(), id) != signedOut.end())
+        return true;
+    if (!token.empty()) {
+        const std::string tag = tokenBlacklistTag(token);
+        if (std::find(signedOut.begin(), signedOut.end(), tag) != signedOut.end())
+            return true;
+    }
+    return false;
+}
+
 extern "C" uint64_t chrysalis_clock_now_utc_sec(void);
 extern "C" int32_t chrysalis_clock_tz_offset_sec(void);
 
 // "Today at 18:04", "Yesterday at 09:30" or "12/10/2026", in the console's time zone (zero time:* IPC).
 std::string when(int64_t ms) {
     const int64_t tz = static_cast<int64_t>(chrysalis_clock_tz_offset_sec());
-    const std::time_t atTt = static_cast<std::time_t>((ms / 1000) + tz);
-    const std::time_t nowTt = static_cast<std::time_t>(static_cast<int64_t>(chrysalis_clock_now_utc_sec()) + tz);
-    std::tm at{}, now{};
-    if (!gmtime_r(&atTt, &at) || !gmtime_r(&nowTt, &now)) return {};
+    const int64_t atLocal = (ms / 1000) + tz;
+    const int64_t nowLocal = static_cast<int64_t>(chrysalis_clock_now_utc_sec()) + tz;
+    const std::time_t atTt = static_cast<std::time_t>(atLocal);
+    std::tm at{};
+    if (!gmtime_r(&atTt, &at)) return {};
     char hm[8];
     std::snprintf(hm, sizeof(hm), "%02d:%02d", at.tm_hour, at.tm_min);
-    const bool sameMonth = (at.tm_year == now.tm_year && at.tm_mon == now.tm_mon);
-    if (sameMonth && at.tm_mday == now.tm_mday) return std::string("Today at ") + hm;
-    if (sameMonth && at.tm_mday + 1 == now.tm_mday) return std::string("Yesterday at ") + hm;
+    auto floorDay = [](int64_t sec) -> int64_t {
+        int64_t q = sec / 86400;
+        int64_t r = sec % 86400;
+        return (r < 0) ? (q - 1) : q;
+    };
+    const int64_t atDay = floorDay(atLocal);
+    const int64_t nowDay = floorDay(nowLocal);
+    if (atDay == nowDay) return std::string("Today at ") + hm;
+    if (atDay + 1 == nowDay) return std::string("Yesterday at ") + hm;
     char d[16];
     std::snprintf(d, sizeof(d), "%02d/%02d/%04d", at.tm_mday, at.tm_mon + 1, at.tm_year + 1900);
     return d;
@@ -89,17 +118,31 @@ DiscordService::~DiscordService() { shutdown(); }
 void DiscordService::beginShutdown() {
     if (!m_started || m_stopping) return;
     m_stopping = true;
+    ++m_tokenLoginSeq;
     Http::AbortAll();
     if (m_auth) m_auth->RequestStop();
     if (m_gateway) m_gateway->RequestStop();
+    for (auto& g : m_oldGateways) g->RequestStop();
+    for (auto& a : m_oldAuths) a->RequestStop();
     Async::RequestStop();
-    Log::Close();
 }
 
 // The gateway's thread stops (its socket and heartbeats kept the console
 // busy); the session, the store and the account stay, and the wake resumes
 // the session, so the open chat and the alerts of what came meanwhile stay.
 void DiscordService::sleep() {
+    m_viewedChannelId = 0;
+    m_viewedChannelTick = 0;
+    m_pendingAckChan = 0;
+    m_pendingAckMsg = 0;
+    if (m_store) m_store->TrimCaches(0);
+    if (m_auth) {
+        // Stop RemoteAuth during console sleep so it doesn't spin or drain battery (M-08).
+        retire(m_auth, m_oldAuths);
+        if (m_state == State::QrLogin) {
+            m_state = m_gateway ? (m_store && m_store->ready ? State::Ready : State::Connecting) : State::SignedOut;
+        }
+    }
     if (m_pausedForSleep) return;
     m_pausedForSleep = started() && m_gateway;
     if (!m_pausedForSleep) return;
@@ -121,43 +164,63 @@ void DiscordService::wake() {
 }
 
 // Discord must never hold the menu up (closing for a game waited on it, and the
-// old menu then never let go of HOME). Threads get a short time to stop; any
-// still busy is left to finish on its own, with what it uses kept alive, and
-// lingering() tells the menu to leave the sockets up for it.
+// old menu then never let go of HOME). All threads share ONE monotonic 250 ms
+// deadline; any still busy is left to finish on its own, with what it uses kept
+// alive, and lingering() tells the menu to leave the sockets up for it.
 void DiscordService::shutdown() {
     m_stopping = false;
+    ++m_tokenLoginSeq;
+    m_viewedChannelId = 0;
+    m_viewedChannelTick = 0;
+    m_pendingAckChan = 0;
+    m_pendingAckMsg = 0;
     if (!m_started) return;
     Http::AbortAll(); // transfers in flight fail fast
-    Log::Close();
-    constexpr int kBudgetMs = 250;
+    // Signal every active/retired worker upfront so they unwind in parallel under one budget (C-06).
+    if (m_auth) m_auth->RequestStop();
+    if (m_gateway) m_gateway->RequestStop();
+    for (auto& g : m_oldGateways) g->RequestStop();
+    for (auto& a : m_oldAuths) a->RequestStop();
+    Async::RequestStop();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    auto remMs = [&]() -> int {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        return left > 0 ? static_cast<int>(left) : 0;
+    };
+
     bool clean = true;
-    if (m_auth && !m_auth->StopFor(kBudgetMs)) {
+    if (m_auth && !m_auth->StopFor(remMs())) {
         (void)m_auth.release();
         clean = false;
     }
-    if (m_gateway && !m_gateway->StopFor(kBudgetMs)) {
+    if (m_gateway && !m_gateway->StopFor(remMs())) {
         (void)m_gateway.release();
         clean = false;
     }
     for (auto& g : m_oldGateways)
-        if (!g->StopFor(kBudgetMs)) {
+        if (!g->StopFor(remMs())) {
             (void)g.release();
             clean = false;
         }
     for (auto& a : m_oldAuths)
-        if (!a->StopFor(kBudgetMs)) {
+        if (!a->StopFor(remMs())) {
             (void)a.release();
             clean = false;
         }
     m_oldGateways.clear();
     m_oldAuths.clear();
-    if (!Async::StopFor(kBudgetMs)) clean = false;
+    if (!Async::StopFor(remMs())) clean = false;
     if (!clean) (void)m_store.release(); // callbacks still running may touch it
     m_auth.reset();
     m_gateway.reset();
     m_lingering = m_lingering || !clean;
     m_started = false;
+    // Log final stop line BEFORE closing discord.log (L-08).
     DebugLog::log("[discord] stopped clean=%d", clean ? 1 : 0);
+    Log::Close();
 }
 
 void DiscordService::loadAccounts() {
@@ -166,30 +229,39 @@ void DiscordService::loadAccounts() {
     m_signedOut.clear();
     auto add = [this](Account a) {
         if (a.token.empty()) return;
-        if (!a.id.empty() && std::find(m_signedOut.begin(), m_signedOut.end(), a.id) != m_signedOut.end()) return;
+        if (isBlacklistedAccount(m_signedOut, a.id, a.token)) return;
         for (const Account& x : m_accounts)
             if (x.token == a.token || (!a.id.empty() && x.id == a.id)) return;
         m_accounts.push_back(std::move(a));
     };
     bool haveLocalAccounts = false;
-    for (const char* path : {kAccountsPath, kAccountsBackup, kAccountsTemp,
-                             kSwitchUAccounts, kCardsNXAccounts, kSwitchCordAccounts}) {
-        const bool local = (path == kAccountsPath || path == kAccountsBackup || path == kAccountsTemp);
-        if (local && haveLocalAccounts) continue;
+    for (const char* path : {kAccountsPath, kAccountsBackup, kAccountsTemp}) {
+        if (haveLocalAccounts) break;
         const std::string text = readAll(path);
         if (text.empty()) continue;
         J::Doc doc = J::Parse(text);
         yyjson_val* root = J::Root(doc);
         if (!yyjson_is_obj(root)) continue;
-        if (local) {
-            haveLocalAccounts = true;
-            m_current = J::S(root, "current");
-            for (yyjson_val* id : J::Arr(root, "signed_out"))
-                if (yyjson_is_str(id)) m_signedOut.push_back(yyjson_get_str(id));
-        }
+        haveLocalAccounts = true;
+        m_current = J::S(root, "current");
+        for (yyjson_val* id : J::Arr(root, "signed_out"))
+            if (yyjson_is_str(id)) m_signedOut.push_back(yyjson_get_str(id));
         add({"", "", "", "", J::S(root, "token")}); // HomeNX/SwitchU first format
         for (yyjson_val* a : J::Arr(root, "accounts"))
             add({J::S(a, "id"), J::S(a, "username"), J::S(a, "global_name"), J::S(a, "avatar"), J::S(a, "token")});
+    }
+    // Only fall back to external SwitchU/CardsNX/SwitchCord configs if Chrysalis has no local discord.json yet (M-09).
+    if (!haveLocalAccounts) {
+        for (const char* path : {kSwitchUAccounts, kCardsNXAccounts, kSwitchCordAccounts}) {
+            const std::string text = readAll(path);
+            if (text.empty()) continue;
+            J::Doc doc = J::Parse(text);
+            yyjson_val* root = J::Root(doc);
+            if (!yyjson_is_obj(root)) continue;
+            add({"", "", "", "", J::S(root, "token")});
+            for (yyjson_val* a : J::Arr(root, "accounts"))
+                add({J::S(a, "id"), J::S(a, "username"), J::S(a, "global_name"), J::S(a, "avatar"), J::S(a, "token")});
+        }
     }
     ++m_accountsVersion;
 }
@@ -257,30 +329,6 @@ void DiscordService::activate() {
     }
     Http::ResetAbort();
     Async::Start();
-    // The Discord overlay can't look addresses up itself (the console answers
-    // "busy" in an overlay): HOME saves the addresses it needs, "host address"
-    // a line, in sdmc:/config/CardsNX/discord_hosts.txt.
-    Async::Run(Async::Pool::Api, [] {
-        std::string lines;
-        for (const char* host : {"discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net",
-                                 "cdn.jsdelivr.net", "media.tenor.com", "media.giphy.com"}) {
-            addrinfo hints{};
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            addrinfo* res = nullptr;
-            if (getaddrinfo(host, "443", &hints, &res) == 0 && res) {
-                char ip[16] = {}; // INET_ADDRSTRLEN (hidden in strict C++ mode)
-                inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr, ip, sizeof(ip));
-                lines += std::string(host) + " " + ip + "\n";
-            }
-            if (res) freeaddrinfo(res);
-        }
-        if (lines.empty()) return; // offline: keep the last ones
-        if (FILE* f = std::fopen("sdmc:/switch/ChrysalisNX/discord_hosts.txt", "w")) {
-            std::fputs(lines.c_str(), f);
-            std::fclose(f);
-        }
-    });
     m_store = std::make_unique<Store>();
     loadAccounts();
     if (m_accounts.empty()) {
@@ -294,7 +342,14 @@ void DiscordService::activate() {
 }
 
 void DiscordService::connect(const Account& account) {
+    // Retire any active QR login so retry()/connect() never stays pinned in State::QrLogin (V1-H24).
+    retire(m_auth, m_oldAuths);
     retire(m_gateway, m_oldGateways);
+    ++m_tokenLoginSeq;
+    m_viewedChannelId = 0;
+    m_viewedChannelTick = 0;
+    m_pendingAckChan = 0;
+    m_pendingAckMsg = 0;
     m_events.clear(); // the last account's
     m_store->Clear();
     m_token = account.token;
@@ -326,7 +381,10 @@ void DiscordService::rememberMe() {
     }
     *mine = {id, me.username, me.globalName, me.avatar, m_token};
     m_current = id;
-    m_signedOut.erase(std::remove(m_signedOut.begin(), m_signedOut.end(), id), m_signedOut.end());
+    const std::string tokTag = tokenBlacklistTag(m_token);
+    m_signedOut.erase(std::remove_if(m_signedOut.begin(), m_signedOut.end(),
+                                     [&](const std::string& s) { return s == id || s == tokTag; }),
+                      m_signedOut.end());
     saveAccounts();
     ++m_accountsVersion;
 }
@@ -338,6 +396,14 @@ void DiscordService::update() {
     std::erase_if(m_oldGateways, [](const auto& g) { return g->Done(); });
     std::erase_if(m_oldAuths, [](const auto& a) { return a->Done(); });
 
+    const uint64_t nowTick = armGetSystemTick();
+    if (m_pendingAckChan != 0 && nowTick >= m_nextAckTick) {
+        Api::Ack(m_pendingAckChan, m_pendingAckMsg);
+        m_pendingAckChan = 0;
+        m_pendingAckMsg = 0;
+        m_nextAckTick = nowTick + armNsToTicks(3'000'000'000ULL);
+    }
+
     if (m_auth) {
         const RemoteAuth::Snapshot s = m_auth->Get();
         if (s.phase == RemoteAuth::Phase::Done && !s.token.empty()) {
@@ -347,7 +413,10 @@ void DiscordService::update() {
                                             [&](const Account& a) { return !a.id.empty() && a.id == added.id; }),
                              m_accounts.end());
             m_accounts.push_back(added);
-            m_signedOut.erase(std::remove(m_signedOut.begin(), m_signedOut.end(), added.id), m_signedOut.end());
+            const std::string tokTag = tokenBlacklistTag(added.token);
+            m_signedOut.erase(std::remove_if(m_signedOut.begin(), m_signedOut.end(),
+                                             [&](const std::string& x) { return x == added.id || x == tokTag; }),
+                              m_signedOut.end());
             connect(added);
             saveAccounts();
         } else if (s.phase == RemoteAuth::Phase::Failed) {
@@ -363,8 +432,29 @@ void DiscordService::update() {
     while (!m_events.empty()) {
         Gateway::Event e = std::move(m_events.front());
         m_events.pop_front();
-        const Store::Change ch = m_store->Apply(e.type, e.d);
-        if (ch.kind == Store::Change::NewMessage && ch.mentionsMe) noteAlert(ch, e.d);
+        const Store::Change ch = e.readyState
+            ? m_store->ApplyReadyPrebuilt(std::move(e.readyState))
+            : m_store->Apply(e.type, e.d);
+        if (ch.kind == Store::Change::NewMessage && !ch.fromMe) {
+            const uint64_t curTick = armGetSystemTick();
+            const bool activeChat = (ch.channelId != 0 && ch.channelId == m_viewedChannelId &&
+                                     (curTick - m_viewedChannelTick) < armNsToTicks(1'000'000'000ULL));
+            if (activeChat) {
+                // Live-read messages in the currently open chat and throttle REST ACKs (M-10).
+                m_store->MarkRead(ch.channelId, ch.messageId);
+                if (curTick >= m_nextAckTick) {
+                    Api::Ack(ch.channelId, ch.messageId);
+                    m_nextAckTick = curTick + armNsToTicks(3'000'000'000ULL);
+                    m_pendingAckChan = 0;
+                    m_pendingAckMsg = 0;
+                } else {
+                    m_pendingAckChan = ch.channelId;
+                    m_pendingAckMsg = ch.messageId;
+                }
+            } else if (ch.mentionsMe) {
+                noteAlert(ch, e.d);
+            }
+        }
         if (armGetSystemTick() >= until) break;
     }
     State next = m_state;
@@ -376,7 +466,7 @@ void DiscordService::update() {
             }
             break;
         case Gateway::State::AuthFailed: {
-            // The token no longer works (signed out elsewhere): forget & blacklist it.
+            // The token no longer works (signed out elsewhere): forget & blacklist it (including legacy empty-id tokens).
             retire(m_gateway, m_oldGateways);
             std::string who;
             std::string deadId;
@@ -385,6 +475,12 @@ void DiscordService::update() {
             }
             if (!deadId.empty() && std::find(m_signedOut.begin(), m_signedOut.end(), deadId) == m_signedOut.end()) {
                 m_signedOut.push_back(deadId);
+            }
+            if (!m_token.empty()) {
+                const std::string tokTag = tokenBlacklistTag(m_token);
+                if (std::find(m_signedOut.begin(), m_signedOut.end(), tokTag) == m_signedOut.end()) {
+                    m_signedOut.push_back(tokTag);
+                }
             }
             m_accounts.erase(std::remove_if(m_accounts.begin(), m_accounts.end(),
                                             [&](const Account& a) { return a.token == m_token; }),
@@ -462,6 +558,7 @@ void DiscordService::retry() {
 
 void DiscordService::startQrLogin() {
     if (!m_started) activate();
+    ++m_tokenLoginSeq;
     retire(m_auth, m_oldAuths);
     m_auth = std::make_unique<RemoteAuth>();
     m_auth->Start();
@@ -470,6 +567,7 @@ void DiscordService::startQrLogin() {
 }
 
 void DiscordService::cancelQrLogin() {
+    ++m_tokenLoginSeq;
     retire(m_auth, m_oldAuths);
     m_error.clear();
     // Back to whatever account was connected (update() works out its state).
@@ -485,12 +583,21 @@ void DiscordService::signInWithUserToken(const std::string& token) {
     if (!m_started) activate();
     if (!m_started || (m_state == State::Failed && !m_store)) return;
     retire(m_auth, m_oldAuths);
-    m_tokenLoginReturnState = m_state;
+    // Preserve prior non-TokenLogin state (never overwrite with TokenLogin or retired QrLogin) (M-10).
+    if (m_state != State::TokenLogin) {
+        if (m_state == State::QrLogin) {
+            m_tokenLoginReturnState =
+                m_gateway ? (m_store && m_store->ready ? State::Ready : State::Connecting) : State::SignedOut;
+        } else {
+            m_tokenLoginReturnState = m_state;
+        }
+    }
+    const uint64_t seq = ++m_tokenLoginSeq;
     m_state = State::TokenLogin;
     m_error.clear();
     ++m_accountsVersion;
-    Api::FetchMe(token, [this, token](bool ok, User user, const std::string& err) {
-        if (m_state != State::TokenLogin) return;
+    Api::FetchMe(token, [this, token, seq](bool ok, User user, const std::string& err) {
+        if (seq != m_tokenLoginSeq || m_state != State::TokenLogin) return;
         if (!ok || !user.id) {
             m_state = m_tokenLoginReturnState;
             m_error = err.empty() ? "Discord didn't accept that user session token." : err;
@@ -501,7 +608,10 @@ void DiscordService::signInWithUserToken(const std::string& token) {
         m_accounts.erase(std::remove_if(m_accounts.begin(), m_accounts.end(),
                                         [&](const Account& a) { return a.id == account.id; }), m_accounts.end());
         m_accounts.push_back(account);
-        m_signedOut.erase(std::remove(m_signedOut.begin(), m_signedOut.end(), account.id), m_signedOut.end());
+        const std::string tokTag = tokenBlacklistTag(token);
+        m_signedOut.erase(std::remove_if(m_signedOut.begin(), m_signedOut.end(),
+                                         [&](const std::string& s) { return s == account.id || s == tokTag; }),
+                          m_signedOut.end());
         connect(account);
         saveAccounts();
     });
@@ -527,12 +637,26 @@ std::string DiscordService::qrStatus() const {
 void DiscordService::signOut() {
     cancelQrLogin();
     retire(m_gateway, m_oldGateways);
+    m_viewedChannelId = 0;
+    m_viewedChannelTick = 0;
+    m_pendingAckChan = 0;
+    m_pendingAckMsg = 0;
     if (m_store) m_store->Clear();
     Api::SetToken("");
     const std::string token = m_token;
     m_token.clear();
-    for (const Account& a : m_accounts)
-        if (a.token == token && !a.id.empty()) m_signedOut.push_back(a.id);
+    for (const Account& a : m_accounts) {
+        if (a.token == token && !a.id.empty() &&
+            std::find(m_signedOut.begin(), m_signedOut.end(), a.id) == m_signedOut.end()) {
+            m_signedOut.push_back(a.id);
+        }
+    }
+    if (!token.empty()) {
+        const std::string tokTag = tokenBlacklistTag(token);
+        if (std::find(m_signedOut.begin(), m_signedOut.end(), tokTag) == m_signedOut.end()) {
+            m_signedOut.push_back(tokTag);
+        }
+    }
     m_accounts.erase(std::remove_if(m_accounts.begin(), m_accounts.end(),
                                     [&](const Account& a) { return a.token == token; }),
                      m_accounts.end());
@@ -737,8 +861,13 @@ std::vector<DiscordService::ChannelRow> DiscordService::channels(Snowflake guild
 int DiscordService::friendsOnline() const {
     if (!m_store) return 0;
     int n = 0;
-    for (const auto& [id, status] : m_store->presence)
-        if (id != m_store->me.id && (status == "online" || status == "idle" || status == "dnd")) ++n;
+    for (Snowflake id : m_store->friends) {
+        auto it = m_store->presence.find(id);
+        if (it != m_store->presence.end() &&
+            (it->second == "online" || it->second == "idle" || it->second == "dnd")) {
+            ++n;
+        }
+    }
     return n;
 }
 
@@ -752,6 +881,8 @@ int DiscordService::unreadDms() const {
 
 void DiscordService::openChannel(Snowflake channelId) {
     if (!m_store || !channelId) return;
+    m_viewedChannelId = channelId;
+    m_viewedChannelTick = armGetSystemTick();
     m_store->TrimCaches(channelId);
     const Channel* ch = m_store->FindChannel(channelId);
     const Snowflake guildId = ch ? ch->guildId : 0;
@@ -763,6 +894,7 @@ void DiscordService::openChannel(Snowflake channelId) {
         if (!cm.list.empty() && (m_store->ChannelUnread(channelId) || m_store->ChannelMentions(channelId) > 0)) {
             m_store->MarkRead(channelId, cm.list.back().id);
             Api::Ack(channelId, cm.list.back().id);
+            m_nextAckTick = armGetSystemTick() + armNsToTicks(3'000'000'000ULL);
         }
         return;
     }
@@ -784,20 +916,13 @@ void DiscordService::openChannel(Snowflake channelId) {
         if (!list.empty()) {
             store->MarkRead(channelId, list.back().id);
             Api::Ack(channelId, list.back().id);
+            m_nextAckTick = armGetSystemTick() + armNsToTicks(3'000'000'000ULL);
         }
     });
 }
 
 // Mentions, channels and custom emoji as Discord shows them: @name, #channel, :emoji:.
 namespace {
-
-constexpr std::uint32_t kEmojiMark = 0xF0000; // + index into Line::emojis
-
-void mark(std::string& out, std::vector<std::string>* emojis, std::string url) {
-    if (!emojis || emojis->size() >= 0xFFFD) return;
-    Str::AppendCp(out, kEmojiMark + static_cast<std::uint32_t>(emojis->size()));
-    emojis->push_back(std::move(url));
-}
 
 bool emojiStart(std::uint32_t c) {
     return (c >= 0x1F000 && c <= 0x1FAFF) || (c >= 0x2600 && c <= 0x27BF) || (c >= 0x2B05 && c <= 0x2B55)
@@ -807,49 +932,16 @@ bool emojiStart(std::uint32_t c) {
         || c == 0x2935 || c == 0x3030 || c == 0x303D || c == 0x3297 || c == 0x3299;
 }
 
-// Unicode emoji (with skin tones, ZWJ families, flags, keycaps) become pictures:
-// Twemoji, the set Discord itself draws, named by their codepoints.
-std::string markEmoji(const std::string& text, std::vector<std::string>* emojis) {
-    std::vector<std::uint32_t> cps;
-    for (const char* p = text.data(), *end = p + text.size(); p < end;) cps.push_back(Str::NextCp(p, end));
-    std::string out;
-    for (size_t i = 0; i < cps.size();) {
-        const std::uint32_t c = cps[i];
-        const bool keycap = ((c >= '0' && c <= '9') || c == '#' || c == '*') && i + 1 < cps.size()
-            && (cps[i + 1] == 0x20E3 || (cps[i + 1] == 0xFE0F && i + 2 < cps.size() && cps[i + 2] == 0x20E3));
-        const bool marked = (c == 0xA9 || c == 0xAE || c == 0x2122) && i + 1 < cps.size() && cps[i + 1] == 0xFE0F;
-        if (!emojiStart(c) && !keycap && !marked) {
-            Str::AppendCp(out, c);
-            ++i;
-            continue;
-        }
-        std::vector<std::uint32_t> seq{c};
-        size_t j = i + 1;
-        if (c >= 0x1F1E6 && c <= 0x1F1FF && j < cps.size() && cps[j] >= 0x1F1E6 && cps[j] <= 0x1F1FF)
-            seq.push_back(cps[j++]); // a flag: two regional letters
-        for (;;) {
-            if (j < cps.size() && (cps[j] == 0xFE0F || cps[j] == 0x20E3 || (cps[j] >= 0x1F3FB && cps[j] <= 0x1F3FF)
-                                   || (cps[j] >= 0xE0020 && cps[j] <= 0xE007F))) {
-                seq.push_back(cps[j++]);
-            } else if (j + 1 < cps.size() && cps[j] == 0x200D) {
-                seq.push_back(cps[j++]);
-                seq.push_back(cps[j++]);
-            } else {
-                break;
-            }
-        }
-        const bool zwj = std::find(seq.begin(), seq.end(), 0x200D) != seq.end();
-        std::string name;
-        for (std::uint32_t cp : seq) {
-            if (cp == 0xFE0F && !zwj) continue; // Twemoji's file naming
-            char hex[12];
-            std::snprintf(hex, sizeof(hex), "%s%x", name.empty() ? "" : "-", cp);
-            name += hex;
-        }
-        mark(out, emojis, "https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/" + name + ".png");
-        i = j;
+// Allocation-free Unicode emoji detection (replaces Twemoji URL building that CleanDiscordText stripped) (L-08).
+bool containsUnicodeEmoji(const std::string& text) {
+    const char* p = text.data();
+    const char* end = p + text.size();
+    while (p < end) {
+        const std::uint32_t c = Str::NextCp(p, end);
+        if (emojiStart(c)) return true;
+        if (c == 0x20E3) return true;
     }
-    return out;
+    return false;
 }
 
 // Markdown Discord would style: the markers go, the words stay.
@@ -932,16 +1024,15 @@ bool isDiscordPicture(const std::string& url) {
 }
 
 // Emoji and sticker links ([name](link), <link> or the bare link) as the
-// picture alone: an emoji mark in the text, a sticker under it. The link, and
-// the id in it, never show.
-std::string pictureLinks(const std::string& s, std::vector<std::string>* emojis,
+// picture alone: emoji links mark hasEmoji, stickers render under the text.
+std::string pictureLinks(const std::string& s, bool* hasEmoji,
                          std::vector<DiscordService::Line::Media>& stickers) {
     std::string out;
     auto take = [&](const std::string& url) {
         std::string id;
         bool animated = false;
         if (discordPicture(url, "emojis", id, animated)) {
-            mark(out, emojis, "https://cdn.discordapp.com/emojis/" + id + (animated ? ".gif" : ".png") + "?size=48");
+            if (hasEmoji) *hasEmoji = true;
             return true;
         }
         if (!discordPicture(url, "stickers", id, animated)) return false;
@@ -981,7 +1072,7 @@ std::string pictureLinks(const std::string& s, std::vector<std::string>* emojis,
 
 } // namespace
 
-std::string DiscordService::plainText(const std::string& s, std::vector<std::string>* emojis) const {
+std::string DiscordService::plainText(const std::string& s, bool* hasEmoji) const {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
@@ -1001,12 +1092,8 @@ std::string DiscordService::plainText(const std::string& s, std::vector<std::str
             rep = "#" + m_store->ChannelName(Str::ParseU64(tag.substr(1)));
         } else if (tag.rfind(":", 0) == 0 || tag.rfind("a:", 0) == 0) {
             const size_t a = tag.find(':'), b = tag.find(':', a + 1);
-            if (b != std::string::npos && emojis) { // a server's own emoji: its picture
-                const bool animated = tag[0] == 'a';
-                const std::string id = tag.substr(b + 1);
-                std::string pic;
-                mark(pic, emojis, "https://cdn.discordapp.com/emojis/" + id + (animated ? ".gif" : ".png") + "?size=48");
-                out += pic;
+            if (b != std::string::npos && hasEmoji) {
+                *hasEmoji = true;
                 i = close + 1;
                 continue;
             }
@@ -1025,6 +1112,10 @@ std::string DiscordService::plainText(const std::string& s, std::vector<std::str
 std::vector<DiscordService::Line> DiscordService::lines(Snowflake channelId, size_t max) const {
     std::vector<Line> out;
     if (!m_store) return out;
+    if (channelId) {
+        m_viewedChannelId = channelId;
+        m_viewedChannelTick = armGetSystemTick();
+    }
     auto it = m_store->messages.find(channelId);
     if (it == m_store->messages.end()) return out;
     const auto& list = it->second.list;
@@ -1033,9 +1124,12 @@ std::vector<DiscordService::Line> DiscordService::lines(Snowflake channelId, siz
         const Message& m = list[i];
         Line l;
         std::vector<Line::Media> stickers;
+        bool hasEmoji = false;
         std::string text = m.IsSystem() ? m.systemText
-                                        : stripMarkdown(plainText(pictureLinks(m.content, &l.emojis, stickers), &l.emojis));
-        text = markEmoji(text, &l.emojis);
+                                        : stripMarkdown(plainText(pictureLinks(m.content, &hasEmoji, stickers), &hasEmoji));
+        if (!hasEmoji && containsUnicodeEmoji(text)) hasEmoji = true;
+        l.hasEmoji = hasEmoji;
+        if (hasEmoji) l.emojis.emplace_back(); // zero-alloc empty marker preserves UI `!ln.emojis.empty()` check
         if (text.size() > 1200) { // the panel shows a few lines of it at most
             size_t cut = 1200;
             while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
@@ -1115,6 +1209,10 @@ std::vector<DiscordService::Line> DiscordService::lines(Snowflake channelId, siz
 
 bool DiscordService::loading(Snowflake channelId) const {
     if (!m_store) return false;
+    if (channelId) {
+        m_viewedChannelId = channelId;
+        m_viewedChannelTick = armGetSystemTick();
+    }
     auto it = m_store->messages.find(channelId);
     return it != m_store->messages.end() && it->second.loading;
 }
@@ -1176,61 +1274,39 @@ bool DiscordService::takeAlert(Alert& out) {
 }
 
 bool DiscordService::hasSavedAccount() const {
-    std::error_code ec;
-    return std::filesystem::exists(kAccountsPath, ec)
-        || std::filesystem::exists(kSwitchUAccounts, ec)
-        || std::filesystem::exists(kCardsNXAccounts, ec)
-        || std::filesystem::exists(kSwitchCordAccounts, ec);
-}
-
-// The Discord overlay can't afford the API's DM and server lists (most of a MB
-// of its 4 MB): HOME keeps them small in sdmc:/config/CardsNX/discord_lists.json
-// for the account it's signed in as, written only when they change.
-void DiscordService::saveListsForOverlay() {
-    m_listsNextTick = armGetSystemTick() + armNsToTicks(20'000'000'000ULL);
-    std::string out = "{\"account\":" + Str::Json(Str::Id(m_store->me.id)) + ",\"dms\":[";
-    bool first = true;
-    for (const Dm& d : dms(60)) {
-        const Channel* c = m_store->FindChannel(d.channelId);
-        const std::string user = c && c->type == CH_DM && !c->recipients.empty() ? Str::Id(c->recipients[0]) : std::string();
-        out += std::string(first ? "" : ",") + "{\"id\":" + Str::Json(Str::Id(d.channelId)) + ",\"name\":"
-               + Str::Json(d.name) + ",\"avatar\":" + Str::Json(d.avatarUrl) + ",\"user\":" + Str::Json(user) + "}";
-        first = false;
-    }
-    out += "],\"servers\":[";
-    first = true;
-    for (const Server& sv : servers()) {
-        out += std::string(first ? "" : ",") + "{\"id\":" + Str::Json(Str::Id(sv.id)) + ",\"name\":"
-               + Str::Json(sv.name) + ",\"icon\":" + Str::Json(sv.iconUrl);
-        // What we may do there before a channel's own rules (the overlay hides
-        // channels we can't see): base permissions, and our roles.
-        const Guild* g = m_store->FindGuild(sv.id);
-        if (g && (g->myRolesKnown || g->ownerId == m_store->me.id)) {
-            uint64_t base = 0;
-            if (g->ownerId == m_store->me.id) {
-                base = Perm::ALL;
-            } else {
-                auto everyone = g->roles.find(g->id);
-                if (everyone != g->roles.end()) base = everyone->second.permissions;
-                for (Snowflake rid : g->myRoles) {
-                    auto r = g->roles.find(rid);
-                    if (r != g->roles.end()) base |= r->second.permissions;
-                }
-                if (base & Perm::ADMINISTRATOR) base = Perm::ALL;
-            }
-            out += ",\"permissions\":\"" + std::to_string(base) + "\",\"roles\":[";
-            for (size_t k = 0; k < g->myRoles.size(); ++k)
-                out += (k ? "," : "") + Str::Json(Str::Id(g->myRoles[k]));
-            out += "]";
+    std::vector<std::string> signedOut;
+    auto hasValidTokenInRoot = [&](yyjson_val* root) -> bool {
+        const std::string legacyTok = J::S(root, "token");
+        if (!legacyTok.empty() && !isBlacklistedAccount(signedOut, "", legacyTok)) return true;
+        for (yyjson_val* a : J::Arr(root, "accounts")) {
+            const std::string tok = J::S(a, "token");
+            const std::string id = J::S(a, "id");
+            if (!tok.empty() && !isBlacklistedAccount(signedOut, id, tok)) return true;
         }
-        out += "}";
-        first = false;
+        return false;
+    };
+
+    bool haveLocal = false;
+    for (const char* path : {kAccountsPath, kAccountsBackup, kAccountsTemp}) {
+        const std::string text = readAll(path);
+        if (text.empty()) continue;
+        J::Doc doc = J::Parse(text);
+        yyjson_val* root = J::Root(doc);
+        if (!yyjson_is_obj(root)) continue;
+        haveLocal = true;
+        for (yyjson_val* id : J::Arr(root, "signed_out"))
+            if (yyjson_is_str(id)) signedOut.push_back(yyjson_get_str(id));
+        return hasValidTokenInRoot(root);
     }
-    out += "]}\n";
-    if (out == m_savedLists) return;
-    if (FILE* f = std::fopen("sdmc:/switch/ChrysalisNX/discord_lists.json", "w")) {
-        std::fputs(out.c_str(), f);
-        std::fclose(f);
-        m_savedLists = std::move(out);
+    if (!haveLocal) {
+        for (const char* path : {kSwitchUAccounts, kCardsNXAccounts, kSwitchCordAccounts}) {
+            const std::string text = readAll(path);
+            if (text.empty()) continue;
+            J::Doc doc = J::Parse(text);
+            yyjson_val* root = J::Root(doc);
+            if (!yyjson_is_obj(root)) continue;
+            if (hasValidTokenInRoot(root)) return true;
+        }
     }
+    return false;
 }

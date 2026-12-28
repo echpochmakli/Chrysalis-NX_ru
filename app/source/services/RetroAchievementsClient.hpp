@@ -80,9 +80,9 @@ public:
     RaGameProgress getGlobalGame(int index);
 
     const nxui::Texture* getBadgeTexture(const std::string& badgeName, bool unlocked);
-    bool isFetching() const { return m_fetching.load(); }
-    uint64_t revision() const { return m_revision.load(); }
-    int totalPoints() const { return m_totalPoints.load(); }
+    bool isFetching() const { return m_state && m_state->fetching.load(); }
+    uint64_t revision() const { return m_state ? m_state->revision.load() : 0; }
+    int totalPoints() const { return m_state ? m_state->totalPoints.load() : 0; }
 
 private:
     struct ReadyBadge {
@@ -94,35 +94,45 @@ private:
         uint64_t lastUsed = 0;
     };
 
-    void workerLoop();
-    bool enqueueGameDetailsLocked(int gameId);
-    std::string httpGet(const std::string& url) const;
-    bool downloadBadge(const std::string& badgeName, bool unlocked, img::DecodedImage& out);
+    // Shared with the background worker so shutdown() can safely abandon a thread blocked in DNS (C-05).
+    struct State {
+        std::string user;
+        std::string apiKey;
 
-    std::string m_user;
-    std::string m_apiKey;
+        std::atomic<bool> stop{false};
+        std::atomic<bool> done{true};
+        std::atomic<bool> fetching{false};
+        std::atomic<bool> wantSummary{false};
+        std::atomic<bool> manualSummary{false};
+        std::atomic<uint64_t> revision{0};
+        std::atomic<int> totalPoints{0};
 
-    std::atomic<bool> m_stop{false};
-    std::atomic<bool> m_fetching{false};
-    std::atomic<bool> m_wantSummary{false};
-    std::atomic<uint64_t> m_revision{0};
-    std::atomic<int> m_totalPoints{0};
-    std::unordered_map<std::string, int> m_matchCache; // (ticoSys|platform|title) -> index in recentGames (-1 = none)
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::condition_variable doneCv;
+        RaUserProfile profile;
+        std::unordered_map<std::string, int> matchCache; // (ticoSys|platform|title) -> index in recentGames (-1 = none)
+        std::unordered_map<int, RaGameProgress> gameDetails;
+        std::deque<int> gameDetailsOrder;
+        std::deque<int> gameQueue;
+        std::unordered_set<int> gameInFlight;
+        std::unordered_map<int, int64_t> gameFailedUntil;
+        std::unordered_map<int, int> gameFailCount;
+        std::deque<std::pair<std::string, bool>> badgeQueue;
+        std::unordered_map<std::string, bool> badgeRequested;
+        std::unordered_map<std::string, int64_t> badgeFailedUntil;
+        std::deque<ReadyBadge> readyBadges;
+    };
+
+    void ensureWorkerStarted();
+    static void workerLoop(std::shared_ptr<State> st);
+    static bool enqueueGameDetailsLocked(State& st, int gameId);
+    static std::string httpGet(void* curlHandle, const std::shared_ptr<State>& st, const std::string& url);
+    static bool downloadBadge(void* curlHandle, const std::shared_ptr<State>& st,
+                              const std::string& badgeName, bool unlocked, img::DecodedImage& out);
+
+    std::shared_ptr<State> m_state = std::make_shared<State>();
     std::thread m_worker;
-
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
-    RaUserProfile m_profile;
-    std::unordered_map<int, RaGameProgress> m_gameDetails;
-    std::deque<int> m_gameDetailsOrder;
-    std::deque<int> m_gameQueue;
-    std::unordered_set<int> m_gameInFlight;
-    std::unordered_map<int, int64_t> m_gameFailedUntil;
-    std::unordered_map<int, int> m_gameFailCount;
-    std::deque<std::pair<std::string, bool>> m_badgeQueue;
-    std::unordered_map<std::string, bool> m_badgeRequested;
-    std::unordered_map<std::string, int64_t> m_badgeFailedUntil;
-    std::deque<ReadyBadge> m_readyBadges;
 
     uint64_t m_badgeTick = 0;
     std::unordered_map<std::string, CachedBadge> m_badgeTex;

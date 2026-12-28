@@ -49,7 +49,7 @@ Channel ChannelObj(yyjson_val* v, Snowflake guildId) {
     c.type = (int)J::I(v, "type");
     c.position = (int)J::I(v, "position");
     c.name = J::S(v, "name");
-    c.topic = J::S(v, "topic");
+    // Channel::topic is unused in Chrysalis UI; skip parsing across thousands of channels (H-07).
     c.icon = J::S(v, "icon");
     c.nsfw = J::Bool(v, "nsfw");
     for (yyjson_val* o : J::Arr(v, "permission_overwrites")) {
@@ -203,12 +203,7 @@ Message MessageObj(yyjson_val* v) {
     for (yyjson_val* r : J::Arr(v, "mention_roles")) m.mentionRoles.push_back(J::U64(r));
     for (yyjson_val* a : J::Arr(v, "attachments")) m.attachments.push_back(AttachmentObj(a));
     for (yyjson_val* e : J::Arr(v, "embeds")) m.embeds.push_back(EmbedObj(e));
-    for (yyjson_val* r : J::Arr(v, "reactions")) {
-        Reaction re = ReactionEmoji(J::Get(r, "emoji"));
-        re.count = (int)J::I(r, "count");
-        re.me = J::Bool(r, "me");
-        m.reactions.push_back(std::move(re));
-    }
+    // Message::reactions is unused in Chrysalis UI; skip parsing to save RAM/CPU (H-07).
     for (yyjson_val* s : J::Arr(v, "sticker_items")) {
         StickerItem st;
         st.id = J::Id(s, "id");
@@ -232,23 +227,12 @@ Message MessageObj(yyjson_val* v) {
             for (yyjson_val* a : J::Arr(snap, "attachments")) m.attachments.push_back(AttachmentObj(a));
             for (yyjson_val* e : J::Arr(snap, "embeds")) m.embeds.push_back(EmbedObj(e));
         } else if (m.type == 19 || m.type == 21 || J::Get(v, "referenced_message")) {
+            // Message::replied is unused in Chrysalis UI; keep replyId without recursive allocation (H-07).
             m.replyId = J::Id(ref, "message_id");
-            yyjson_val* rm = J::Get(v, "referenced_message");
-            if (rm && yyjson_is_obj(rm)) {
-                m.replied = std::make_shared<Message>(MessageObj(rm));
-            } else if (m.type == 19) {
-                m.replyMissing = true;
-            }
         }
     }
 
-    if (yyjson_val* meta = J::Get(v, "interaction_metadata")) {
-        std::string name = J::S(meta, "name");
-        if (!name.empty()) m.commandName = "/" + name;
-    } else if (yyjson_val* inter = J::Get(v, "interaction")) {
-        std::string name = J::S(inter, "name");
-        if (!name.empty()) m.commandName = "/" + name;
-    }
+    // Message::commandName is unused in Chrysalis UI; skip allocation (H-07).
 
     if (yyjson_val* poll = J::Get(v, "poll")) {
         std::string text = "\xF0\x9F\x93\x8A **" + J::S(J::Get(poll, "question"), "text") + "**";

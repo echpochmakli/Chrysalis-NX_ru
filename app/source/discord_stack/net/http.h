@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@ struct Request {
     long timeoutMs = 20000;
     size_t maxBytes = 32u << 20;  // images and history pages are far smaller
     bool abortable = true;        // false: Discord's AbortAll() leaves it alone (HOME's Mii faces)
+    const std::atomic<bool>* stopFlag = nullptr; // per-caller cancellation flag (e.g. RemoteAuth)
 };
 
 struct Response {
@@ -34,5 +36,6 @@ void SetInsecure(bool insecure);
 // Makes every transfer in flight fail fast (used when quitting).
 void AbortAll();
 void ResetAbort();
+bool IsAborted();
 
 }  // namespace Http

@@ -2,12 +2,15 @@
 
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "util/json.h"
+
+class Store;
 
 // The Discord gateway on its own thread: heartbeats, identify/resume, zlib-stream,
 // reconnects. Dispatches are parsed there and handed to the main thread via Drain().
@@ -16,9 +19,10 @@ public:
     enum class State { Idle, Connecting, Ready, Reconnecting, AuthFailed, Failed };
 
     struct Event {
-        std::string type;  // dispatch name, e.g. MESSAGE_CREATE
-        J::Doc doc;        // keeps d alive
+        std::string type;                  // dispatch name, e.g. MESSAGE_CREATE
+        J::Doc doc;                        // keeps d alive
         yyjson_val* d = nullptr;
+        std::shared_ptr<Store> readyState; // pre-parsed READY snapshot (built off Core 0)
     };
 
     ~Gateway();
@@ -29,7 +33,7 @@ public:
     void RequestPause() { keepSession_ = true; stop_ = true; }
     void Resume();
     void Stop();
-    void RequestStop() { stop_ = true; } // Stop() then only joins
+    void RequestStop() { keepSession_ = false; stop_ = true; } // Stop() then only joins
     // Stops within timeoutMs or lets the thread finish on its own (then this
     // object must outlive it). Returns whether it stopped.
     bool StopFor(int timeoutMs);

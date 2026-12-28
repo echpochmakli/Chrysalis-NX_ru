@@ -26,6 +26,8 @@ public:
                  const std::atomic<bool>* stopFlag = nullptr);
     bool SendText(std::string_view s);
     void SendClose(uint16_t code);
+    // Best-effort bounded close frame used when pausing for sleep (code 4000).
+    void SendCloseQuick(uint16_t code, int timeoutMs = 50);
     // Non-blocking: appends complete messages. Returns false once the connection is closed.
     bool Poll(std::vector<Message>& out);
     // Blocks up to timeoutMs for at least one message (or closure).
@@ -42,17 +44,20 @@ public:
     const std::string& CloseReason() const { return closeReason_; }
 
 private:
-    bool SendAll(const uint8_t* d, size_t n);
-    bool SendFrame(int opcode, const uint8_t* d, size_t n);
+    bool SendAll(const uint8_t* d, size_t n, bool checkStop = true, int timeoutMs = 10000);
+    bool SendFrame(int opcode, const uint8_t* d, size_t n, bool checkStop = true, int timeoutMs = 10000);
     bool ParseFrames(std::vector<Message>& out);
+    void ShrinkBuffersIfLarge();
 
     void* curl_ = nullptr;
+    const std::atomic<bool>* stopFlag_ = nullptr;
     bool open_ = false;
     bool closeSent_ = false;
     int closeCode_ = 0;
     std::string closeReason_;
     std::string rbuf_;
     std::string frag_;
+    std::vector<char> pollBuf_;
     int fragOp_ = 0;
     size_t lastRecv_ = 0;
 };

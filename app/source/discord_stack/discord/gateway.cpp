@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <new>
 
 #include <zlib.h>
 #include <switch.h>
 
+#include "discord/store.h"
 #include "discord/types.h"
 #include "net/websocket.h"
 #include "platform/platform.h"
@@ -22,12 +24,45 @@ namespace {
 // LAZY_USER_NOTES | NO_AFFINE_USER_IDS | DEDUPE_USER_OBJECTS | PRIORITIZED_READY_PAYLOAD:
 // a smaller READY with users deduplicated and only our own member per guild.
 constexpr int kCapabilities = 1 | 2 | 16 | 32;
+constexpr size_t kMaxInQueue = 256;
 
 std::atomic<bool> g_bulkSubs{true};
 std::atomic<int64_t> g_lastSubMs{0};
 
+bool IsHandledDispatch(const std::string& t) {
+    return t == "READY"
+        || t == "READY_SUPPLEMENTAL"
+        || t == "MESSAGE_CREATE"
+        || t == "MESSAGE_UPDATE"
+        || t == "MESSAGE_DELETE"
+        || t == "MESSAGE_DELETE_BULK"
+        || t == "MESSAGE_ACK"
+        || t == "CHANNEL_CREATE"
+        || t == "CHANNEL_UPDATE"
+        || t == "CHANNEL_DELETE"
+        || t == "CHANNEL_RECIPIENT_ADD"
+        || t == "CHANNEL_RECIPIENT_REMOVE"
+        || t == "CHANNEL_UNREAD_UPDATE"
+        || t == "GUILD_CREATE"
+        || t == "GUILD_UPDATE"
+        || t == "GUILD_DELETE"
+        || t == "GUILD_ROLE_CREATE"
+        || t == "GUILD_ROLE_UPDATE"
+        || t == "GUILD_ROLE_DELETE"
+        || t == "GUILD_MEMBER_UPDATE"
+        || t == "GUILD_MEMBERS_CHUNK"
+        || t == "USER_UPDATE"
+        || t == "PRESENCE_UPDATE"
+        || t == "USER_GUILD_SETTINGS_UPDATE";
+}
+
+enum class FeedResult { NeedMore, Ready, Error };
+
 class Inflater {
 public:
+    static constexpr size_t kMaxCompressedBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kMaxInflatedBytes   = 24u * 1024u * 1024u;
+
     Inflater() { Reset(); }
     ~Inflater() {
         if (init_) inflateEnd(&zs_);
@@ -36,31 +71,59 @@ public:
         if (init_) inflateEnd(&zs_);
         memset(&zs_, 0, sizeof(zs_));
         init_ = inflateInit(&zs_) == Z_OK;
-        buf_.clear();
+        std::string().swap(buf_);
     }
     // Buffers until a Z_SYNC_FLUSH suffix, then inflates the whole message.
-    bool Feed(const std::string& in, std::string& out) {
-        buf_ += in;
-        if (buf_.size() < 4 || memcmp(buf_.data() + buf_.size() - 4, "\x00\x00\xff\xff", 4) != 0) return false;
+    FeedResult Feed(const std::string& in, std::string& out) {
+        if (!init_) return FeedResult::Error;
+        if (buf_.size() + in.size() > kMaxCompressedBytes) {
+            LOG("gateway: compressed frame exceeds 16 MiB (%zu bytes)", buf_.size() + in.size());
+            std::string().swap(buf_);
+            return FeedResult::Error;
+        }
+        try {
+            buf_ += in;
+        } catch (const std::bad_alloc&) {
+            LOG("gateway: OOM buffering compressed frame");
+            std::string().swap(buf_);
+            return FeedResult::Error;
+        }
+        if (buf_.size() < 4 || memcmp(buf_.data() + buf_.size() - 4, "\x00\x00\xff\xff", 4) != 0)
+            return FeedResult::NeedMore;
         out.clear();
         zs_.next_in = reinterpret_cast<Bytef*>(buf_.data());
         zs_.avail_in = (uInt)buf_.size();
-        if (chunk_.size() < 65536) chunk_.resize(65536);
-        do {
-            zs_.next_out = reinterpret_cast<Bytef*>(chunk_.data());
-            zs_.avail_out = static_cast<uInt>(chunk_.size());
-            int rc = inflate(&zs_, Z_SYNC_FLUSH);
-            if (rc != Z_OK && rc != Z_BUF_ERROR && rc != Z_STREAM_END) {
-                LOG("gateway: inflate error %d", rc);
-                buf_.clear();
-                return false;
-            }
-            out.append(chunk_.data(), chunk_.size() - zs_.avail_out);
-            if (rc == Z_BUF_ERROR && zs_.avail_in == 0) break;
-        } while (zs_.avail_in > 0 || zs_.avail_out == 0);
+        try {
+            if (chunk_.size() < 65536) chunk_.resize(65536);
+            do {
+                zs_.next_out = reinterpret_cast<Bytef*>(chunk_.data());
+                zs_.avail_out = static_cast<uInt>(chunk_.size());
+                int rc = inflate(&zs_, Z_SYNC_FLUSH);
+                if (rc != Z_OK && rc != Z_BUF_ERROR && rc != Z_STREAM_END) {
+                    LOG("gateway: inflate error %d", rc);
+                    std::string().swap(buf_);
+                    std::string().swap(out);
+                    return FeedResult::Error;
+                }
+                const size_t produced = chunk_.size() - zs_.avail_out;
+                if (out.size() + produced > kMaxInflatedBytes) {
+                    LOG("gateway: inflated payload exceeds 24 MiB");
+                    std::string().swap(buf_);
+                    std::string().swap(out);
+                    return FeedResult::Error;
+                }
+                out.append(chunk_.data(), produced);
+                if (rc == Z_BUF_ERROR && zs_.avail_in == 0) break;
+            } while (zs_.avail_in > 0 || zs_.avail_out == 0);
+        } catch (const std::bad_alloc&) {
+            LOG("gateway: OOM inflating payload");
+            std::string().swap(buf_);
+            std::string().swap(out);
+            return FeedResult::Error;
+        }
         buf_.clear();
-        if (buf_.capacity() > 262144) std::string().swap(buf_);
-        return true;
+        if (buf_.capacity() > 65536) std::string().swap(buf_);
+        return FeedResult::Ready;
     }
 
 private:
@@ -118,8 +181,14 @@ void Gateway::Launch() {
 }
 
 bool Gateway::StopFor(int timeoutMs) {
+    keepSession_ = false;
     stop_ = true;
-    for (int t = 0; t < timeoutMs && !done_; t += 5) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (timeoutMs > 0 && !done_) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (!done_ && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     if (!thread_.joinable()) return true;
     if (!done_) {
         abandonThread(thread_); // libnx can't detach
@@ -130,6 +199,7 @@ bool Gateway::StopFor(int timeoutMs) {
 }
 
 void Gateway::Stop() {
+    keepSession_ = false;
     stop_ = true;
     if (thread_.joinable()) thread_.join();
     state_ = State::Idle;
@@ -264,8 +334,10 @@ Gateway::After Gateway::Session(const std::string& url) {
     while (!stop_) {
         msgs.clear();
         bool alive = ws.Poll(msgs);
+        bool hadPartialTlsWake = false;
         if (wokeAtOnce && ws.LastRecvBytes() == 0) {
-            if (quickWakes < 8) ++quickWakes;
+            hadPartialTlsWake = true;
+            if (quickWakes < 16) ++quickWakes;
         } else if (ws.LastRecvBytes() > 0) {
             quickWakes = 0;
         }
@@ -273,7 +345,10 @@ Gateway::After Gateway::Session(const std::string& url) {
         for (auto& m : msgs) {
             std::string text;
             if (m.binary) {
-                if (!z.Feed(m.data, text)) {
+                FeedResult fr = z.Feed(m.data, text);
+                std::string().swap(m.data);
+                if (fr == FeedResult::NeedMore) continue;
+                if (fr == FeedResult::Error) {
                     // Rolling zlib-stream dictionary is corrupted — reconnect cleanly instead of stalling 41-82s!
                     LOG("gateway: zlib inflate error; reconnecting");
                     ws.Close();
@@ -282,10 +357,17 @@ Gateway::After Gateway::Session(const std::string& url) {
             } else {
                 text = std::move(m.data);
             }
-            J::Doc doc = J::Parse(text);
+            const size_t rawSize = text.size();
+            J::Doc doc = J::ParseInSitu(std::move(text));
             yyjson_val* root = J::Root(doc);
             if (!root) {
-                LOG("gateway: unparseable payload (%zu bytes)", text.size());
+                LOG("gateway: unparseable payload (%zu bytes, ready=%d)", rawSize, ready ? 1 : 0);
+                if (!ready) {
+                    // Likely OOM parsing READY/HELLO — reconnect instead of staying stuck in Connecting (H-07).
+                    SetError("Out of memory loading Discord data");
+                    ws.Close();
+                    return After::Retry;
+                }
                 continue;
             }
             int op = (int)J::I(root, "op", -1);
@@ -310,18 +392,20 @@ Gateway::After Gateway::Session(const std::string& url) {
                 case 11:  // HEARTBEAT ACK
                     ackPending = false;
                     break;
-                case 1:  // server asks for a heartbeat now
-                    nextHb = 0;
+                case 1:  // server asks for a heartbeat now — send immediately without tripping ackPending (L-08)
+                    ws.SendText(seq_ >= 0 ? Str::Format("{\"op\":1,\"d\":%lld}", (long long)seq_)
+                                          : std::string("{\"op\":1,\"d\":null}"));
+                    nextHb = Now() + hbInterval;
                     break;
                 case 7:  // RECONNECT
                     LOG("gateway: server asked us to reconnect");
-                    ws.SendClose(4000);
+                    ws.SendCloseQuick(4000, 50);
                     return After::Retry;
                 case 9: {  // INVALID SESSION
                     bool resumable = yyjson_is_true(d);
                     LOG("gateway: invalid session (resumable=%d)", resumable);
                     if (resumable) {
-                        ws.SendClose(4000);
+                        ws.SendCloseQuick(4000, 50);
                         return After::Retry;
                     }
                     sessionId_.clear();
@@ -338,20 +422,54 @@ Gateway::After Gateway::Session(const std::string& url) {
                     if (t == "READY") {
                         sessionId_ = J::S(d, "session_id");
                         resumeUrl_ = J::S(d, "resume_gateway_url");
+                        LOG("gateway: READY (%zu bytes)", rawSize);
+                        std::shared_ptr<Store> prebuilt;
+                        try {
+                            prebuilt = Store::ParseReady(d);
+                        } catch (const std::bad_alloc&) {
+                            prebuilt.reset();
+                        }
+                        if (!prebuilt) {
+                            LOG("gateway: READY parse OOM; reconnecting");
+                            SetError("Out of memory loading Discord data");
+                            ws.Close();
+                            return After::Retry;
+                        }
+                        // Free the multi-MB in-situ yyjson doc immediately on the worker core (H-07).
+                        doc.reset();
+                        d = nullptr;
                         ready = true;
                         reachedReady_ = true;
                         state_ = State::Ready;
                         SetError("");
-                        LOG("gateway: READY (%zu bytes)", text.size());
-                    } else if (t == "RESUMED") {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        in_.clear();
+                        in_.push_back(Event{std::move(t), nullptr, nullptr, std::move(prebuilt)});
+                        break;
+                    }
+                    if (t == "RESUMED") {
                         ready = true;
                         reachedReady_ = true;
                         state_ = State::Ready;
                         SetError("");
                         LOG("gateway: resumed");
+                        break;
                     }
+                    if (!IsHandledDispatch(t)) break; // Drop unhandled traffic before enqueuing (H-09)
                     std::lock_guard<std::mutex> lk(mu_);
-                    in_.push_back(Event{std::move(t), doc, d});
+                    if (in_.size() >= kMaxInQueue) {
+                        if (t == "PRESENCE_UPDATE") break;
+                        auto dropIt = std::find_if(in_.begin(), in_.end(),
+                                                   [](const Event& ev) { return ev.type == "PRESENCE_UPDATE"; });
+                        if (dropIt != in_.end()) {
+                            in_.erase(dropIt);
+                        } else if (!in_.empty() && in_.front().type != "READY") {
+                            in_.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    in_.push_back(Event{std::move(t), std::move(doc), d, nullptr});
                     break;
                 }
                 default:
@@ -384,7 +502,7 @@ Gateway::After Gateway::Session(const std::string& url) {
         if (helloSeen && now >= nextHb) {
             if (ackPending) {
                 LOG("gateway: no heartbeat ack, reconnecting");
-                ws.SendClose(4000);
+                ws.SendCloseQuick(4000, 50);
                 return After::Retry;
             }
             ws.SendText(seq_ >= 0 ? Str::Format("{\"op\":1,\"d\":%lld}", (long long)seq_)
@@ -412,20 +530,29 @@ Gateway::After Gateway::Session(const std::string& url) {
             if (!out_.empty()) wait = std::min<int64_t>(wait, 50); // queued until READY
         }
         if (wait <= 0) continue;
-        if (quickWakes >= 8) { // the wait keeps answering at once with nothing to read: don't spin
-            if (quickWakes == 8) { // (said once; data coming in tries the wait again)
+        if (quickWakes >= 16) { // the wait keeps answering at once with nothing to read: don't spin
+            if (quickWakes == 16) { // (said once; data coming in tries the wait again)
                 LOG("gateway: the socket wait returns at once, sleeping instead");
-                quickWakes = 9;
+                quickWakes = 17;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(wait, 50)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(wait, 100)));
+            continue;
+        }
+        if (hadPartialTlsWake) {
+            // Partial TLS record returned readable from poll() but CURLE_AGAIN from curl_easy_recv():
+            // yield briefly so the remainder arrives without tripping quickWakes (M-08).
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(wait, 5)));
             continue;
         }
         const int64_t before = Now();
         if (!ws.WaitReadable((int)wait))
-            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(wait, 50)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(wait, 100)));
         else
             wokeAtOnce = Now() - before < 1;
     }
-    ws.SendClose(keepSession_ ? 4000 : 1000); // (1000 would end the session)
+    // Only send close 4000 during sleep pause; skip SendClose() completely during shutdown (C-06).
+    if (keepSession_.load(std::memory_order_relaxed)) {
+        ws.SendCloseQuick(4000, 50);
+    }
     return After::Retry;
 }

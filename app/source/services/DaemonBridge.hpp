@@ -73,6 +73,8 @@ public:
     bool setBluetoothAudioDiscovering(bool enable);
     bool setManualDateTime(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t minute);
     bool setPosixNetworkTime(uint64_t posixUtc);
+    // Thread-safe static helper for SystemInfo::syncClockFromHttps() under QLaunch (M-02).
+    static bool sendPosixNetworkTimeStatic(uint64_t posixUtc);
     bool enterSleep();
     bool shutdownConsole();
     bool rebootConsole();

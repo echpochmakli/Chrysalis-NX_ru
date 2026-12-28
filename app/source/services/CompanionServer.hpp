@@ -8,7 +8,7 @@
 #include <thread>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 struct CompanionAlbumItem {
     std::string id;        // Stable identifier (used by loadAlbumAsset if provided)
@@ -178,4 +178,4 @@ private:
     std::vector<InternalAlbumEntry> m_album;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

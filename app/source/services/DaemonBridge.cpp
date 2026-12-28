@@ -4,7 +4,7 @@
 #include <cstring>
 #include <filesystem>
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 constexpr const char* kActiveFullRamMetaPath = "sdmc:/switch/ChrysalisNX/cache/active_fullram.txt";
@@ -53,7 +53,7 @@ void DaemonBridge::clearFullRamLaunch() {
 void DaemonBridge::initialize() {
     if (m_initialized) return;
     m_initialized = true;
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     // Pop startup InData #1: LibAppletArgs (args.LaVersion carries MenuStartMode!)
     {
         AppletStorage st{};
@@ -115,7 +115,7 @@ void DaemonBridge::initialize() {
 }
 
 bool DaemonBridge::sendRawCommand(uint32_t msgId, const void* payload, size_t payloadSize) {
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     switchu::smi::StorageWriter w(static_cast<switchu::smi::SystemMessage>(msgId));
     if (payload && payloadSize > 0) {
         w.pushBytes(payload, payloadSize);
@@ -154,7 +154,7 @@ void DaemonBridge::setLockScreenConfig(bool enabled, uint8_t powerButtonMode) {
 
 std::vector<switchu::smi::DaemonNotification> DaemonBridge::pollNotifications() {
     std::vector<switchu::smi::DaemonNotification> out;
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     for (int i = 0; i < 16; ++i) {
         AppletStorage st{};
         if (R_FAILED(appletPopInteractiveInData(&st))) break;
@@ -219,7 +219,7 @@ bool DaemonBridge::launchHomebrewWithArgs(const std::string& nroPath, const std:
     std::snprintf(p.path, sizeof(p.path), "%s", nroPath.c_str());
     std::snprintf(p.argv, sizeof(p.argv), "%s", argv.c_str());
     p.full_ram = fullRam ? (use39Bit ? 2 : 1) : 0;
-    return sendRawCommand(kCocoonCmdLaunchHomebrewWithArgs, &p, sizeof(p));
+    return sendRawCommand(kChrysalisCmdLaunchHomebrewWithArgs, &p, sizeof(p));
 }
 
 bool DaemonBridge::launchNetConnect() {
@@ -254,10 +254,10 @@ bool DaemonBridge::launchUserCreator() {
 }
 
 bool DaemonBridge::launchShop(const AccountUid& uid) {
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     switchu::smi::UserArgs args{};
     std::memcpy(args.user_uid, &uid, sizeof(args.user_uid));
-    return sendRawCommand(kCocoonCmdLaunchShop, &args, sizeof(args));
+    return sendRawCommand(kChrysalisCmdLaunchShop, &args, sizeof(args));
 #else
     const AppletType at = appletGetAppletType();
     if (at != AppletType_Application && at != AppletType_SystemApplication) return false;
@@ -276,10 +276,10 @@ bool DaemonBridge::launchShop(const AccountUid& uid) {
 
 bool DaemonBridge::launchWebBrowser(const std::string& url) {
     const std::string target = url.empty() ? "https://www.google.com" : url;
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     LaunchWebBrowserPayload p{};
     std::snprintf(p.url, sizeof(p.url), "%s", target.c_str());
-    return sendRawCommand(kCocoonCmdLaunchWebBrowser, &p, sizeof(p));
+    return sendRawCommand(kChrysalisCmdLaunchWebBrowser, &p, sizeof(p));
 #else
     WebWifiConfig cfg{};
     webWifiCreate(&cfg, nullptr, target.c_str(), Uuid{}, 0);
@@ -327,7 +327,7 @@ bool DaemonBridge::rebootConsole() {
 }
 
 bool DaemonBridge::rebootToHekate() {
-    return sendRawCommand(kCocoonCmdRebootToHekate);
+    return sendRawCommand(kChrysalisCmdRebootToHekate);
 }
 
-} // namespace cocoon
+} // namespace chrysalis

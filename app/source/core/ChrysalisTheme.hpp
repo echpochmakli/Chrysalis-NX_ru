@@ -12,9 +12,9 @@
 #include <thread>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
-struct CocoonPalette {
+struct ChrysalisPalette {
     nxui::Color bgTop;
     nxui::Color bgBottom;
     nxui::Color surfacePill;
@@ -29,12 +29,12 @@ struct CocoonPalette {
     nxui::Color textPrimary;
     nxui::Color textSecondary;
     nxui::Color textMuted;
-    nxui::Color accentMint;       // Cocoon signature mint (#28E09E)
+    nxui::Color accentMint;       // Chrysalis signature mint (#28E09E)
     nxui::Color accentMintSoft;   // Soft glow halo
-    nxui::Color badgeTrophy;      // Warm Cocoon orange (#F59638)
-    nxui::Color badgeTime;        // Cocoon sky blue (#53A6F8)
-    nxui::Color badgeSessions;    // Cocoon indigo (#585CE5)
-    nxui::Color badgePlatform;    // Cocoon mint green (#25D394)
+    nxui::Color badgeTrophy;      // Warm Chrysalis orange (#F59638)
+    nxui::Color badgeTime;        // Chrysalis sky blue (#53A6F8)
+    nxui::Color badgeSessions;    // Chrysalis indigo (#585CE5)
+    nxui::Color badgePlatform;    // Chrysalis mint green (#25D394)
     nxui::Color btnBadgeBg;       // [L]/[R] button chip inside pills
     nxui::Color btnBadgeText;
     float glassOpacity = 0.72f;
@@ -60,9 +60,9 @@ struct ThemePackInfo {
     std::string sfxDir;
 };
 
-class CocoonTheme {
+class ChrysalisTheme {
 public:
-    ~CocoonTheme();
+    ~ChrysalisTheme();
 
     void scanPacks();
     const std::vector<ThemePackInfo>& packs() const { return m_packs; }
@@ -71,7 +71,7 @@ public:
                nxui::GpuDevice& gpu, nxui::Renderer& ren);
     void pumpWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren);
 
-    // v2.0 Accent Presets (0=Cocoon Mint, 1=Wii U Sky, 2=iiSU Violet, 3=Famicom Coral,
+    // v2.0 Accent Presets (0=Chrysalis Mint, 1=Wii U Sky, 2=iiSU Violet, 3=Famicom Coral,
     // 4=Sakura Peach, 5=Adaptive Game Art) & live dynamic accent tinting
     static nxui::Color accentColorForPreset(int preset,
                                             const nxui::Color* adaptiveAccent = nullptr,
@@ -83,7 +83,7 @@ public:
     const nxui::Color& baseAccentColor() const { return m_baseAccent; }
     bool hasPackAccentOverride() const { return m_hasPackAccent; }
 
-    const CocoonPalette& palette() const { return m_palette; }
+    const ChrysalisPalette& palette() const { return m_palette; }
     const ThemePackInfo* activePack() const {
         return (m_activePackIdx >= 0 && m_activePackIdx < static_cast<int>(m_packs.size()))
              ? &m_packs[m_activePackIdx] : nullptr;
@@ -93,11 +93,11 @@ public:
     }
 
 private:
-    static CocoonPalette builtinPalette(VisualMode mode);
+    static ChrysalisPalette builtinPalette(VisualMode mode);
     static bool parseHexColor(const std::string& hex, nxui::Color& out);
 
     std::vector<ThemePackInfo> m_packs;
-    CocoonPalette m_palette;
+    ChrysalisPalette m_palette;
     nxui::Color m_baseAccent{0x28E09EFFu};
     bool m_hasPackAccent = false;
     int m_activePackIdx = -1;
@@ -112,4 +112,4 @@ private:
     img::DecodedImage m_wallDecoded;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

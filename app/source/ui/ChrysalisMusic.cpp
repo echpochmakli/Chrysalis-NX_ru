@@ -1,4 +1,4 @@
-#include "ui/CocoonApp.hpp"
+#include "ui/ChrysalisApp.hpp"
 #include "third_party/qrcodegen.hpp"
 #include <nxui/Application.hpp>
 #include <nxui/core/Input.hpp>
@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstdio>
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 constexpr float kScreenW = 1280.f;
@@ -60,7 +60,7 @@ bool playlistHasTrack(const YtSavedPlaylist& pl, const std::string& trackId) {
 }
 } // namespace
 
-void CocoonApp::openMusicOverlay() {
+void ChrysalisApp::openMusicOverlay() {
     m_audioStartTriggered = true;
     m_audio.ensureReadyNow();
     m_audio.setMediaVolume(m_cfg.mediaVolume);
@@ -83,7 +83,7 @@ void CocoonApp::openMusicOverlay() {
     triggerHapticTick(0.06f, 12);
 }
 
-void CocoonApp::handleMusicInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     auto& in = app().input();
     m_ytMusic.refreshSnapshot(m_musicSnapCache, m_musicSnapRev);
     const auto& snap = m_musicSnapCache;
@@ -241,7 +241,7 @@ void CocoonApp::handleMusicInput(const NavDirs& nav, float dt) {
         return;
     }
 
-    // [Y] Search YouTube Music using our native Cocoon On-Screen Keyboard!
+    // [Y] Search YouTube Music using our native Chrysalis On-Screen Keyboard!
     if (in.isDown(nxui::Button::Y)) {
         std::string prompt = std::string("Search YouTube Music (") + searchFilterLabel(m_musicSearchFilter) + ")...";
         openKeyboard(prompt, [this](const std::string& q) {
@@ -886,7 +886,7 @@ void CocoonApp::handleMusicInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
+void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     m_ytMusic.refreshSnapshot(m_musicSnapCache, m_musicSnapRev);
     const auto& snap = m_musicSnapCache;
@@ -895,7 +895,7 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
 
     const float offset = (1.f - m_musicSlide) * 140.f;
 
-    // ── Left Cocoon Card: Now Playing & Transport Controls ───────────────────
+    // ── Left Chrysalis Card: Now Playing & Transport Controls ───────────────────
     const nxui::Rect leftCard{20.f - offset, 18.f, 456.f, kScreenH - 36.f};
     draw::drawShadow(ren, leftCard, 28.f, 0.32f * m_musicSlide);
     ren.drawRoundedRect(leftCard, pal.cardBg, 28.f);
@@ -1097,7 +1097,7 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
     ren.drawText(foot, {leftCard.center().x - fsz.x * 0.5f, leftCard.bottom() - 22.f},
                  &m_fonts.micro, !snap.errorText.empty() ? nxui::Color(0xF25C68FFu) : pal.textMuted);
 
-    // ── Right Cocoon Card: Search, Browse, Queue, Recent & Saved Playlists ──
+    // ── Right Chrysalis Card: Search, Browse, Queue, Recent & Saved Playlists ──
     const nxui::Rect rightCard{492.f + offset, 18.f, 768.f, kScreenH - 36.f};
     draw::drawShadow(ren, rightCard, 28.f, 0.32f * m_musicSlide);
     ren.drawRoundedRect(rightCard, pal.cardBg, 28.f);
@@ -1705,4 +1705,4 @@ void CocoonApp::renderMusicOverlay(nxui::Renderer& ren) {
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

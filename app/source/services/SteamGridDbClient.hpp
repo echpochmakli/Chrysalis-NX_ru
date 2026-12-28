@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class ArtAssetType : int {
     Hero  = 0, // 1920x620 / 16:9 widescreen hero backdrop
@@ -449,8 +449,10 @@ private:
     std::atomic<bool> m_busy{false};
     std::atomic<bool> m_focusedBusy{false};
 
-    // SwitchU-exact serialized HTTP transfer mutex + rate-limit & per-host backoff state
+    // SwitchU-exact serialized HTTP transfer mutex + persistent keep-alive CURL* handle
+    // (curl_easy_reset between requests keeps TCP/TLS connections warm without extra sockets!)
     mutable std::mutex m_httpMutex;
+    mutable void* m_sharedCurl = nullptr;
     mutable std::atomic<int64_t> m_sgdbRateLimitUntilSec{0};
     mutable std::mutex m_hostBackoffMutex;
     mutable std::unordered_map<std::string, int> m_hostConsecErrors;
@@ -483,10 +485,10 @@ private:
     std::unordered_map<std::string, std::string> m_thumbFallbackUrls;
     std::deque<ThumbReady> m_thumbReady;
     std::string m_thumbLastError;
-    // UI-thread-only compact GPU thumbnail LRU cache
+    // UI-thread-only compact GPU thumbnail LRU cache (12 slots on <120 MiB Switch 1 heaps, 24 otherwise)
     std::unordered_map<std::string, ThumbGpuSlot> m_thumbGpuCache;
     uint64_t m_thumbLruCounter = 0;
-    static constexpr size_t kMaxThumbGpuSlots = 24;
+    size_t m_maxThumbGpuSlots = 24;
 
     // Persistent interactive "Wrong Game?" search worker
     std::thread m_gameSearchThread;
@@ -544,8 +546,9 @@ private:
     std::unordered_set<std::string> m_bgDiskSeenKeys;
     static constexpr size_t kMaxBgDiskQueue = 24;
 
-    // Full-library background auto-cache (runs on m_bulkThreads[0], paused ONLY while Artwork Studio is open)
+    // Full-library background auto-cache (runs on m_bulkThreads[0], paused for Artwork Studio or focused net fetch)
     std::atomic<bool> m_artPickerActive{false};
+    std::atomic<bool> m_focusedNetWanted{false};
     std::atomic<uint64_t> m_autoCacheGen{0};
     std::atomic<bool> m_autoCacheActive{false};
     std::atomic<int>  m_autoCacheDone{0};
@@ -641,4 +644,4 @@ private:
     std::unordered_map<std::string, nxui::Color> m_accentByKey;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

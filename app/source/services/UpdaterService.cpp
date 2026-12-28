@@ -20,12 +20,12 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 
-#ifndef COCOON_VERSION
-#define COCOON_VERSION "1.1.0"
+#ifndef CHRYSALIS_VERSION
+#define CHRYSALIS_VERSION "1.1.0"
 #endif
 
 constexpr const char* kZipPartPath  = "sdmc:/switch/ChrysalisNX/cache/update.zip.part";
@@ -226,7 +226,7 @@ bool isQLaunchInstalledOnSd() {
 } // namespace
 
 std::string UpdaterService::currentVersion() {
-    return COCOON_VERSION;
+    return CHRYSALIS_VERSION;
 }
 
 int UpdaterService::compareVersions(const std::string& a, const std::string& b) {
@@ -978,4 +978,4 @@ void UpdaterService::workerLoop() {
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

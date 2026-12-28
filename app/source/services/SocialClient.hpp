@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class PresenceState {
     Online,
@@ -118,4 +118,4 @@ private:
     std::unordered_map<std::string, CachedAvatar> m_avatarTex;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

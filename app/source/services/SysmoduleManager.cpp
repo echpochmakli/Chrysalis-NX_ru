@@ -13,7 +13,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 
@@ -356,4 +356,4 @@ size_t SysmoduleManager::bootEnabledCount() const {
     return n;
 }
 
-} // namespace cocoon
+} // namespace chrysalis

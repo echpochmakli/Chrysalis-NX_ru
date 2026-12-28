@@ -6,7 +6,7 @@
 #include <string>
 #include <thread>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class UpdateState : int {
     Idle = 0,
@@ -91,4 +91,4 @@ private:
     UpdateSnapshot          m_snap;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

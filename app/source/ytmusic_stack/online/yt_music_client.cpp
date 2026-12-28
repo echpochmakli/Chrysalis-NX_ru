@@ -86,11 +86,11 @@ std::string sha1Hex(const std::string& input) {
   return hex;
 }
 
-extern "C" uint64_t cocoon_clock_now_utc_sec(void);
+extern "C" uint64_t chrysalis_clock_now_utc_sec(void);
 
 int64_t currentUtcUnixSec() {
 #ifdef __SWITCH__
-  const uint64_t sec = cocoon_clock_now_utc_sec();
+  const uint64_t sec = chrysalis_clock_now_utc_sec();
   if (sec >= 1577836800ULL) return static_cast<int64_t>(sec);
 #endif
   return static_cast<int64_t>(std::time(nullptr));

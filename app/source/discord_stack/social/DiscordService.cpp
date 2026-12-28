@@ -34,7 +34,6 @@ namespace {
 constexpr const char* kAccountsPath        = "sdmc:/switch/ChrysalisNX/discord.json";
 constexpr const char* kAccountsTemp        = "sdmc:/switch/ChrysalisNX/discord.json.tmp";
 constexpr const char* kAccountsBackup      = "sdmc:/switch/ChrysalisNX/discord.json.bak";
-constexpr const char* kLegacyCocoonAccts   = "sdmc:/switch/CocoonNX/discord.json";
 constexpr const char* kSwitchUAccounts     = "sdmc:/config/SwitchU/discord.json";
 constexpr const char* kCardsNXAccounts     = "sdmc:/config/CardsNX/discord.json";
 constexpr const char* kSwitchCordAccounts  = "sdmc:/switch/SwitchCord/accounts.json";
@@ -46,14 +45,14 @@ std::string readAll(const char* path) {
     return out.str();
 }
 
-extern "C" uint64_t cocoon_clock_now_utc_sec(void);
-extern "C" int32_t cocoon_clock_tz_offset_sec(void);
+extern "C" uint64_t chrysalis_clock_now_utc_sec(void);
+extern "C" int32_t chrysalis_clock_tz_offset_sec(void);
 
 // "Today at 18:04", "Yesterday at 09:30" or "12/10/2026", in the console's time zone (zero time:* IPC).
 std::string when(int64_t ms) {
-    const int64_t tz = static_cast<int64_t>(cocoon_clock_tz_offset_sec());
+    const int64_t tz = static_cast<int64_t>(chrysalis_clock_tz_offset_sec());
     const std::time_t atTt = static_cast<std::time_t>((ms / 1000) + tz);
-    const std::time_t nowTt = static_cast<std::time_t>(static_cast<int64_t>(cocoon_clock_now_utc_sec()) + tz);
+    const std::time_t nowTt = static_cast<std::time_t>(static_cast<int64_t>(chrysalis_clock_now_utc_sec()) + tz);
     std::tm at{}, now{};
     if (!gmtime_r(&atTt, &at) || !gmtime_r(&nowTt, &now)) return {};
     char hm[8];
@@ -174,7 +173,7 @@ void DiscordService::loadAccounts() {
     };
     bool haveLocalAccounts = false;
     for (const char* path : {kAccountsPath, kAccountsBackup, kAccountsTemp,
-                             kLegacyCocoonAccts, kSwitchUAccounts, kCardsNXAccounts, kSwitchCordAccounts}) {
+                             kSwitchUAccounts, kCardsNXAccounts, kSwitchCordAccounts}) {
         const bool local = (path == kAccountsPath || path == kAccountsBackup || path == kAccountsTemp);
         if (local && haveLocalAccounts) continue;
         const std::string text = readAll(path);
@@ -631,7 +630,7 @@ std::vector<DiscordService::Dm> DiscordService::socialList(size_t max) const {
         userIdx[uid] = out.size();
         out.push_back(std::move(d));
     }
-    // Sort just like Cocoon's Social Drawer: Playing a real game -> Unread -> Online -> DND -> Idle -> Offline
+    // Sort just like Chrysalis's Social Drawer: Playing a real game -> Unread -> Online -> DND -> Idle -> Offline
     auto rankOf = [](const Dm& d) -> int {
         const bool online = (d.status == "online" || d.status == "idle" || d.status == "dnd");
         if (d.activityIsGame && !d.activity.empty() && online) return 0;

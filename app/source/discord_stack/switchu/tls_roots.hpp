@@ -19,13 +19,12 @@
 namespace switchu::tls {
 
 // Bundled in Chrysalis-NX RomFS (.nro) or microSD assets (QLaunch ECS) so TLS verification works on any firmware.
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
 inline constexpr const char* kHomeCerts = "sdmc:/switch/ChrysalisNX/assets/certs/";
-inline constexpr const char* kLegacyHomeCerts = "sdmc:/switch/CocoonNX/assets/certs/";
 #else
 inline constexpr const char* kHomeCerts = "romfs:/certs/";
-inline constexpr const char* kLegacyHomeCerts = "";
 #endif
+inline constexpr const char* kLegacyHomeCerts = "";
 inline constexpr const char* kRootFiles[] = {"gts-root-r4.pem",        "gts-root-r1.pem",      "isrg-root-x1.pem",
                                              "isrg-root-x2.pem",       "gts-root-r3.pem",      "globalsign-root-r3.pem",
                                              "sectigo-root-e46.pem",   "usertrust-ecc-ca.pem"};

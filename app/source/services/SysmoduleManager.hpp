@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 struct SysmoduleInfo {
     uint64_t tid = 0;
@@ -70,4 +70,4 @@ private:
     bool m_rebootNeeded = false;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

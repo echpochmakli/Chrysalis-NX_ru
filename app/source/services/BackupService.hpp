@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 struct BackupEntry {
     std::string id;              // Folder name: "<YYYYMMDD_HHMMSS>_<label>"
@@ -70,4 +70,4 @@ private:
     bool m_usb30RebootNeeded = false;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

@@ -1,7 +1,7 @@
 #include "core/AssetPath.hpp"
 #include "core/ClockWrap.hpp"
 #include "core/DisplayFit.hpp"
-#include "ui/CocoonApp.hpp"
+#include "ui/ChrysalisApp.hpp"
 #include <nxui/Application.hpp>
 #include <nxui/core/Renderer.hpp>
 #include <SDL2/SDL.h>
@@ -18,13 +18,13 @@
 
 namespace {
 std::atomic<bool> g_lingeringNet{false};
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
 u64 g_managedLayerId = 0;
 int g_lastOpMode = -1;
 #endif
 } // namespace
 
-namespace cocoon::display {
+namespace chrysalis::display {
 
 void setLingeringNetworkThreads(bool lingering) {
     if (lingering) g_lingeringNet.store(true);
@@ -58,16 +58,16 @@ bool setTvUnderscanAndApply(uint32_t underscan) {
 }
 
 bool applyScreenFit(int operationMode) {
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     if (g_managedLayerId == 0) return false;
     ViLayer layer{};
     layer.initialized = true;
     layer.layer_id = g_managedLayerId;
 
     int resolved = operationMode;
-    if (resolved >= 0) g_lastOpMode = resolved;
-    else if (g_lastOpMode >= 0) resolved = g_lastOpMode;
-    else resolved = static_cast<int>(appletGetOperationMode());
+    if (resolved < 0) resolved = static_cast<int>(appletGetOperationMode());
+    if (resolved == g_lastOpMode) return true;
+    g_lastOpMode = resolved;
 
     if (resolved != static_cast<int>(AppletOperationMode_Console)) {
         Result rc = viSetLayerSize(&layer, 1280, 720);
@@ -85,12 +85,12 @@ bool applyScreenFit(int operationMode) {
 #endif
 }
 
-} // namespace cocoon::display
+} // namespace chrysalis::display
 
 extern "C" {
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     u32 __nx_applet_type = AppletType_LibraryApplet;
-    u32 __nx_fs_num_sessions = 3;
+    u32 __nx_fs_num_sessions = 1;
     TimeServiceType __nx_time_service_type = TimeServiceType_Menu;
 
     void __libnx_init_time(void);
@@ -100,10 +100,9 @@ extern "C" {
     extern char* fake_heap_start;
     extern char* fake_heap_end;
 
-    static size_t g_cocoonHeapSize = 0;
+    static size_t g_chrysalisHeapSize = 0;
 
     void __libnx_initheap(void) {
-        static constexpr size_t kHeadroom = 64u * 1024u * 1024u;
         static constexpr size_t kLadder[] = {
             288u * 1024u * 1024u,
             256u * 1024u * 1024u,
@@ -112,6 +111,8 @@ extern "C" {
             160u * 1024u * 1024u,
             128u * 1024u * 1024u,
             96u  * 1024u * 1024u,
+            80u  * 1024u * 1024u,
+            64u  * 1024u * 1024u,
         };
         size_t ceiling = 0;
         u64 total = 0, used = 0;
@@ -119,7 +120,13 @@ extern "C" {
             R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) &&
             total > used) {
             const size_t avail = static_cast<size_t>(total - used);
-            ceiling = (avail > kHeadroom) ? (avail - kHeadroom) : 0;
+            // Adaptive kernel/GPU headroom: keeps 64 MiB on roomy OLED/boot pools
+            // while still granting 64–96 MiB heap cleanly on Switch 1 + sysmodules
+            // with a suspended game in RAM!
+            const size_t headroom = (avail >= 160u * 1024u * 1024u) ? (64u * 1024u * 1024u)
+                                  : (avail >= 96u  * 1024u * 1024u) ? (32u * 1024u * 1024u)
+                                                                    : (16u * 1024u * 1024u);
+            ceiling = (avail > headroom) ? (avail - headroom) : 0;
         }
         const size_t minRung = kLadder[std::size(kLadder) - 1];
         void* addr = nullptr;
@@ -131,15 +138,15 @@ extern "C" {
                 break;
             }
         }
-        g_cocoonHeapSize = granted;
+        g_chrysalisHeapSize = granted;
         fake_heap_start = static_cast<char*>(addr);
         fake_heap_end   = static_cast<char*>(addr) + granted;
     }
 } // extern "C"
 
-namespace cocoon {
-size_t cocoonHeapSizeBytes() { return g_cocoonHeapSize; }
-} // namespace cocoon
+namespace chrysalis {
+size_t chrysalisHeapSizeBytes() { return g_chrysalisHeapSize; }
+} // namespace chrysalis
 
 extern "C" {
 
@@ -157,7 +164,7 @@ extern "C" {
         // Seed clock once and IMMEDIATELY close timeInitialize() (frees 5-6 global
         // glue/time IPC sessions so sysmodule-heavy Switches never hit 2021-0003!).
         // Also avoid pinning rare/unused services (set, hidsys, lbl, spsm).
-        cocoon::clock::seedFromLibnxOnce();
+        chrysalis::clock::seedFromLibnxOnce();
 
         g_okSetsys = R_SUCCEEDED(setsysInitialize());
         g_okPl     = R_SUCCEEDED(plInitialize(PlServiceType_User));
@@ -215,19 +222,23 @@ extern "C" {
         }
         __nx_win_init();
         if (g_managedLayerId) {
-            cocoon::display::applyScreenFit(-1);
+            chrysalis::display::applyScreenFit(-1);
         }
-        // 6 BSD sessions instead of default 3 (SwitchU ThemeHttp.cpp pattern):
-        // Discord gateway holds 1 session permanently in poll(), so 3 starves SGDB/Art Studio!
+        // 6 BSD sessions instead of default 3 (SwitchU ThemeHttp.cpp pattern),
+        // stepping down 6 -> 4 -> default so sysmodule-heavy Switches never fail init.
         SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
         sockCfg.num_bsd_sessions = 6;
         Result sockRc = socketInitialize(&sockCfg);
+        if (R_FAILED(sockRc)) {
+            sockCfg.num_bsd_sessions = 4;
+            sockRc = socketInitialize(&sockCfg);
+        }
         if (R_FAILED(sockRc)) sockRc = socketInitializeDefault();
         g_okSock = R_SUCCEEDED(sockRc);
     }
 
     void __appExit(void) {
-        const bool lingering = cocoon::display::hasLingeringNetworkThreads();
+        const bool lingering = chrysalis::display::hasLingeringNetworkThreads();
         __nx_win_exit();
         if (g_okSock && !lingering) socketExit();
         if (g_okNs)     nsExit();
@@ -256,11 +267,15 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 
-#ifndef COCOON_QLAUNCH
+#ifndef CHRYSALIS_QLAUNCH
     const bool okRomfs  = R_SUCCEEDED(romfsInit());
     SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
     sockCfg.num_bsd_sessions = 6;
     Result sockRc = socketInitialize(&sockCfg);
+    if (R_FAILED(sockRc)) {
+        sockCfg.num_bsd_sessions = 4;
+        sockRc = socketInitialize(&sockCfg);
+    }
     if (R_FAILED(sockRc)) sockRc = socketInitializeDefault();
     const bool okSock   = R_SUCCEEDED(sockRc);
     const bool okNs     = R_SUCCEEDED(nsInitialize());
@@ -268,7 +283,7 @@ int main(int argc, char** argv) {
     const bool okPdm    = R_SUCCEEDED(pdmqryInitialize());
     const bool okPsm    = R_SUCCEEDED(psmInitialize());
     const bool okNifm   = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
-    cocoon::clock::seedFromLibnxOnce();
+    chrysalis::clock::seedFromLibnxOnce();
     const bool okPl     = R_SUCCEEDED(plInitialize(PlServiceType_User));
     const bool okCapsa  = R_SUCCEEDED(capsaInitialize());
     const bool okSetsys = R_SUCCEEDED(setsysInitialize());
@@ -281,11 +296,11 @@ int main(int argc, char** argv) {
     SDL_Init(0);
     TTF_Init();
 
-    nxui::Renderer::setShaderBasePath(cocoon::assetPath("shaders/"));
+    nxui::Renderer::setShaderBasePath(chrysalis::assetPath("shaders/"));
 
     {
         nxui::Application app;
-        app.setActivity(std::make_unique<cocoon::CocoonApp>());
+        app.setActivity(std::make_unique<chrysalis::ChrysalisApp>());
         if (app.initialize()) {
             app.run();
         }
@@ -294,12 +309,12 @@ int main(int argc, char** argv) {
 
     TTF_Quit();
     SDL_Quit();
-    const bool lingering = cocoon::display::hasLingeringNetworkThreads();
+    const bool lingering = chrysalis::display::hasLingeringNetworkThreads();
     if (!lingering) {
         curl_global_cleanup();
     }
 
-#ifndef COCOON_QLAUNCH
+#ifndef CHRYSALIS_QLAUNCH
     if (okSpsm)   spsmExit();
     if (okSetsys) setsysExit();
     if (okCapsa)  capsaExit();

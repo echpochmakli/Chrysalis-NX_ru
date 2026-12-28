@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 static_assert(static_cast<int>(SoundId::Count) == static_cast<int>(ProceduralSound::Count),
               "SoundId and ProceduralSound enums must stay 1-to-1 aligned");
@@ -35,7 +35,7 @@ inline bool isAmbientKey(const std::string& p) {
 
 inline bool isNightHourNow() {
     std::tm tmBuf{};
-    if (cocoon::clock::toLocalTm(cocoon::clock::nowUtcSec(), tmBuf)) {
+    if (chrysalis::clock::toLocalTm(chrysalis::clock::nowUtcSec(), tmBuf)) {
         return (tmBuf.tm_hour >= 19 || tmBuf.tm_hour < 7);
     }
     return false;
@@ -182,12 +182,11 @@ void readSfxBytesList(const std::string& overrideDir,
     const int pack = std::clamp(sfxPack, 0, AudioService::kSfxPackCustomSd);
     const bool isProcedural = (pack >= 0 && pack <= static_cast<int>(SfxPack::WiiMinimal));
     const bool isCustomSd   = (pack == AudioService::kSfxPackCustomSd);
-    std::array<std::string, 5> customSfxDirs{};
+    std::array<std::string, 4> customSfxDirs{};
     if (isCustomSd) {
         customSfxDirs = {
             overrideDir,
             Config::kSoundsDir,
-            "sdmc:/switch/CocoonNX/sounds",
             "sdmc:/switch/SwitchU/sounds",
             "sdmc:/config/SwitchU/sounds",
         };
@@ -242,7 +241,6 @@ void collectPlaylist(const std::string& themeBgmPath, std::vector<std::string>& 
         out.push_back(themeBgmPath);
     }
     scanMusicDir(Config::kMusicDir, out);
-    scanMusicDir("sdmc:/switch/CocoonNX/music", out);
     scanMusicDir("sdmc:/switch/SwitchU/music", out);
     scanMusicDir("sdmc:/config/SwitchU/music", out);
 }
@@ -1080,4 +1078,4 @@ void AudioService::playMovePan(float normX) {
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

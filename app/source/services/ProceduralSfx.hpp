@@ -5,7 +5,7 @@
 #include <cstring>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class SfxPack : int {
     ChrysalisGlass = 0,
@@ -432,7 +432,7 @@ inline PartialSpec wiiBellPartials() noexcept {
     return s;
 }
 
-// ── Pack 0: Chrysalis Glass (Modern Cocoon Crystal Droplet) ─────────────────
+// ── Pack 0: Chrysalis Glass (Modern Chrysalis Crystal Droplet) ─────────────────
 
 inline std::vector<uint8_t> synthChrysalisGlass(ProceduralSound sound, int sr) {
     const PartialSpec gl = glassPartials();
@@ -1490,4 +1490,4 @@ inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int s
     return wav;
 }
 
-} // namespace cocoon
+} // namespace chrysalis

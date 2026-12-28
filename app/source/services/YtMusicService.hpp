@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class YtRepeatMode : int {
     Off = 0,
@@ -112,7 +112,7 @@ public:
     void playFromPlaylist(int playlistIdx, int trackIdx);
     void addToQueue(const switube::YtTrack& track);
 
-    // Saved Playlists (persisted atomically to sdmc:/switch/CocoonNX/yt_playlists.json)
+    // Saved Playlists (persisted atomically to sdmc:/switch/ChrysalisNX/yt_playlists.json)
     int  createPlaylist(const std::string& name, const std::string& browseId = "",
                         const std::string& coverUrl = "");
     bool deletePlaylist(int playlistIdx);
@@ -137,7 +137,7 @@ public:
     bool toggleShuffle();
     bool removeFromQueue(int index);
 
-    // Offline track downloads (sdmc:/switch/CocoonNX/music/downloads/<videoId>.aac)
+    // Offline track downloads (sdmc:/switch/ChrysalisNX/music/downloads/<videoId>.aac)
     void downloadTrack(const switube::YtTrack& track);
     bool isTrackDownloaded(const std::string& videoId) const;
     bool deleteDownloadedTrack(const std::string& videoId);
@@ -258,4 +258,4 @@ private:
     uint64_t m_playGen = 0;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 struct UserAccountInfo {
     AccountUid uid{};
@@ -153,4 +153,4 @@ private:
     uint64_t m_todayMidnightUtc = 0;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

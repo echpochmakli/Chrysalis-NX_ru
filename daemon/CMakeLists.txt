@@ -20,7 +20,7 @@ add_executable(chrysalis-daemon
 
 target_compile_definitions(chrysalis-daemon PRIVATE
     __SWITCH__
-    COCOON_QLAUNCH=1
+    CHRYSALIS_QLAUNCH=1
     ATMOSPHERE
     ATMOSPHERE_IS_STRATOSPHERE
     ATMOSPHERE_OS_HORIZON

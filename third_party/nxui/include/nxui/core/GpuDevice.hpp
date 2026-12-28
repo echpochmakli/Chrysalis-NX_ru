@@ -155,7 +155,7 @@ public:
     // (QLaunch runs with 96–288 MiB heap; standalone NRO with 208 MiB) while
     // retaining comfortable headroom for CPU decodes, audio, and fixed pools.
     static constexpr uint64_t kDefaultImageBudget = 64u * 1024u * 1024u;
-    static constexpr uint64_t kMinImageBudget     = 32u * 1024u * 1024u;
+    static constexpr uint64_t kMinImageBudget     = 24u * 1024u * 1024u;
     static constexpr uint64_t kMaxImageBudget     = 96u * 1024u * 1024u;
     // Process free-memory cushion before accepting a new image alloc.
     // Default 2 MiB keeps SwitchU lush; raise temporarily (e.g. Frame Tap
@@ -245,9 +245,10 @@ private:
         bool             inFlight = false;
     };
 
-    void createFramebuffers();
-    void createDepthStencil();
-    void createOffscreenTargets();
+    bool createFramebuffers();
+    bool createDepthStencil();
+    bool createOffscreenTargets();
+    bool hasSafeProcessHeadroom(uint32_t bytes) const;
     void waitForUploadSlot(int idx);
     void flushUploadSlot(int idx);
 

@@ -390,31 +390,28 @@ static constexpr uint64_t kHomeMenuGfxFailSettleNs = 2'500'000'000ULL; // 2.5s b
 static constexpr uint64_t kHomeForegroundHandoffDeadlineNs = 2'000'000'000ULL; // 2s
 static constexpr const char* kLastGfxFailPath = "sdmc:/config/ChrysalisNX/last_gfx_fail.txt";
 
-// Chrysalis-NX extension commands & isolated paths (with brick-proof legacy CocoonNX fallback)
-static constexpr uint32_t kCocoonCmdRebootToHekate        = 47;
-static constexpr uint32_t kCocoonCmdLaunchHomebrewWithArgs = 48;
-static constexpr uint32_t kCocoonCmdLaunchShop            = 49;
-static constexpr uint32_t kCocoonCmdLaunchWebBrowser      = 50;
-struct CocoonHomebrewWithArgsPayload {
+// Chrysalis-NX extension commands & isolated paths
+static constexpr uint32_t kChrysalisCmdRebootToHekate        = 47;
+static constexpr uint32_t kChrysalisCmdLaunchHomebrewWithArgs = 48;
+static constexpr uint32_t kChrysalisCmdLaunchShop            = 49;
+static constexpr uint32_t kChrysalisCmdLaunchWebBrowser      = 50;
+struct ChrysalisHomebrewWithArgsPayload {
     char path[0x300];
     char argv[0x800];
     uint8_t full_ram; // 0 = applet uLoader, 1 = Full-RAM 36-bit, 2 = Full-RAM 39-bit (Chromium NX)
     uint8_t _pad[7];
 };
-static_assert(sizeof(CocoonHomebrewWithArgsPayload) == 0x300 + 0x800 + 8);
-struct CocoonWebBrowserPayload {
+static_assert(sizeof(ChrysalisHomebrewWithArgsPayload) == 0x300 + 0x800 + 8);
+struct ChrysalisWebBrowserPayload {
     char url[0x400];
 };
-static_assert(sizeof(CocoonWebBrowserPayload) == 0x400);
+static_assert(sizeof(ChrysalisWebBrowserPayload) == 0x400);
 
-static constexpr const char* kCocoonLoaderExefsPath      = "/switch/ChrysalisNX/bin/loader";
-static constexpr const char* kCocoonAppLoaderExefsPath   = "/switch/ChrysalisNX/bin/loader_app";
-static constexpr const char* kCocoonAppLoader39ExefsPath = "/switch/ChrysalisNX/bin/loader_app_39bit";
-static constexpr const char* kLegacyLoaderExefsPath      = "/switch/CocoonNX/bin/loader";
-static constexpr const char* kLegacyAppLoaderExefsPath   = "/switch/CocoonNX/bin/loader_app";
-static constexpr const char* kCocoonChainloaderNro       = "sdmc:/switch/ChrysalisNX/bin/chainloader.nro";
-static constexpr const char* kLegacyChainloaderNro       = "sdmc:/switch/CocoonNX/bin/chainloader.nro";
-static constexpr const char* kCocoonManagerNro           = "sdmc:/switch/ChrysalisManager/ChrysalisManager.nro";
+static constexpr const char* kChrysalisLoaderExefsPath      = "/switch/ChrysalisNX/bin/loader";
+static constexpr const char* kChrysalisAppLoaderExefsPath   = "/switch/ChrysalisNX/bin/loader_app";
+static constexpr const char* kChrysalisAppLoader39ExefsPath = "/switch/ChrysalisNX/bin/loader_app_39bit";
+static constexpr const char* kChrysalisChainloaderNro       = "sdmc:/switch/ChrysalisNX/bin/chainloader.nro";
+static constexpr const char* kChrysalisManagerNro           = "sdmc:/switch/ChrysalisManager/ChrysalisManager.nro";
 static constexpr const char* kBootStrikesPath            = "sdmc:/config/ChrysalisNX/boot_strikes.bin";
 static constexpr const char* kRecoveryFlagPath           = "sdmc:/config/ChrysalisNX/recovery.flag";
 static constexpr const char* kActiveExefsNspPath         = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp";
@@ -423,16 +420,10 @@ static constexpr const char* kDisabledExefsNspPath       = "sdmc:/atmosphere/con
 static const char* resolveLoaderExefsPath(bool appLoader, bool need39Bit = false) {
     struct stat st{};
     if (appLoader && need39Bit) {
-        std::string p39 = std::string("sdmc:") + kCocoonAppLoader39ExefsPath + "/main";
-        if (stat(p39.c_str(), &st) == 0) return kCocoonAppLoader39ExefsPath;
+        std::string p39 = std::string("sdmc:") + kChrysalisAppLoader39ExefsPath + "/main";
+        if (stat(p39.c_str(), &st) == 0) return kChrysalisAppLoader39ExefsPath;
     }
-    const char* primary = appLoader ? kCocoonAppLoaderExefsPath : kCocoonLoaderExefsPath;
-    const char* legacy  = appLoader ? kLegacyAppLoaderExefsPath : kLegacyLoaderExefsPath;
-    std::string primaryMain = std::string("sdmc:") + primary + "/main";
-    if (stat(primaryMain.c_str(), &st) == 0) return primary;
-    std::string legacyMain = std::string("sdmc:") + legacy + "/main";
-    if (stat(legacyMain.c_str(), &st) == 0) return legacy;
-    return primary;
+    return appLoader ? kChrysalisAppLoaderExefsPath : kChrysalisLoaderExefsPath;
 }
 
 static bool pathNeeds39BitAddressSpace(const char* path) {
@@ -2151,7 +2142,7 @@ static void restoreChainloaderState(const char* reason) {
     std::error_code ec;
     const fs::path hbmenu = "sdmc:/hbmenu.nro";
     bool touched = false;
-    for (const char* origPath : {"sdmc:/hbmenu.nro.chrysalis-original", "sdmc:/hbmenu.nro.cocoon-original"}) {
+    for (const char* origPath : {"sdmc:/hbmenu.nro.chrysalis-original"}) {
         ec.clear();
         if (fs::is_regular_file(origPath, ec)) {
             ec.clear();
@@ -2167,10 +2158,7 @@ static void restoreChainloaderState(const char* reason) {
     for (const char* p : {
              "sdmc:/config/ChrysalisNX/hbl_next.txt",
              "sdmc:/config/ChrysalisNX/hbl_chained.txt",
-             "sdmc:/config/ChrysalisNX/hbl_now.txt",
-             "sdmc:/config/CocoonNX/hbl_next.txt",
-             "sdmc:/config/CocoonNX/hbl_chained.txt",
-             "sdmc:/config/CocoonNX/hbl_now.txt"}) {
+             "sdmc:/config/ChrysalisNX/hbl_now.txt"}) {
         ec.clear();
         if (fs::is_regular_file(p, ec)) {
             ec.clear();
@@ -2263,9 +2251,8 @@ static uint64_t findFullRamDonorTitleId() {
 static bool stageChainloaderForFullRam(const char* nroPath, const char* argvStr) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const char* chainNro = fs::is_regular_file(kCocoonChainloaderNro, ec)
-        ? kCocoonChainloaderNro
-        : (fs::is_regular_file(kLegacyChainloaderNro, ec) ? kLegacyChainloaderNro : nullptr);
+    const char* chainNro = fs::is_regular_file(kChrysalisChainloaderNro, ec)
+        ? kChrysalisChainloaderNro : nullptr;
     if (!chainNro) {
         switchu::FileLog::log("[chainloader] FAIL: chainloader.nro missing");
         return false;
@@ -2277,7 +2264,6 @@ static bool stageChainloaderForFullRam(const char* nroPath, const char* argvStr)
     const fs::path hbmenu = "sdmc:/hbmenu.nro";
     const fs::path hbTmp  = "sdmc:/hbmenu.nro.chrysalis-tmp";
     const fs::path hbOrig = "sdmc:/hbmenu.nro.chrysalis-original";
-    const fs::path hbLeg  = "sdmc:/hbmenu.nro.cocoon-original";
     fs::remove(hbTmp, ec);
     if (!copyFileBuffered(chainNro, hbTmp.c_str())) {
         switchu::FileLog::log("[chainloader] FAIL: copyFileBuffered(%s -> %s) failed",
@@ -2288,7 +2274,7 @@ static bool stageChainloaderForFullRam(const char* nroPath, const char* argvStr)
 
     // Preserve user's original sdmc:/hbmenu.nro once (restored by chainloader on exit!)
     ec.clear();
-    if (fs::is_regular_file(hbmenu, ec) && !fs::is_regular_file(hbOrig, ec) && !fs::is_regular_file(hbLeg, ec)) {
+    if (fs::is_regular_file(hbmenu, ec) && !fs::is_regular_file(hbOrig, ec)) {
         ec.clear();
         fs::rename(hbmenu, hbOrig, ec);
         if (ec) {
@@ -3209,7 +3195,7 @@ static void handleMenuCommand() {
     const uint32_t rawMsg = static_cast<uint32_t>(msg);
     switchu::FileLog::log("[smi] command=%u", rawMsg);
 
-    if (rawMsg == kCocoonCmdRebootToHekate) {
+    if (rawMsg == kChrysalisCmdRebootToHekate) {
         switchu::FileLog::logCommit("[smi] RebootToHekate requested");
         g_powerSequenceStarted.store(true);
         switchu::daemon::presence::stop();
@@ -3225,8 +3211,8 @@ static void handleMenuCommand() {
         }
         return;
     }
-    if (rawMsg == kCocoonCmdLaunchHomebrewWithArgs) {
-        auto args = reader.pop<CocoonHomebrewWithArgsPayload>();
+    if (rawMsg == kChrysalisCmdLaunchHomebrewWithArgs) {
+        auto args = reader.pop<ChrysalisHomebrewWithArgsPayload>();
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::LaunchHomebrewWithArgs;
         action.requestId = requestId;
@@ -3242,27 +3228,27 @@ static void handleMenuCommand() {
         return;
     }
 
-    if (rawMsg == kCocoonCmdLaunchShop) {
+    if (rawMsg == kChrysalisCmdLaunchShop) {
         auto args = reader.pop<smi::UserArgs>();
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::OpenShop;
         action.requestId = requestId;
         std::memcpy(&action.uid, args.user_uid, sizeof(action.uid));
         Result qrc = g_actionQueue.enqueue(action);
-        recordOperationResult(requestId, static_cast<smi::SystemMessage>(kCocoonCmdLaunchShop), qrc);
+        recordOperationResult(requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchShop), qrc);
         switchu::FileLog::log("[smi] queued Chrysalis Nintendo eShop");
         return;
     }
 
-    if (rawMsg == kCocoonCmdLaunchWebBrowser) {
-        auto args = reader.pop<CocoonWebBrowserPayload>();
+    if (rawMsg == kChrysalisCmdLaunchWebBrowser) {
+        auto args = reader.pop<ChrysalisWebBrowserPayload>();
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::OpenWebBrowser;
         action.requestId = requestId;
         std::snprintf(action.homebrewPath, sizeof(action.homebrewPath), "%s",
                       args.url[0] ? args.url : "https://www.google.com");
         Result qrc = g_actionQueue.enqueue(action);
-        recordOperationResult(requestId, static_cast<smi::SystemMessage>(kCocoonCmdLaunchWebBrowser), qrc);
+        recordOperationResult(requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchWebBrowser), qrc);
         switchu::FileLog::log("[smi] queued Chrysalis WebBrowser url=%s", action.homebrewPath);
         return;
     }
@@ -3805,7 +3791,7 @@ static bool handleAction(daemon::SystemAction& action) {
         case daemon::SystemActionType::LaunchHomebrewNro: {
             const char* nroPath = action.homebrewPath[0]
                 ? action.homebrewPath
-                : kCocoonManagerNro;
+                : kChrysalisManagerNro;
             switchu::FileLog::log("[action] homebrew NRO path=%s", nroPath);
 
             Result rc = daemon::unregisterExternalContent(smi::kHomebrewLoaderProgramId);
@@ -3883,7 +3869,7 @@ static bool handleAction(daemon::SystemAction& action) {
         }
 
         case daemon::SystemActionType::LaunchHomebrewWithArgs: {
-            const char* nroPath = action.homebrewPath[0] ? action.homebrewPath : kCocoonManagerNro;
+            const char* nroPath = action.homebrewPath[0] ? action.homebrewPath : kChrysalisManagerNro;
             const char* nroArgv = action.homebrewArgv[0] ? action.homebrewArgv : nroPath;
             switchu::FileLog::log("[action] Chrysalis homebrewWithArgs path=%s fullRam=%d",
                                   nroPath, action.homebrewFullRam ? 1 : 0);
@@ -4048,7 +4034,7 @@ static bool handleAction(daemon::SystemAction& action) {
 
         case daemon::SystemActionType::OpenShop: {
             Result rc = launchShop(action.uid);
-            recordOperationResult(action.requestId, static_cast<smi::SystemMessage>(kCocoonCmdLaunchShop), rc);
+            recordOperationResult(action.requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchShop), rc);
             if (R_FAILED(rc))
                 switchu::FileLog::log("[action] eShop FAIL: 0x%X", rc);
             relaunchMenuAfterApplet("Shop");
@@ -4057,7 +4043,7 @@ static bool handleAction(daemon::SystemAction& action) {
 
         case daemon::SystemActionType::OpenWebBrowser: {
             Result rc = launchWebBrowser(action.homebrewPath);
-            recordOperationResult(action.requestId, static_cast<smi::SystemMessage>(kCocoonCmdLaunchWebBrowser), rc);
+            recordOperationResult(action.requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchWebBrowser), rc);
             if (R_FAILED(rc))
                 switchu::FileLog::log("[action] WebBrowser FAIL: 0x%X", rc);
             relaunchMenuAfterApplet("WebBrowser");

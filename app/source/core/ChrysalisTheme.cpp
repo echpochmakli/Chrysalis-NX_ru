@@ -1,4 +1,4 @@
-#include "core/CocoonTheme.hpp"
+#include "core/ChrysalisTheme.hpp"
 #include "core/ImageUtil.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -9,7 +9,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 std::string findFirstWithExt(const fs::path& dir, const std::string& stem,
@@ -24,8 +24,8 @@ std::string findFirstWithExt(const fs::path& dir, const std::string& stem,
 }
 } // namespace
 
-CocoonPalette CocoonTheme::builtinPalette(VisualMode mode) {
-    CocoonPalette p{};
+ChrysalisPalette ChrysalisTheme::builtinPalette(VisualMode mode) {
+    ChrysalisPalette p{};
     p.accentMint     = nxui::Color(0x28E09EFFu);
     p.accentMintSoft = nxui::Color(0x28E09E58u);
     p.focusRing      = p.accentMint;
@@ -81,7 +81,7 @@ CocoonPalette CocoonTheme::builtinPalette(VisualMode mode) {
         p.glow              = p.accentMint.withAlpha(0.45f);
         p.specularTop       = nxui::Color(0xFFFFFF58u);
     } else {
-        // Warm Wii U / Cocoon porcelain Light Mode (#F2F4F8 -> #E3E8F0)
+        // Warm Wii U / Chrysalis porcelain Light Mode (#F2F4F8 -> #E3E8F0)
         p.isDark            = false;
         p.useLiquidGlass    = false;
         p.bgTop             = nxui::Color(0xF2F4F8FFu);
@@ -106,12 +106,12 @@ CocoonPalette CocoonTheme::builtinPalette(VisualMode mode) {
     return p;
 }
 
-nxui::Color CocoonTheme::accentColorForPreset(int preset,
+nxui::Color ChrysalisTheme::accentColorForPreset(int preset,
                                               const nxui::Color* adaptiveAccent,
                                               bool hasAdaptive) {
-    static const nxui::Color kCocoonMint(0x28E09EFFu);
+    static const nxui::Color kChrysalisMint(0x28E09EFFu);
     switch (preset) {
-        case 0: return kCocoonMint;                    // Cocoon Mint (#28E09E)
+        case 0: return kChrysalisMint;                    // Chrysalis Mint (#28E09E)
         case 1: return nxui::Color(0x1EB4F5FFu);       // Wii U Sky (#1EB4F5)
         case 2: return nxui::Color(0x8B6CFFFFu);       // iiSU Violet (#8B6CFF)
         case 3: return nxui::Color(0xFF5D6CFFu);       // Famicom Coral (#FF5D6C)
@@ -125,19 +125,19 @@ nxui::Color CocoonTheme::accentColorForPreset(int preset,
                     const float tint = std::clamp(s / 0.14f, 0.f, 1.f);
                     const nxui::Color lifted = nxui::Color::fromHSL(h, std::max(s, 0.25f),
                                                                     std::clamp(l, 0.48f, 0.62f), 1.f);
-                    return nxui::Color::lerp(kCocoonMint, lifted, tint * 0.55f);
+                    return nxui::Color::lerp(kChrysalisMint, lifted, tint * 0.55f);
                 }
                 const float clampedS = std::clamp(s, 0.48f, 0.90f);
                 const float clampedL = std::clamp(l, 0.46f, 0.64f);
                 return nxui::Color::fromHSL(h, clampedS, clampedL, 1.f);
             }
-            return kCocoonMint;
+            return kChrysalisMint;
         }
-        default: return kCocoonMint;
+        default: return kChrysalisMint;
     }
 }
 
-void CocoonTheme::applyAccentColor(const nxui::Color& accent) {
+void ChrysalisTheme::applyAccentColor(const nxui::Color& accent) {
     const nxui::Color solid{
         std::clamp(accent.r, 0.f, 1.f),
         std::clamp(accent.g, 0.f, 1.f),
@@ -150,7 +150,7 @@ void CocoonTheme::applyAccentColor(const nxui::Color& accent) {
     m_palette.glow           = solid.withAlpha(m_palette.isDark ? 0.42f : 0.30f);
 }
 
-void CocoonTheme::lerpAccentToward(const nxui::Color& target, float dt, float speed) {
+void ChrysalisTheme::lerpAccentToward(const nxui::Color& target, float dt, float speed) {
     if (dt <= 0.f) return;
     const float clampedDt = std::min(dt, 0.1f);
     const float alpha = 1.f - std::exp(-std::max(0.1f, speed) * clampedDt);
@@ -158,7 +158,7 @@ void CocoonTheme::lerpAccentToward(const nxui::Color& target, float dt, float sp
     applyAccentColor(blended);
 }
 
-bool CocoonTheme::parseHexColor(const std::string& hex, nxui::Color& out) {
+bool ChrysalisTheme::parseHexColor(const std::string& hex, nxui::Color& out) {
     std::string s = hex;
     if (!s.empty() && s[0] == '#') s.erase(s.begin());
     if (s.size() != 6 && s.size() != 8) return false;
@@ -172,7 +172,7 @@ bool CocoonTheme::parseHexColor(const std::string& hex, nxui::Color& out) {
     }
 }
 
-void CocoonTheme::scanPacks() {
+void ChrysalisTheme::scanPacks() {
     m_activePackIdx = -1;
     m_packs.clear();
 
@@ -224,12 +224,12 @@ void CocoonTheme::scanPacks() {
     }
 }
 
-CocoonTheme::~CocoonTheme() {
+ChrysalisTheme::~ChrysalisTheme() {
     m_wallGen.fetch_add(1);
     if (m_wallThread.joinable()) m_wallThread.join();
 }
 
-void CocoonTheme::pumpWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren) {
+void ChrysalisTheme::pumpWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren) {
     img::DecodedImage img;
     uint64_t gen = 0;
     {
@@ -246,7 +246,7 @@ void CocoonTheme::pumpWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren)
     }
 }
 
-void CocoonTheme::apply(VisualMode mode, const std::string& packId,
+void ChrysalisTheme::apply(VisualMode mode, const std::string& packId,
                         nxui::GpuDevice& gpu, nxui::Renderer& ren) {
     (void)gpu;
     (void)ren;
@@ -327,4 +327,4 @@ void CocoonTheme::apply(VisualMode mode, const std::string& packId,
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

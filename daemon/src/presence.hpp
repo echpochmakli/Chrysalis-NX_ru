@@ -173,16 +173,13 @@ inline Config readConfig() {
     c.enabled = false; // Strictly opt-in (off by default)
     // Honor Safe Mode: pause Discord Rich Presence when recovery.flag is present
     struct stat st{};
-    if (stat("sdmc:/config/ChrysalisNX/recovery.flag", &st) == 0 ||
-        stat("sdmc:/config/CocoonNX/recovery.flag", &st) == 0) {
+    if (stat("sdmc:/config/ChrysalisNX/recovery.flag", &st) == 0) {
         return c;
     }
     try {
         for (const char* cfgPath : {
                  "sdmc:/switch/ChrysalisNX/config.json",
-                 "sdmc:/switch/ChrysalisNX/config.json.bak",
-                 "sdmc:/switch/CocoonNX/config.json",
-                 "sdmc:/switch/CocoonNX/config.json.bak"}) {
+                 "sdmc:/switch/ChrysalisNX/config.json.bak"}) {
             std::ifstream f(cfgPath);
             if (!f) continue;
             const auto j = nlohmann::json::parse(f, nullptr, false);
@@ -194,8 +191,7 @@ inline Config readConfig() {
         }
         if (c.appId.empty()) c.appId = kAppId;
         for (const char* discPath : {
-                 "sdmc:/switch/ChrysalisNX/discord.json",
-                 "sdmc:/switch/CocoonNX/discord.json"}) {
+                 "sdmc:/switch/ChrysalisNX/discord.json"}) {
             std::ifstream d(discPath);
             if (!d) continue;
             const auto j = nlohmann::json::parse(d, nullptr, false);
@@ -546,8 +542,7 @@ inline std::string gameName(u64 tid) {
 // game, so without this the status named that game. Older than the game: from before, not this.
 inline std::string homebrewNow(long long gameStartSec) {
     for (const char* kNow : {
-             "sdmc:/config/ChrysalisNX/hbl_now.txt",
-             "sdmc:/config/CocoonNX/hbl_now.txt"}) {
+             "sdmc:/config/ChrysalisNX/hbl_now.txt"}) {
         struct stat st{};
         if (stat(kNow, &st) != 0) continue;
         if (gameStartSec > 0 && static_cast<long long>(st.st_mtime) + 10 < gameStartSec) continue;

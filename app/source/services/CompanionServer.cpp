@@ -26,7 +26,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 struct CompanionServer::InternalAlbumEntry {
     bool useCustom = false;
@@ -2030,4 +2030,4 @@ void CompanionServer::handleApiAlbumMedia(int clientFd, const HttpRequest& req) 
     sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Media file unavailable\"}");
 }
 
-} // namespace cocoon
+} // namespace chrysalis

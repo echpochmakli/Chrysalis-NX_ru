@@ -17,7 +17,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 constexpr const char* kRecentPath       = "sdmc:/switch/ChrysalisNX/yt_recent.json";
@@ -92,7 +92,7 @@ void YtMusicService::initialize() {
         WriteGuard lk(m_mutex, m_revision);
         m_downloadedIds.clear();
         std::error_code ec;
-        for (const char* dir : {kDownloadsDir, "sdmc:/switch/CocoonNX/music/downloads"}) {
+        for (const char* dir : {kDownloadsDir}) {
             if (!fs::is_directory(dir, ec)) continue;
             auto it = fs::directory_iterator(dir, ec);
             auto end = fs::directory_iterator();
@@ -170,7 +170,7 @@ void YtMusicService::shutdown() {
         if (doneFlag.load()) {
             th.join();
         } else {
-            cocoon::display::setLingeringNetworkThreads(true);
+            chrysalis::display::setLingeringNetworkThreads(true);
             th.detach();
         }
     };
@@ -185,7 +185,7 @@ void YtMusicService::shutdown() {
             threadWaitForExit(&m_workerNx);
             threadClose(&m_workerNx);
         } else {
-            cocoon::display::setLingeringNetworkThreads(true);
+            chrysalis::display::setLingeringNetworkThreads(true);
         }
         m_workerNx = {};
         m_workerNxActive = false;
@@ -197,48 +197,40 @@ void YtMusicService::shutdown() {
 }
 
 void YtMusicService::loadAuthFromDisk() {
-    bool loadedFromLegacy = false;
     switube::YtAuthConfig cfg;
     bool loadedOk = false;
-    const char* candidates[2] = {kAuthPath, "sdmc:/switch/CocoonNX/yt_auth.json"};
-    for (int ci = 0; ci < 2 && !loadedOk; ++ci) {
-        std::ifstream in(candidates[ci]);
-        if (!in.is_open()) continue;
+    std::ifstream in(kAuthPath);
+    if (in.is_open()) {
         try {
             nlohmann::json j;
             in >> j;
-            if (!j.is_object()) continue;
-            switube::YtAuthConfig parsed;
-            const std::string modeStr = j.value("mode", "none");
-            if (modeStr == "cookie")      parsed.mode = switube::YtAuthMode::Cookie;
-            else if (modeStr == "oauth")  parsed.mode = switube::YtAuthMode::OAuth;
-            else                          parsed.mode = switube::YtAuthMode::None;
+            if (j.is_object()) {
+                switube::YtAuthConfig parsed;
+                const std::string modeStr = j.value("mode", "none");
+                if (modeStr == "cookie")      parsed.mode = switube::YtAuthMode::Cookie;
+                else if (modeStr == "oauth")  parsed.mode = switube::YtAuthMode::OAuth;
+                else                          parsed.mode = switube::YtAuthMode::None;
 
-            parsed.cookie            = j.value("cookie", "");
-            parsed.sapisid           = j.value("sapisid", "");
-            parsed.sapisid1p         = j.value("sapisid1p", "");
-            parsed.authUser          = j.value("authUser", "0");
-            parsed.oauthClientId     = j.value("oauthClientId", "");
-            parsed.oauthClientSecret = j.value("oauthClientSecret", "");
-            parsed.accessToken       = j.value("accessToken", "");
-            parsed.refreshToken      = j.value("refreshToken", "");
-            parsed.expiresAt         = j.value("expiresAt", static_cast<int64_t>(0));
-            parsed.accountName       = CleanDiscordText(j.value("accountName", ""));
-            parsed.accountHandle     = CleanDiscordText(j.value("accountHandle", ""));
-            parsed.avatarUrl         = j.value("avatarUrl", "");
+                parsed.cookie            = j.value("cookie", "");
+                parsed.sapisid           = j.value("sapisid", "");
+                parsed.sapisid1p         = j.value("sapisid1p", "");
+                parsed.authUser          = j.value("authUser", "0");
+                parsed.oauthClientId     = j.value("oauthClientId", "");
+                parsed.oauthClientSecret = j.value("oauthClientSecret", "");
+                parsed.accessToken       = j.value("accessToken", "");
+                parsed.refreshToken      = j.value("refreshToken", "");
+                parsed.expiresAt         = j.value("expiresAt", static_cast<int64_t>(0));
+                parsed.accountName       = CleanDiscordText(j.value("accountName", ""));
+                parsed.accountHandle     = CleanDiscordText(j.value("accountHandle", ""));
+                parsed.avatarUrl         = j.value("avatarUrl", "");
 
-            if (parsed.mode == switube::YtAuthMode::Cookie && parsed.sapisid.empty() && !parsed.cookie.empty()) {
-                parsed.sapisid = switube::YtMusicClient::extractCookieValue(parsed.cookie, "__Secure-3PAPISID");
-                if (parsed.sapisid.empty()) parsed.sapisid = switube::YtMusicClient::extractCookieValue(parsed.cookie, "SAPISID");
-            }
-            // If primary had an empty/signed-out stub while legacy has real credentials, keep trying legacy
-            if (ci == 0 && !parsed.isSignedIn() && parsed.oauthClientId.empty()) {
+                if (parsed.mode == switube::YtAuthMode::Cookie && parsed.sapisid.empty() && !parsed.cookie.empty()) {
+                    parsed.sapisid = switube::YtMusicClient::extractCookieValue(parsed.cookie, "__Secure-3PAPISID");
+                    if (parsed.sapisid.empty()) parsed.sapisid = switube::YtMusicClient::extractCookieValue(parsed.cookie, "SAPISID");
+                }
                 cfg = std::move(parsed);
-                continue;
+                loadedOk = true;
             }
-            cfg = std::move(parsed);
-            loadedOk = true;
-            loadedFromLegacy = (ci == 1);
         } catch (...) {}
     }
     if (!loadedOk) return;
@@ -248,9 +240,6 @@ void YtMusicService::loadAuthFromDisk() {
         bumpRevision();
     }
     m_client.setAuth(cfg);
-    if (loadedFromLegacy) {
-        saveAuthToDisk(cfg);
-    }
 }
 
 void YtMusicService::saveAuthToDisk(const switube::YtAuthConfig& cfg) const {
@@ -319,8 +308,6 @@ bool YtMusicService::importCookieFromFile(std::string& outMsg) {
     const char* candidates[] = {
         kCookieImportPath,
         "sdmc:/switch/ChrysalisNX/browser.json",
-        "sdmc:/switch/CocoonNX/yt_cookie.txt",
-        "sdmc:/switch/CocoonNX/browser.json",
         "sdmc:/yt_cookie.txt"
     };
     for (const char* path : candidates) {
@@ -549,36 +536,24 @@ void YtMusicService::requestImportPlaylistByUrl(const std::string& urlOrId) {
 }
 
 void YtMusicService::loadRecentFromDisk() {
-    const char* candidates[2] = {kRecentPath, "sdmc:/switch/CocoonNX/yt_recent.json"};
-    for (int ci = 0; ci < 2; ++ci) {
-        std::ifstream in(candidates[ci]);
-        if (!in.is_open()) continue;
-        try {
-            nlohmann::json j;
-            in >> j;
-            if (!j.is_array()) continue;
-            std::vector<switube::YtTrack> loaded;
-            for (const auto& it : j) {
-                switube::YtTrack t;
-                if (jsonToTrack(it, t)) {
-                    loaded.push_back(std::move(t));
-                    if (loaded.size() >= kMaxRecentTracks) break;
-                }
+    std::ifstream in(kRecentPath);
+    if (!in.is_open()) return;
+    try {
+        nlohmann::json j;
+        in >> j;
+        if (!j.is_array()) return;
+        std::vector<switube::YtTrack> loaded;
+        for (const auto& it : j) {
+            switube::YtTrack t;
+            if (jsonToTrack(it, t)) {
+                loaded.push_back(std::move(t));
+                if (loaded.size() >= kMaxRecentTracks) break;
             }
-            if (loaded.empty() && ci == 0) continue;
-            {
-                WriteGuard lk(m_mutex, m_revision);
-                m_recent = std::move(loaded);
-                bumpRevision();
-            }
-            if (ci == 1) {
-                std::vector<switube::YtTrack> copy;
-                { WriteGuard lk(m_mutex, m_revision); copy = m_recent; }
-                saveRecentToDisk(copy);
-            }
-            return;
-        } catch (...) {}
-    }
+        }
+        WriteGuard lk(m_mutex, m_revision);
+        m_recent = std::move(loaded);
+        bumpRevision();
+    } catch (...) {}
 }
 
 void YtMusicService::saveRecentToDisk(const std::vector<switube::YtTrack>& list) const {
@@ -601,11 +576,8 @@ void YtMusicService::saveRecentToDisk(const std::vector<switube::YtTrack>& list)
 
 void YtMusicService::loadPlaylistsFromDisk() {
     std::vector<YtSavedPlaylist> loaded;
-    bool loadedFromLegacy = false;
-    const char* candidates[2] = {kPlaylistsPath, "sdmc:/switch/CocoonNX/yt_playlists.json"};
-    for (int ci = 0; ci < 2 && loaded.empty(); ++ci) {
-        std::ifstream in(candidates[ci]);
-        if (!in.is_open()) continue;
+    std::ifstream in(kPlaylistsPath);
+    if (in.is_open()) {
         try {
             nlohmann::json j;
             in >> j;
@@ -635,7 +607,6 @@ void YtMusicService::loadPlaylistsFromDisk() {
                     loaded.push_back(std::move(pl));
                 }
             }
-            if (!loaded.empty() && ci == 1) loadedFromLegacy = true;
         } catch (...) {}
     }
 
@@ -647,15 +618,10 @@ void YtMusicService::loadPlaylistsFromDisk() {
         loaded.push_back(std::move(liked));
     }
 
-    std::vector<YtSavedPlaylist> copy;
     {
         WriteGuard lk(m_mutex, m_revision);
         m_playlists = std::move(loaded);
         bumpRevision();
-        if (loadedFromLegacy) copy = m_playlists;
-    }
-    if (loadedFromLegacy && !copy.empty()) {
-        savePlaylistsToDisk(copy);
     }
 }
 
@@ -698,12 +664,7 @@ void YtMusicService::savePlaylistsToDisk(const std::vector<YtSavedPlaylist>& lis
 
 std::string YtMusicService::offlineFilePath(const std::string& videoId) {
     if (!validVideoId(videoId)) return {};
-    const std::string primary = std::string(kDownloadsDir) + "/" + videoId + ".aac";
-    std::error_code ec;
-    if (fs::exists(primary, ec)) return primary;
-    const std::string legacy = std::string("sdmc:/switch/CocoonNX/music/downloads/") + videoId + ".aac";
-    if (fs::exists(legacy, ec)) return legacy;
-    return primary;
+    return std::string(kDownloadsDir) + "/" + videoId + ".aac";
 }
 
 bool YtMusicService::isTrackDownloaded(const std::string& videoId) const {
@@ -2121,4 +2082,4 @@ void YtMusicService::workerLoop() {
     switube::native::cancel = nullptr;
 }
 
-} // namespace cocoon
+} // namespace chrysalis

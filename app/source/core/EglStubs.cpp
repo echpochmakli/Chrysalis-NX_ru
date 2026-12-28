@@ -1,4 +1,4 @@
-// Cocoon-NX renders exclusively with native deko3d (nxui) and never initializes
+// Chrysalis-NX renders exclusively with native deko3d (nxui) and never initializes
 // SDL Video / OpenGL / EGL. devkitPro's static libSDL2.a still references these
 // 21 EGL entry points from SDL_egl.o inside SDL_Init(); stubbing them avoids
 // dragging ~18 MiB of dead Mesa Zink + NVK Vulkan driver code into QLaunch RAM!

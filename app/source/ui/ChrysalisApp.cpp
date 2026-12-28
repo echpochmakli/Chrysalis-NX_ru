@@ -1,4 +1,4 @@
-#include "ui/CocoonApp.hpp"
+#include "ui/ChrysalisApp.hpp"
 #include "core/AssetPath.hpp"
 #include "core/ClockWrap.hpp"
 #include "core/DisplayFit.hpp"
@@ -14,7 +14,9 @@
 #include <fstream>
 #include <unordered_set>
 
-namespace cocoon {
+namespace chrysalis {
+
+extern size_t chrysalisHeapSizeBytes() __attribute__((weak));
 
 namespace {
 constexpr float kScreenW = 1280.f;
@@ -133,7 +135,7 @@ bool copyFileAtomicSimple(const std::string& src, const std::string& dst) {
 
 } // namespace
 
-bool CocoonApp::onCreate() {
+bool ChrysalisApp::onCreate() {
     auto& gpu = app().gpu();
     auto& ren = app().renderer();
 
@@ -175,13 +177,12 @@ bool CocoonApp::onCreate() {
     // Safe Mode detection (created manually or by 3-strike boot recovery)
     {
         std::error_code ec;
-        m_safeModeRecovery = std::filesystem::exists("sdmc:/config/ChrysalisNX/recovery.flag", ec) ||
-                             std::filesystem::exists("sdmc:/config/CocoonNX/recovery.flag", ec);
+        m_safeModeRecovery = std::filesystem::exists("sdmc:/config/ChrysalisNX/recovery.flag", ec);
     }
 
     m_daemon.initialize();
     if (m_daemon.timeSeed().posix_utc > 0) {
-        cocoon::clock::seedTime(m_daemon.timeSeed().posix_utc, m_daemon.timeSeed().tz_offset_sec);
+        chrysalis::clock::seedTime(m_daemon.timeSeed().posix_utc, m_daemon.timeSeed().tz_offset_sec);
     }
 
     m_cfg.load();
@@ -196,7 +197,7 @@ bool CocoonApp::onCreate() {
 
     m_theme.scanPacks();
     m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, gpu, ren);
-    m_theme.applyAccentColor(CocoonTheme::accentColorForPreset(
+    m_theme.applyAccentColor(ChrysalisTheme::accentColorForPreset(
         (m_cfg.accentPreset == 5 && !m_cfg.adaptiveAccentGlow) ? 0 : m_cfg.accentPreset));
 
     nxui::shared_fonts::ensureLoaded();
@@ -283,8 +284,8 @@ bool CocoonApp::onCreate() {
     return true;
 }
 
-void CocoonApp::onDestroy() {
-    closePicnicVideo();
+void ChrysalisApp::onDestroy() {
+    closeSnapshotsVideo();
     clearReturnCaptureTex();
     if (m_hapticTimer > 0.f || m_ctrlRumbleTimer > 0.f) {
         m_hapticTimer = 0.f;
@@ -316,20 +317,20 @@ void CocoonApp::onDestroy() {
     m_updater.shutdown();
     m_discord.shutdown();
     // C5 fix: tell main() whether any Discord network thread is still lingering
-    cocoon::display::setLingeringNetworkThreads(m_discord.lingering());
+    chrysalis::display::setLingeringNetworkThreads(m_discord.lingering());
     m_album.shutdown();
     m_lib.shutdown();
     m_sys.shutdown();
     m_audio.shutdown();
 }
 
-const LibraryEntry* CocoonApp::selectedEntry() const {
+const LibraryEntry* ChrysalisApp::selectedEntry() const {
     if (m_visible.empty()) return nullptr;
     int idx = std::clamp(m_selectedIndex, 0, static_cast<int>(m_visible.size()) - 1);
     return m_visible[idx];
 }
 
-bool CocoonApp::isEntrySuspended(const LibraryEntry& e) const {
+bool ChrysalisApp::isEntrySuspended(const LibraryEntry& e) const {
     if (!m_daemon.hasSuspendedApp()) return false;
     if (m_daemon.suspendedIsHomebrew()) {
         return !m_daemon.suspendedHomebrewKey().empty() &&
@@ -339,7 +340,7 @@ bool CocoonApp::isEntrySuspended(const LibraryEntry& e) const {
            m_daemon.suspendedAppId() == e.titleId;
 }
 
-std::string CocoonApp::suspendedDisplayName() const {
+std::string ChrysalisApp::suspendedDisplayName() const {
     if (!m_daemon.hasSuspendedApp()) return {};
     if (m_daemon.suspendedIsHomebrew()) {
         return m_daemon.suspendedHomebrewTitle().empty()
@@ -352,8 +353,8 @@ std::string CocoonApp::suspendedDisplayName() const {
     return "Current Software";
 }
 
-bool CocoonApp::wantsActiveFrameRate() const {
-    if (m_picnicVideoOpen && m_videoPlayer.isOpen() && !m_videoPlayer.isPaused()) return true;
+bool ChrysalisApp::wantsActiveFrameRate() const {
+    if (m_snapshotsVideoOpen && m_videoPlayer.isOpen() && !m_videoPlayer.isPaused()) return true;
     if (m_updater.isBusy() || m_hbUpdater.isBusy()) return true;
 
     // Slide / fade transitions
@@ -421,7 +422,7 @@ bool CocoonApp::wantsActiveFrameRate() const {
     return false;
 }
 
-const char* CocoonApp::layoutModeLabel(HomeLayoutMode m) {
+const char* ChrysalisApp::layoutModeLabel(HomeLayoutMode m) {
     switch (m) {
         case HomeLayoutMode::HeroShelf:    return "Hero + Glass Shelf";
         case HomeLayoutMode::FullGrid:     return "Full Squircle Grid";
@@ -431,7 +432,7 @@ const char* CocoonApp::layoutModeLabel(HomeLayoutMode m) {
     }
 }
 
-const char* CocoonApp::categoryFilterLabel(CategoryFilter f) {
+const char* ChrysalisApp::categoryFilterLabel(CategoryFilter f) {
     switch (f) {
         case CategoryFilter::All:       return "All";
         case CategoryFilter::Switch:    return "Switch";
@@ -444,7 +445,7 @@ const char* CocoonApp::categoryFilterLabel(CategoryFilter f) {
     }
 }
 
-const char* CocoonApp::pickForMeFilterLabel(PickForMeFilter f) {
+const char* ChrysalisApp::pickForMeFilterLabel(PickForMeFilter f) {
     switch (f) {
         case PickForMeFilter::All:       return "All Games";
         case PickForMeFilter::Unplayed:  return "Unplayed";
@@ -457,7 +458,7 @@ const char* CocoonApp::pickForMeFilterLabel(PickForMeFilter f) {
     }
 }
 
-void CocoonApp::triggerHapticTick(float amp, int durationMs) {
+void ChrysalisApp::triggerHapticTick(float amp, int durationMs) {
     if (!m_cfg.tactileHaptics || m_sleeping) return;
     if (m_ctrlTestOpen && m_ctrlRumbleTimer > 0.f) return;
     const float clampedAmp = std::clamp(amp, 0.02f, 0.35f);
@@ -466,7 +467,7 @@ void CocoonApp::triggerHapticTick(float amp, int durationMs) {
     m_hapticTimer = static_cast<float>(clampedMs) * 0.001f;
 }
 
-void CocoonApp::applyAudioSettings() {
+void ChrysalisApp::applyAudioSettings() {
     m_audio.setSfxPack(m_cfg.sfxPack);
     m_audio.setAmbientBgmMode(m_safeModeRecovery ? 0 : m_cfg.ambientBgmMode);
     m_audio.setMediaVolume(m_cfg.mediaVolume);
@@ -478,7 +479,7 @@ void CocoonApp::applyAudioSettings() {
     }
 }
 
-void CocoonApp::updateDynamicAccent(float dt) {
+void ChrysalisApp::updateDynamicAccent(float dt) {
     nxui::Color sgdbAcc = m_sgdb.focusedAccentColor();
     bool hasSgdb = m_sgdb.hasFocusedAccentColor();
     if (!hasSgdb) {
@@ -489,11 +490,11 @@ void CocoonApp::updateDynamicAccent(float dt) {
     }
     const bool allowAdaptive = hasSgdb && m_cfg.adaptiveAccentGlow;
     const int effPreset = (m_cfg.accentPreset == 5 && !m_cfg.adaptiveAccentGlow) ? 0 : m_cfg.accentPreset;
-    const nxui::Color target = CocoonTheme::accentColorForPreset(effPreset, &sgdbAcc, allowAdaptive);
+    const nxui::Color target = ChrysalisTheme::accentColorForPreset(effPreset, &sgdbAcc, allowAdaptive);
     m_theme.lerpAccentToward(target, dt, 7.5f);
 }
 
-void CocoonApp::resetTileSpring(bool snapFocusRing) {
+void ChrysalisApp::resetTileSpring(bool snapFocusRing) {
     m_springLastIdx = m_selectedIndex;
     m_tileSpringVal = 0.35f;
     m_tileSpringVel = 4.6f;
@@ -503,7 +504,7 @@ void CocoonApp::resetTileSpring(bool snapFocusRing) {
     }
 }
 
-void CocoonApp::applyGridColumns(int cols) {
+void ChrysalisApp::applyGridColumns(int cols) {
     const int clamped = std::clamp(cols, 4, 7);
     if (clamped == m_cfg.gridColumns) return;
     const bool zoomedIn = clamped < m_cfg.gridColumns;
@@ -515,7 +516,7 @@ void CocoonApp::applyGridColumns(int cols) {
     showToast("Grid Density: " + std::to_string(clamped) + " Columns", 1.4f);
 }
 
-void CocoonApp::cycleHomeLayout(int delta) {
+void ChrysalisApp::cycleHomeLayout(int delta) {
     const int next = (static_cast<int>(m_cfg.layoutMode) + delta + 4) % 4;
     m_cfg.layoutMode = static_cast<HomeLayoutMode>(next);
     m_cfg.save();
@@ -527,7 +528,7 @@ void CocoonApp::cycleHomeLayout(int delta) {
     app().requestRedraw();
 }
 
-void CocoonApp::setCategoryFilter(CategoryFilter filter, bool playSfx) {
+void ChrysalisApp::setCategoryFilter(CategoryFilter filter, bool playSfx) {
     if (filter == m_categoryFilter) return;
     m_categoryFilter = filter;
     m_targetScrollX = 0.f;
@@ -544,13 +545,13 @@ void CocoonApp::setCategoryFilter(CategoryFilter filter, bool playSfx) {
     app().requestRedraw();
 }
 
-void CocoonApp::cycleCategoryFilter(int delta) {
+void ChrysalisApp::cycleCategoryFilter(int delta) {
     const int n = static_cast<int>(CategoryFilter::Count);
     const int next = (static_cast<int>(m_categoryFilter) + delta + n) % n;
     setCategoryFilter(static_cast<CategoryFilter>(next), true);
 }
 
-void CocoonApp::triggerGreetingBanner() {
+void ChrysalisApp::triggerGreetingBanner() {
     if (!m_cfg.showGreetingBanner) return;
     const auto& st = m_sys.status();
     const char* sal = "Good evening";
@@ -582,7 +583,7 @@ void CocoonApp::triggerGreetingBanner() {
     m_greetingTimer = 3.2f;
 }
 
-void CocoonApp::clearLockWallpaper() {
+void ChrysalisApp::clearLockWallpaper() {
     m_lockWallGen.fetch_add(1);
     if (m_lockWallThread.joinable()) m_lockWallThread.join();
     {
@@ -594,7 +595,7 @@ void CocoonApp::clearLockWallpaper() {
     m_lockWallpaperLoadedPath.clear();
 }
 
-void CocoonApp::loadLockWallpaper() {
+void ChrysalisApp::loadLockWallpaper() {
     const std::string path = m_cfg.customLockWallpaper;
     m_lockWallGen.fetch_add(1);
     if (m_lockWallThread.joinable()) m_lockWallThread.join();
@@ -620,7 +621,7 @@ void CocoonApp::loadLockWallpaper() {
     });
 }
 
-void CocoonApp::pumpLockWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren) {
+void ChrysalisApp::pumpLockWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren) {
     img::DecodedImage img;
     uint64_t gen = 0;
     {
@@ -638,7 +639,7 @@ void CocoonApp::pumpLockWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& re
     }
 }
 
-void CocoonApp::clearReturnCaptureTex() {
+void ChrysalisApp::clearReturnCaptureTex() {
     if (m_returnCapTex) {
         app().gpu().waitIdle();
         m_returnCapTex.reset();
@@ -646,8 +647,14 @@ void CocoonApp::clearReturnCaptureTex() {
     m_returnCapTimer = 0.f;
 }
 
-void CocoonApp::beginReturnFromGameCapture() {
+void ChrysalisApp::beginReturnFromGameCapture() {
     if (m_cfg.returnAnimStyle == 2) return;
+    // Skip the ~11 MiB Frame-0 1280x720 screenshot capture & GPU upload on tight
+    // Switch 1 Applet Pools (< 160 MiB heap) so returning from a game never OOMs.
+    if (chrysalisHeapSizeBytes && chrysalisHeapSizeBytes() > 0 &&
+        chrysalisHeapSizeBytes() < 160u * 1024u * 1024u) {
+        return;
+    }
     clearReturnCaptureTex();
     std::vector<uint8_t> rgba;
     int w = 0, h = 0;
@@ -663,7 +670,7 @@ void CocoonApp::beginReturnFromGameCapture() {
     }
 }
 
-void CocoonApp::pollCompanionEvents() {
+void ChrysalisApp::pollCompanionEvents() {
     auto events = m_companion.pollEvents();
     if (events.empty()) return;
 
@@ -766,7 +773,7 @@ void CocoonApp::pollCompanionEvents() {
     }
 }
 
-std::vector<const nxui::Texture*> CocoonApp::collectFolderPeekIcons(const LibraryEntry& folder) {
+std::vector<const nxui::Texture*> ChrysalisApp::collectFolderPeekIcons(const LibraryEntry& folder) {
     std::vector<const nxui::Texture*> out;
     if (!m_cfg.folderPeekIcons || folder.kind != EntryKind::Folder || folder.folderId.empty()) {
         return out;
@@ -824,7 +831,7 @@ std::vector<const nxui::Texture*> CocoonApp::collectFolderPeekIcons(const Librar
     return out;
 }
 
-void CocoonApp::rebuildVisibleList(bool preserveSelection, const std::string& explicitPrevKey) {
+void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string& explicitPrevKey) {
     m_lastArtKey.clear();
     m_neighborsSeeded = false;
     // Always invalidate Discord friend-playing pointer cache so raw LibraryEntry* pointers NEVER dangle!
@@ -981,12 +988,12 @@ void CocoonApp::rebuildVisibleList(bool preserveSelection, const std::string& ex
     m_cinemaTarget = static_cast<float>(m_selectedIndex);
 }
 
-void CocoonApp::showToast(const std::string& msg, float duration) {
+void ChrysalisApp::showToast(const std::string& msg, float duration) {
     m_toastMsg = msg;
     m_toastTimer = duration;
 }
 
-CocoonApp::NavDirs CocoonApp::pollNavDirs(float dt) {
+ChrysalisApp::NavDirs ChrysalisApp::pollNavDirs(float dt) {
     auto& in = app().input();
     NavDirs out{};
 
@@ -1030,7 +1037,7 @@ CocoonApp::NavDirs CocoonApp::pollNavDirs(float dt) {
     return out;
 }
 
-void CocoonApp::cycleVisualMode() {
+void ChrysalisApp::cycleVisualMode() {
     int next = (static_cast<int>(m_cfg.visualMode) + 1) % 3;
     m_cfg.visualMode = static_cast<VisualMode>(next);
     m_cfg.autoDayNightTheme = false;
@@ -1040,7 +1047,7 @@ void CocoonApp::cycleVisualMode() {
     showToast(names[next], 1.8f);
 }
 
-void CocoonApp::cycleThemePack(int delta) {
+void ChrysalisApp::cycleThemePack(int delta) {
     const auto& packs = m_theme.packs();
     if (packs.empty()) return;
     int cur = 0;
@@ -1057,7 +1064,7 @@ void CocoonApp::cycleThemePack(int delta) {
     m_cfg.save();
 }
 
-void CocoonApp::cycleSortMode() {
+void ChrysalisApp::cycleSortMode() {
     int next = (static_cast<int>(m_cfg.sortMode) + 1) % 5;
     m_cfg.sortMode = static_cast<SortMode>(next);
     m_cfg.save();
@@ -1073,7 +1080,7 @@ void CocoonApp::cycleSortMode() {
     m_audio.play(SoundId::Tab);
 }
 
-void CocoonApp::syncActiveCustomOrderFromVisible() {
+void ChrysalisApp::syncActiveCustomOrderFromVisible() {
     std::vector<std::string>* targetVec = nullptr;
     if (m_activeFolder.empty()) {
         targetVec = &m_cfg.customOrder;
@@ -1105,7 +1112,7 @@ void CocoonApp::syncActiveCustomOrderFromVisible() {
     *targetVec = std::move(merged);
 }
 
-bool CocoonApp::beginMoveSelectedIcon() {
+bool ChrysalisApp::beginMoveSelectedIcon() {
     if (!m_searchQuery.empty()) {
         showToast("Clear search (L3) to move icons", 2.0f);
         m_audio.play(SoundId::Back);
@@ -1169,7 +1176,7 @@ bool CocoonApp::beginMoveSelectedIcon() {
     return true;
 }
 
-void CocoonApp::moveSelectedIconTo(int targetIdx) {
+void ChrysalisApp::moveSelectedIconTo(int targetIdx) {
     if (!m_movingIcon || m_visible.empty()) return;
     const int count = static_cast<int>(m_visible.size());
     const int cur = std::clamp(m_selectedIndex, 0, count - 1);
@@ -1186,7 +1193,7 @@ void CocoonApp::moveSelectedIconTo(int targetIdx) {
     m_audio.play(SoundId::Move);
 }
 
-void CocoonApp::commitMoveIcon() {
+void ChrysalisApp::commitMoveIcon() {
     if (!m_movingIcon) return;
     syncActiveCustomOrderFromVisible();
     std::string movedName;
@@ -1210,7 +1217,7 @@ void CocoonApp::commitMoveIcon() {
     showToast(movedName.empty() ? "Icon order saved" : ("Placed " + movedName), 1.8f);
 }
 
-void CocoonApp::cancelMoveIcon(bool silent) {
+void ChrysalisApp::cancelMoveIcon(bool silent) {
     if (!m_movingIcon) return;
     m_cfg.sortMode = m_moveBackupSortMode;
     if (m_moveFolderId.empty()) {
@@ -1244,7 +1251,7 @@ void CocoonApp::cancelMoveIcon(bool silent) {
     }
 }
 
-void CocoonApp::updateAutoDayNightTheme() {
+void ChrysalisApp::updateAutoDayNightTheme() {
     if (!m_cfg.autoDayNightTheme) return;
     const int hr = m_sys.status().localHour;
     if (hr == m_lastAutoThemeHour) return;
@@ -1260,7 +1267,7 @@ void CocoonApp::updateAutoDayNightTheme() {
 // UNIFIED LAUNCH PIPELINE (FIXES C4 + QLAUNCH + MULTI-USER + TICO FULL-RAM)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid* forcedUid) {
+void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid* forcedUid) {
     // 1. 3DS Gift Wrap unwrap on first open
     if (m_cfg.giftWrapNewInstalls && entry.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(entry.key)) {
         m_cfg.markGiftSeen(entry.key);
@@ -1430,10 +1437,10 @@ void CocoonApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid*
 // DAEMON NOTIFICATIONS & SLEEP / WAKE LIFECYCLE (FIXES C6 + QLAUNCH EVENTS)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::closePicnicVideo() {
-    const bool wasOpen = m_picnicVideoOpen || m_videoPlayer.isOpen() || m_videoTexAt >= 0;
+void ChrysalisApp::closeSnapshotsVideo() {
+    const bool wasOpen = m_snapshotsVideoOpen || m_videoPlayer.isOpen() || m_videoTexAt >= 0;
     m_videoPlayer.close();
-    m_picnicVideoOpen = false;
+    m_snapshotsVideoOpen = false;
     if (wasOpen) {
         app().gpu().waitIdle(); // Ensure deko3d finishes reading in-flight video textures before freeing!
     }
@@ -1447,7 +1454,7 @@ void CocoonApp::closePicnicVideo() {
     }
 }
 
-void CocoonApp::enterSleepState() {
+void ChrysalisApp::enterSleepState() {
     if (m_sleeping) return;
     if (m_movingIcon) cancelMoveIcon(true);
     m_companion.stop();
@@ -1463,7 +1470,7 @@ void CocoonApp::enterSleepState() {
     m_oledDimAlpha = 0.f;
     m_sleeping = true;
     app().setSleeping(true);
-    closePicnicVideo();
+    closeSnapshotsVideo();
     clearReturnCaptureTex();
     if (m_ctrlRumbleTimer > 0.f || m_hapticTimer > 0.f) {
         m_ctrlRumbleTimer = 0.f;
@@ -1483,14 +1490,15 @@ void CocoonApp::enterSleepState() {
     m_cfg.save();
 }
 
-void CocoonApp::wakeFromSleepState() {
+void ChrysalisApp::wakeFromSleepState() {
     if (!m_sleeping) return;
     m_sleeping = false;
     m_idleSeconds = 0.f;
     m_oledDimAlpha = 0.f;
-    app().gpu().recreateSwapchain();
+    // Do NOT tear down/recreate the deko3d swapchain or poke VI layer size on wake
+    // (CardsNX pattern): destroying the live NWindow swapchain across sleep desyncs
+    // Horizon's binder queue and causes 2359-0001 (DkResult_Fail) in presentImage!
     app().setSleeping(false);
-    cocoon::display::applyScreenFit(-1);
     m_sys.forcePollNow();
     m_audio.resumeFromSleep();
     if (m_ytPausedForSleep) {
@@ -1511,7 +1519,7 @@ void CocoonApp::wakeFromSleepState() {
     app().requestRedraw();
 }
 
-void CocoonApp::processDaemonNotifications() {
+void ChrysalisApp::processDaemonNotifications() {
     if (!DaemonBridge::isQLaunchBuild()) return;
     auto notifs = m_daemon.pollNotifications();
     for (const auto& n : notifs) {
@@ -1535,11 +1543,11 @@ void CocoonApp::processDaemonNotifications() {
                     m_overlay != OverlayScreen::None || m_quickDrawerSlide > 0.05f ||
                     m_confirmOpen || m_kbdOpen || m_ctrlTestOpen || m_powerMenuOpen ||
                     m_accPickerOpen || m_artPickerOpen || m_heroCropOpen || m_folderPickerOpen ||
-                    m_picnicVideoOpen || m_playlistPickerOpen || m_socialQrModal || m_quickReplyOpen ||
+                    m_snapshotsVideoOpen || m_playlistPickerOpen || m_socialQrModal || m_quickReplyOpen ||
                     m_dockFocused || m_categoryBarFocused || m_categoryFilter != CategoryFilter::All ||
                     !m_activeFolder.empty() || !m_searchQuery.empty()) {
-                    closePicnicVideo();
-                    if (m_screen == ActiveScreen::Picnic) m_album.trimTextures();
+                    closeSnapshotsVideo();
+                    if (m_screen == ActiveScreen::Snapshots) m_album.trimTextures();
                     m_companion.stop();
                     m_overlay = OverlayScreen::None;
                     m_quickDrawerSlide = 0.f;
@@ -1637,7 +1645,7 @@ void CocoonApp::processDaemonNotifications() {
                 m_lockUnlockTaps = 0;
                 break;
             case M::OperationModeChanged:
-                cocoon::display::applyScreenFit(static_cast<int>(n.payload));
+                chrysalis::display::applyScreenFit(static_cast<int>(n.payload));
                 break;
             case M::OperationFailed:
                 showToast("Horizon operation failed (error 0x" +
@@ -1649,7 +1657,7 @@ void CocoonApp::processDaemonNotifications() {
     }
 }
 
-void CocoonApp::refreshDetailsRaCache(const LibraryEntry* sel) {
+void ChrysalisApp::refreshDetailsRaCache(const LibraryEntry* sel) {
     const uint64_t rev = m_ra.revision();
     const std::string key = sel ? sel->key : std::string{};
     if (m_detailsGlobalRa) {
@@ -1676,7 +1684,7 @@ void CocoonApp::refreshDetailsRaCache(const LibraryEntry* sel) {
     }
 }
 
-void CocoonApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
+void ChrysalisApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
     m_albumScanStarted = true;
     m_album.startScan(); // Always pick up newly captured screenshots/clips in the background!
     if (!m_cfg.raUsername.empty() && !m_cfg.raApiKey.empty() &&
@@ -1715,23 +1723,23 @@ void CocoonApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
     triggerHapticTick(0.06f, 12);
 }
 
-void CocoonApp::openPicnic(int startIndex, bool fullscreen) {
+void ChrysalisApp::openSnapshots(int startIndex, bool fullscreen) {
     // Always trigger a fresh non-blocking Album scan on open so newly taken screenshots/videos appear!
     m_albumScanStarted = true;
     m_album.startScan();
     const int n = m_album.totalCount();
-    m_picnicReturnToDetails = (m_screen == ActiveScreen::GameDetails && startIndex >= 0);
+    m_snapshotsReturnToDetails = (m_screen == ActiveScreen::GameDetails && startIndex >= 0);
     if (startIndex >= 0 && startIndex < n) {
-        m_picnicIndex = startIndex;
+        m_snapshotsIndex = startIndex;
     } else {
-        m_picnicIndex = std::clamp(m_picnicIndex, 0, std::max(0, n - 1));
+        m_snapshotsIndex = std::clamp(m_snapshotsIndex, 0, std::max(0, n - 1));
     }
-    m_picnicFullscreen = fullscreen;
-    m_screen = ActiveScreen::Picnic;
+    m_snapshotsFullscreen = fullscreen;
+    m_screen = ActiveScreen::Snapshots;
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::activateDockItem(int idx) {
+void ChrysalisApp::activateDockItem(int idx) {
     m_audio.play(SoundId::Select);
     triggerHapticTick(0.07f, 14);
     switch (idx) {
@@ -1750,7 +1758,7 @@ void CocoonApp::activateDockItem(int idx) {
             cycleHomeLayout(1);
             break;
         case 2:
-            openPicnic();
+            openSnapshots();
             break;
         case 3: {
             AccountUid uid = m_sys.activeAccountUid();
@@ -1966,7 +1974,7 @@ void CocoonApp::activateDockItem(int idx) {
     }
 }
 
-void CocoonApp::onUpdate(float dt) {
+void ChrysalisApp::onUpdate(float dt) {
     dt = std::clamp(dt, 0.001f, 0.05f);
     m_lastDt = dt;
 
@@ -1978,7 +1986,7 @@ void CocoonApp::onUpdate(float dt) {
 
     // Always process daemon notifications first — even while sleeping so WakeUp wakes us!
     processDaemonNotifications();
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
     // Honor daemon-initiated AppletMessage_ExitRequest (e.g., Close Software / shutdown handoff!)
     {
         u32 amMsg = 0;
@@ -2007,14 +2015,14 @@ void CocoonApp::onUpdate(float dt) {
 
     // Track user idle time for gentle OLED protection dimming (NEVER dims during video playback!)
     const bool hasInputNow = app().input().hasUserActivity();
-    if (hasInputNow || m_picnicVideoOpen || m_lockScreenOpen) {
+    if (hasInputNow || m_snapshotsVideoOpen || m_lockScreenOpen) {
         if (m_oledDimAlpha > 0.01f) app().requestRedraw();
         m_idleSeconds = 0.f;
     } else {
         m_idleSeconds += dt;
     }
     const bool shouldOledDim = m_cfg.oledIdleDim && m_idleSeconds > 90.f &&
-                               !m_picnicVideoOpen && !m_lockScreenOpen &&
+                               !m_snapshotsVideoOpen && !m_lockScreenOpen &&
                                m_screen == ActiveScreen::Home &&
                                m_overlay == OverlayScreen::None &&
                                !m_settingsOpen && !m_socialOpen && !m_musicOpen;
@@ -2095,7 +2103,7 @@ void CocoonApp::onUpdate(float dt) {
         m_audio.startAsync();
     }
     m_ytMusic.update();
-    m_audio.setExternalMusicActive(m_ytMusic.isActive() || m_picnicVideoOpen);
+    m_audio.setExternalMusicActive(m_ytMusic.isActive() || m_snapshotsVideoOpen);
     m_audio.update();
 
     // Play Boot / Wake Chime once audout finishes async initialization & Lock Screen is dismissed
@@ -2241,10 +2249,10 @@ void CocoonApp::onUpdate(float dt) {
         m_albumScanStarted = true;
         m_album.startScan();
     }
-    m_album.pumpUploads(gpu, ren, (m_screen == ActiveScreen::Picnic) ? 4 : 2);
+    m_album.pumpUploads(gpu, ren, (m_screen == ActiveScreen::Snapshots) ? 4 : 2);
 
     // CardsNX 3-texture deko3d ring buffer + in-place uploadTexture() (zero flicker / zero VRAM thrashing!)
-    if (m_picnicVideoOpen && m_videoPlayer.isOpen()) {
+    if (m_snapshotsVideoOpen && m_videoPlayer.isOpen()) {
         int vw = 0, vh = 0;
         if (m_videoPlayer.takeFrame(m_videoFrameBuf, vw, vh) && vw > 0 && vh > 0) {
             m_videoTexAt = (m_videoTexAt + 1) % 3;
@@ -2262,7 +2270,7 @@ void CocoonApp::onUpdate(float dt) {
         }
         if (m_videoPlayer.hasFailed()) {
             const std::string err = m_videoPlayer.lastError();
-            closePicnicVideo();
+            closeSnapshotsVideo();
             showToast(err.empty() ? "Unable to play video clip" : err, 2.8f);
         }
     }
@@ -2339,7 +2347,7 @@ void CocoonApp::onUpdate(float dt) {
         !m_powerMenuOpen && !m_accPickerOpen && !m_artPickerOpen && !m_heroCropOpen &&
         !m_folderPickerOpen && m_overlay == OverlayScreen::None &&
         !m_musicOpen && !m_settingsOpen && !m_socialOpen &&
-        !m_picnicVideoOpen && m_screen == ActiveScreen::Home;
+        !m_snapshotsVideoOpen && m_screen == ActiveScreen::Home;
     if (!homeInteractive) {
         m_holdAActive = false;
         m_holdATimer = 0.f;
@@ -2384,14 +2392,14 @@ void CocoonApp::onUpdate(float dt) {
         handleSettingsInput(nav, dt);
     } else if (m_socialOpen) {
         handleSocialInput(nav, dt);
-    } else if (m_picnicVideoOpen) {
-        handlePicnicVideoInput(dt);
+    } else if (m_snapshotsVideoOpen) {
+        handleSnapshotsVideoInput(dt);
     } else if (m_screen == ActiveScreen::Home) {
         handleHomeInput(nav, dt);
     } else if (m_screen == ActiveScreen::GameDetails) {
         handleDetailsInput(nav, dt);
-    } else if (m_screen == ActiveScreen::Picnic) {
-        handlePicnicInput(nav, dt);
+    } else if (m_screen == ActiveScreen::Snapshots) {
+        handleSnapshotsInput(nav, dt);
     }
 
     // Spring-physics tile pop (underdamped: zeta=0.72, omega=22) whenever focused index changes!
@@ -2477,7 +2485,12 @@ void CocoonApp::onUpdate(float dt) {
         m_wasLibReady = libReadyNow;
         m_wasLibScanning = libScanningBefore || m_lib.scanning();
 
+        const bool deferAutoCacheForLowRamGame =
+            m_daemon.hasSuspendedApp() &&
+            chrysalisHeapSizeBytes && chrysalisHeapSizeBytes() > 0 &&
+            chrysalisHeapSizeBytes() < 192u * 1024u * 1024u;
         if (libReadyNow && !m_autoArtCacheTriggered && !m_safeModeRecovery &&
+            !deferAutoCacheForLowRamGame &&
             (!m_cfg.sgdbApiKey.empty() || m_cfg.zeroKeyArtFallback || m_cfg.autoFetchSgdb)) {
             m_autoArtCacheTriggered = true;
             auto targets = m_lib.allArtTargets();
@@ -2621,7 +2634,7 @@ void CocoonApp::onUpdate(float dt) {
     }
 }
 
-void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
     auto& in = app().input();
     const int gridCols = activeGridCols(m_cfg);
     const bool showCatBar = m_cfg.showCategoryPills && m_activeFolder.empty() &&
@@ -2976,7 +2989,7 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
         openSocialDrawer(m_discordAlertTimer > 0.f);
         return;
     }
-    // [ZL] / [ZR] -> Fast Page-Skip (5 tiles / 1 page) OR legacy Theme / Picnic when zlZrPageSkip is false
+    // [ZL] / [ZR] -> Fast Page-Skip (5 tiles / 1 page) OR legacy Theme / Snapshots when zlZrPageSkip is false
     if (in.isDown(nxui::Button::ZL)) {
         resetHoldState();
         if (m_cfg.zlZrPageSkip && !m_dockFocused && !m_visible.empty()) {
@@ -3009,7 +3022,7 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
                 triggerHapticTick(0.06f, 12);
             }
         } else if (!m_cfg.zlZrPageSkip) {
-            openPicnic();
+            openSnapshots();
         }
         return;
     }
@@ -3092,13 +3105,13 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
             else openQuickDrawer();
             return;
         }
-        // Per-Game Screenshot Quick-Badge tap -> jumps straight to Picnic at that game's newest shot!
+        // Per-Game Screenshot Quick-Badge tap -> jumps straight to Snapshots at that game's newest shot!
         if (m_heroShotsPillRect.width > 10.f && m_heroShotsPillRect.expanded(4.f).contains(tx, ty)) {
             if (const LibraryEntry* sel = selectedEntry(); sel && sel->titleId != 0) {
                 auto shots = m_album.shotIndicesForTitle(sel->titleId);
                 if (!shots.empty()) {
                     resetHoldState();
-                    openPicnic(shots[0], false);
+                    openSnapshots(shots[0], false);
                     return;
                 }
             }
@@ -3475,7 +3488,7 @@ void CocoonApp::handleHomeInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::handleDetailsInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleDetailsInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -3524,7 +3537,7 @@ void CocoonApp::handleDetailsInput(const NavDirs& nav, float dt) {
             auto gameShots = m_album.shotIndicesForTitle(sel->titleId);
             for (int i = 0; i < 4 && i < static_cast<int>(gameShots.size()); ++i) {
                 if (m_infoShotRects[i].contains(tx, ty)) {
-                    openPicnic(gameShots[i], true);
+                    openSnapshots(gameShots[i], true);
                     return;
                 }
             }
@@ -3540,7 +3553,7 @@ void CocoonApp::handleDetailsInput(const NavDirs& nav, float dt) {
             if (nav.left && m_infoShotIdx > 0) { --m_infoShotIdx; m_audio.play(SoundId::Move); }
             else if (nav.right && m_infoShotIdx + 1 < maxShots) { ++m_infoShotIdx; m_audio.play(SoundId::Move); }
             if (in.isDown(nxui::Button::ZR)) {
-                openPicnic(gameShots[m_infoShotIdx], true);
+                openSnapshots(gameShots[m_infoShotIdx], true);
                 return;
             }
         }
@@ -3608,20 +3621,20 @@ void CocoonApp::handleDetailsInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleSnapshotsInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
     const int count = m_album.totalCount();
-    if (count > 0) m_picnicIndex = std::clamp(m_picnicIndex, 0, count - 1);
+    if (count > 0) m_snapshotsIndex = std::clamp(m_snapshotsIndex, 0, count - 1);
 
     if (in.isDown(nxui::Button::B)) {
-        if (m_picnicFullscreen && !m_picnicReturnToDetails) {
-            m_picnicFullscreen = false;
+        if (m_snapshotsFullscreen && !m_snapshotsReturnToDetails) {
+            m_snapshotsFullscreen = false;
         } else {
             m_album.trimTextures();
-            m_screen = m_picnicReturnToDetails ? ActiveScreen::GameDetails : ActiveScreen::Home;
-            m_picnicReturnToDetails = false;
-            m_picnicFullscreen = false;
+            m_screen = m_snapshotsReturnToDetails ? ActiveScreen::GameDetails : ActiveScreen::Home;
+            m_snapshotsReturnToDetails = false;
+            m_snapshotsFullscreen = false;
         }
         m_audio.play(SoundId::Back);
         return;
@@ -3629,11 +3642,11 @@ void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
 
     auto openCurrentCapture = [&]() {
         AlbumShot cur{};
-        if (!m_album.getShot(m_picnicIndex, cur)) return;
+        if (!m_album.getShot(m_snapshotsIndex, cur)) return;
         if (cur.isVideo) {
             m_audioStartTriggered = true;
             m_audio.ensureReadyNow();
-            closePicnicVideo();
+            closeSnapshotsVideo();
             const auto ytNow = m_ytMusic.nowPlayingSummary();
             if (ytNow.playing && !ytNow.paused) {
                 m_ytMusic.setPaused(true);
@@ -3646,13 +3659,13 @@ void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
             }
 #endif
             if (!opened) {
-                std::string vp = m_album.resolveVideoPath(m_picnicIndex);
+                std::string vp = m_album.resolveVideoPath(m_snapshotsIndex);
                 if (!vp.empty()) opened = m_videoPlayer.open(vp);
             }
             if (opened) {
                 const LibraryEntry* ge = m_lib.findByTitleId(cur.titleId);
-                m_picnicVideoTitle = ge ? LibraryManager::displayTitle(*ge, m_cfg) : "Switch Video Clip";
-                m_picnicVideoOpen = true;
+                m_snapshotsVideoTitle = ge ? LibraryManager::displayTitle(*ge, m_cfg) : "Switch Video Clip";
+                m_snapshotsVideoOpen = true;
                 m_audio.play(SoundId::OpenModal);
             } else {
                 if (m_videoPausedYtMusic) {
@@ -3664,22 +3677,22 @@ void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
                 m_audio.play(SoundId::Back);
             }
         } else {
-            m_picnicFullscreen = !m_picnicFullscreen;
+            m_snapshotsFullscreen = !m_snapshotsFullscreen;
             m_audio.play(SoundId::Select);
         }
     };
 
     if (count > 0) {
         if (nav.left || in.isDown(nxui::Button::L)) {
-            m_picnicIndex = (m_picnicIndex - 1 + count) % count;
+            m_snapshotsIndex = (m_snapshotsIndex - 1 + count) % count;
             m_audio.play(SoundId::Move);
         } else if (nav.right || in.isDown(nxui::Button::R)) {
-            m_picnicIndex = (m_picnicIndex + 1) % count;
+            m_snapshotsIndex = (m_snapshotsIndex + 1) % count;
             m_audio.play(SoundId::Move);
         } else if (in.isDown(nxui::Button::A)) {
             openCurrentCapture();
         } else if (in.isDown(nxui::Button::X)) {
-            int delIdx = m_picnicIndex;
+            int delIdx = m_snapshotsIndex;
             AlbumShot cur{};
             m_album.getShot(delIdx, cur);
             openConfirmModal(
@@ -3690,8 +3703,8 @@ void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
                     std::string err = m_album.deleteShot(delIdx);
                     if (err.empty()) {
                         int rem = m_album.totalCount();
-                        m_picnicIndex = std::clamp(m_picnicIndex, 0, std::max(0, rem - 1));
-                        if (rem == 0) m_picnicFullscreen = false;
+                        m_snapshotsIndex = std::clamp(m_snapshotsIndex, 0, std::max(0, rem - 1));
+                        if (rem == 0) m_snapshotsFullscreen = false;
                         showToast("Capture deleted", 1.8f);
                     } else {
                         showToast(err, 2.6f);
@@ -3702,27 +3715,27 @@ void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
 
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
-        if (m_picnicFullscreen) {
+        if (m_snapshotsFullscreen) {
             // M6 Fix: tapping top-left exits fullscreen cleanly instead of going Home
             if (tx < 180.f && ty < 90.f) {
-                m_picnicFullscreen = false;
+                m_snapshotsFullscreen = false;
                 m_audio.play(SoundId::Back);
                 return;
             }
         } else if (tx < 220.f && ty < 78.f) {
-            // #234 P1 Fix: trim fullscreen Picnic textures on touch-Back too (prevents VRAM leak!)
+            // #234 P1 Fix: trim fullscreen Snapshots textures on touch-Back too (prevents VRAM leak!)
             m_album.trimTextures();
-            m_screen = m_picnicReturnToDetails ? ActiveScreen::GameDetails : ActiveScreen::Home;
-            m_picnicReturnToDetails = false;
+            m_screen = m_snapshotsReturnToDetails ? ActiveScreen::GameDetails : ActiveScreen::Home;
+            m_snapshotsReturnToDetails = false;
             m_audio.play(SoundId::Back);
             return;
         }
         if (count > 0) {
             if (tx > 860.f) {
-                m_picnicIndex = (m_picnicIndex + 1) % count;
+                m_snapshotsIndex = (m_snapshotsIndex + 1) % count;
                 m_audio.play(SoundId::Move);
             } else if (tx < 320.f) {
-                m_picnicIndex = (m_picnicIndex - 1 + count) % count;
+                m_snapshotsIndex = (m_snapshotsIndex - 1 + count) % count;
                 m_audio.play(SoundId::Move);
             } else {
                 openCurrentCapture();
@@ -3731,11 +3744,11 @@ void CocoonApp::handlePicnicInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::handlePicnicVideoInput(float dt) {
+void ChrysalisApp::handleSnapshotsVideoInput(float dt) {
     (void)dt;
     auto& in = app().input();
     if (in.isDown(nxui::Button::B)) {
-        closePicnicVideo();
+        closeSnapshotsVideo();
         m_audio.play(SoundId::Back);
         return;
     }
@@ -3756,7 +3769,7 @@ void CocoonApp::handlePicnicVideoInput(float dt) {
     }
 }
 
-void CocoonApp::renderPicnicVideoOverlay(nxui::Renderer& ren) {
+void ChrysalisApp::renderSnapshotsVideoOverlay(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color::black());
 
@@ -3764,7 +3777,7 @@ void CocoonApp::renderPicnicVideoOverlay(nxui::Renderer& ren) {
         ? m_videoTex[m_videoTexAt].get() : nullptr;
     if (vt) {
         draw::drawTextureContain(ren, vt, {0.f, 0.f, kScreenW, kScreenH}, false);
-    } else if (const auto* thumb = m_album.getTexture(m_picnicIndex, false)) {
+    } else if (const auto* thumb = m_album.getTexture(m_snapshotsIndex, false)) {
         draw::drawTextureContain(ren, thumb, {0.f, 0.f, kScreenW, kScreenH}, false);
     } else {
         std::string ld = "Loading video...";
@@ -3781,7 +3794,7 @@ void CocoonApp::renderPicnicVideoOverlay(nxui::Renderer& ren) {
                                 midPill.center(), nxui::Color::white(), 42.f);
     }
 
-    // Floating Cocoon playback HUD pill
+    // Floating Chrysalis playback HUD pill
     const nxui::Rect bar{120.f, kScreenH - 96.f, kScreenW - 240.f, 68.f};
     ren.drawRoundedRect(bar, nxui::Color(0x121620DCu), 24.f);
     ren.drawRoundedRectOutline(bar, pal.accentMint.withAlpha(0.55f), 24.f, 1.4f);
@@ -3790,7 +3803,7 @@ void CocoonApp::renderPicnicVideoOverlay(nxui::Renderer& ren) {
                             m_videoPlayer.isPaused() ? draw::icon::kPlay : draw::icon::kPause,
                             {bar.x + 34.f, bar.center().y}, pal.accentMint, 26.f);
 
-    ren.drawText(draw::ellipsize(m_picnicVideoTitle, m_fonts.body, 420.f),
+    ren.drawText(draw::ellipsize(m_snapshotsVideoTitle, m_fonts.body, 420.f),
                  {bar.x + 62.f, bar.y + 10.f}, &m_fonts.body, nxui::Color::white());
 
     const float pos = m_videoPlayer.positionSec();
@@ -3812,7 +3825,7 @@ void CocoonApp::renderPicnicVideoOverlay(nxui::Renderer& ren) {
 // RENDERING
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::drawHeroLayer(nxui::Renderer& ren, const nxui::Rect& area,
+void ChrysalisApp::drawHeroLayer(nxui::Renderer& ren, const nxui::Rect& area,
                               const LibraryEntry* ent, float radius) {
     const auto& pal = m_theme.palette();
 
@@ -3839,7 +3852,7 @@ void CocoonApp::drawHeroLayer(nxui::Renderer& ren, const nxui::Rect& area,
         if (const auto* wall = m_theme.wallpaper()) {
             draw::drawTextureCoverRounded(ren, wall, area, radius);
         } else {
-            draw::drawCocoonPatternBg(ren, pal, m_time);
+            draw::drawChrysalisPatternBg(ren, pal, m_time);
         }
         if (ent && ent->kind == EntryKind::Folder) {
             ren.drawGradientRect(area, ent->folderColorTop.withAlpha(0.85f),
@@ -3869,7 +3882,7 @@ void CocoonApp::drawHeroLayer(nxui::Renderer& ren, const nxui::Rect& area,
     }
 }
 
-void CocoonApp::onRender(nxui::Renderer& ren) {
+void ChrysalisApp::onRender(nxui::Renderer& ren) {
     m_nowPlayingPillRect = {};
     m_heroShotsPillRect  = {};
     m_heroMoveBtnRect    = {};
@@ -3894,13 +3907,13 @@ void CocoonApp::onRender(nxui::Renderer& ren) {
         case ActiveScreen::GameDetails:
             renderGameDetails(ren);
             break;
-        case ActiveScreen::Picnic:
-            renderPicnic(ren);
+        case ActiveScreen::Snapshots:
+            renderSnapshots(ren);
             break;
     }
 
-    if (m_picnicVideoOpen) {
-        renderPicnicVideoOverlay(ren);
+    if (m_snapshotsVideoOpen) {
+        renderSnapshotsVideoOverlay(ren);
     } else {
         renderFloatingStatusPills(ren);
         if (m_screen == ActiveScreen::Home && !m_lockScreenOpen) {
@@ -3916,7 +3929,7 @@ void CocoonApp::onRender(nxui::Renderer& ren) {
     if (m_returnCapTex && m_returnCapTimer > 0.f && !m_lockScreenOpen) {
         renderReturnCaptureOverlay(ren);
     }
-    if (m_oledDimAlpha > 0.004f && !m_picnicVideoOpen && !m_lockScreenOpen) {
+    if (m_oledDimAlpha > 0.004f && !m_snapshotsVideoOpen && !m_lockScreenOpen) {
         renderOledIdleDimOverlay(ren);
     }
 
@@ -3979,7 +3992,7 @@ void CocoonApp::onRender(nxui::Renderer& ren) {
     }
 }
 
-void CocoonApp::renderCategoryPillsBar(nxui::Renderer& ren, float y, int glassTarget) {
+void ChrysalisApp::renderCategoryPillsBar(nxui::Renderer& ren, float y, int glassTarget) {
     if (!m_cfg.showCategoryPills || !m_activeFolder.empty() || !m_searchQuery.empty() || m_movingIcon) {
         return;
     }
@@ -4031,7 +4044,7 @@ void CocoonApp::renderCategoryPillsBar(nxui::Renderer& ren, float y, int glassTa
     }
 }
 
-void CocoonApp::renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget) {
+void ChrysalisApp::renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget) {
     if (!m_cfg.showNowPlayingPill || m_musicOpen || m_overlay != OverlayScreen::None ||
         m_settingsOpen || m_socialOpen || m_lockScreenOpen || m_movingIcon) {
         return;
@@ -4085,7 +4098,7 @@ void CocoonApp::renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget) {
     }
 }
 
-void CocoonApp::renderGreetingPill(nxui::Renderer& ren, int glassTarget) {
+void ChrysalisApp::renderGreetingPill(nxui::Renderer& ren, int glassTarget) {
     if (!m_cfg.showGreetingBanner || m_greetingTimer <= 0.f || m_greetingText.empty() ||
         m_toastTimer > 0.f || m_movingIcon || m_overlay != OverlayScreen::None || m_settingsOpen ||
         m_socialOpen || m_musicOpen || m_lockScreenOpen) {
@@ -4121,7 +4134,7 @@ void CocoonApp::renderGreetingPill(nxui::Renderer& ren, int glassTarget) {
                  &m_fonts.small, pal.textPrimary.withAlpha(alpha));
 }
 
-void CocoonApp::renderAlphaScrubber(nxui::Renderer& ren, float topY, float botY, int glassTarget) {
+void ChrysalisApp::renderAlphaScrubber(nxui::Renderer& ren, float topY, float botY, int glassTarget) {
     if (m_cfg.sortMode != SortMode::Alphabetical || m_visible.size() <= 24 || m_movingIcon) {
         return;
     }
@@ -4171,7 +4184,7 @@ void CocoonApp::renderAlphaScrubber(nxui::Renderer& ren, float topY, float botY,
     }
 }
 
-void CocoonApp::renderReturnCaptureOverlay(nxui::Renderer& ren) {
+void ChrysalisApp::renderReturnCaptureOverlay(nxui::Renderer& ren) {
     if (!m_returnCapTex || !m_returnCapTex->valid() || m_returnCapDuration <= 0.001f) return;
     const float p = std::clamp(1.f - (m_returnCapTimer / m_returnCapDuration), 0.f, 1.f);
     const float ease = 1.f - (1.f - p) * (1.f - p) * (1.f - p);
@@ -4206,12 +4219,12 @@ void CocoonApp::renderReturnCaptureOverlay(nxui::Renderer& ren) {
     }
 }
 
-void CocoonApp::renderOledIdleDimOverlay(nxui::Renderer& ren) {
+void ChrysalisApp::renderOledIdleDimOverlay(nxui::Renderer& ren) {
     if (m_oledDimAlpha <= 0.004f) return;
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, m_oledDimAlpha));
 }
 
-void CocoonApp::renderMoveBanner(nxui::Renderer& ren, int glassTarget) {
+void ChrysalisApp::renderMoveBanner(nxui::Renderer& ren, int glassTarget) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
     const std::string title = sel ? LibraryManager::displayTitle(*sel, m_cfg) : "Icon";
@@ -4246,7 +4259,7 @@ void CocoonApp::renderMoveBanner(nxui::Renderer& ren, int glassTarget) {
                  &m_fonts.micro, pal.textSecondary);
 }
 
-void CocoonApp::renderMoveDockHints(nxui::Renderer& ren) {
+void ChrysalisApp::renderMoveDockHints(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const float pillY = m_dockLayout.pillRect.center().y - 14.f;
     float w1 = 0.f, w2 = 0.f;
@@ -4259,7 +4272,7 @@ void CocoonApp::renderMoveDockHints(nxui::Renderer& ren) {
     draw::drawButtonHintPill(ren, m_fonts.small, pal, rx + rw1 + 8.f, pillY, "B", "Cancel");
 }
 
-void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
+void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
     m_heroMoveBtnRect   = {};
@@ -4372,11 +4385,11 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
                     : ("v" + sel->version);
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeSessions,
                                          draw::icon::kHistory, sessStr, m_fonts) + 10.f;
-                // Per-game screenshot quick-badge (tapping jumps straight into Picnic!)
+                // Per-game screenshot quick-badge (tapping jumps straight into Snapshots!)
                 const int shotCnt = m_album.shotCountForTitle(sel->titleId);
                 if (shotCnt > 0 && px < 860.f) {
                     const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
-                                                        draw::icon::kPicnic, std::to_string(shotCnt), m_fonts);
+                                                        draw::icon::kSnapshots, std::to_string(shotCnt), m_fonts);
                     m_heroShotsPillRect = {px, py, sw, ph};
                     px += sw + 10.f;
                 }
@@ -4489,11 +4502,11 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
         const auto& e = *m_visible[i];
         if (e.kind == EntryKind::Folder) {
             auto peek = collectFolderPeekIcons(e);
-            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+            draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
         } else {
             const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
@@ -4533,11 +4546,11 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
 
         if (e.kind == EntryKind::Folder) {
             auto peek = collectFolderPeekIcons(e);
-            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+            draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
         } else {
             const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
@@ -4559,11 +4572,11 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
         draw::drawShadow(ren, {r.x, r.y + 10.f, r.width, r.height}, rad, 0.36f);
         if (e.kind == EntryKind::Folder) {
             auto peek = collectFolderPeekIcons(e);
-            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+            draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
         } else {
             const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
@@ -4600,7 +4613,7 @@ void CocoonApp::renderHeroShelfHome(nxui::Renderer& ren) {
     }
 }
 
-void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
+void ChrysalisApp::renderFullGridHome(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
     m_moveDoneRect   = {};
@@ -4619,7 +4632,7 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
         ren.drawRect({0.f, 0.f, kScreenW, kScreenH},
                      pal.isDark ? nxui::Color(0x14171CB8u) : nxui::Color(0xEEF0F4CCu));
     } else {
-        draw::drawCocoonPatternBg(ren, pal, m_time);
+        draw::drawChrysalisPatternBg(ren, pal, m_time);
     }
 
     const nxui::Texture* dcAv = (m_cachedDcOnline && !m_cachedDcAvatarUrl.empty())
@@ -4707,7 +4720,7 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
         }
     }
 
-    // iiSU / Cocoon Frosted Rounded Grid Tray
+    // iiSU / Chrysalis Frosted Rounded Grid Tray
     const float trayTop = 106.f;
     const float trayBot = 636.f;
     const nxui::Rect tray{24.f, trayTop, kScreenW - 48.f, trayBot - trayTop};
@@ -4772,11 +4785,11 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
         const auto& e = *m_visible[i];
         if (e.kind == EntryKind::Folder) {
             auto peek = collectFolderPeekIcons(e);
-            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+            draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
         } else {
             const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
@@ -4815,11 +4828,11 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
 
         if (e.kind == EntryKind::Folder) {
             auto peek = collectFolderPeekIcons(e);
-            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+            draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
         } else {
             const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
@@ -4850,11 +4863,11 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
         draw::drawShadow(ren, {r.x, r.y + 10.f, r.width, r.height}, rad, 0.36f);
         if (e.kind == EntryKind::Folder) {
             auto peek = collectFolderPeekIcons(e);
-            draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+            draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
         } else {
             const bool isPlaying = isEntrySuspended(e);
             const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-            draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
@@ -4871,7 +4884,7 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
     draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
                          m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
 
-    // Pill-wrapped bottom button hints (iiSU / Cocoon frosted mini-pills!)
+    // Pill-wrapped bottom button hints (iiSU / Chrysalis frosted mini-pills!)
     if (m_movingIcon) {
         renderMoveDockHints(ren);
     } else {
@@ -4898,7 +4911,7 @@ void CocoonApp::renderFullGridHome(nxui::Renderer& ren) {
 // LAYOUT 2: CINEMA COVER FLOW (600x900 VERTICAL PORTRAIT COVER SHOWCASE)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::renderCinemaCoversHome(nxui::Renderer& ren) {
+void ChrysalisApp::renderCinemaCoversHome(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
     m_moveDoneRect   = {};
@@ -4999,7 +5012,7 @@ void CocoonApp::renderCinemaCoversHome(nxui::Renderer& ren) {
                 const float sq = std::min(r.width, r.height * 0.72f);
                 const nxui::Rect fr{r.center().x - sq * 0.5f, r.center().y - sq * 0.5f, sq, sq};
                 auto peek = collectFolderPeekIcons(e);
-                draw::drawCocoonFolder(ren, fr, e, isCenter, m_time, pal, m_fonts, glassTarget, peek);
+                draw::drawChrysalisFolder(ren, fr, e, isCenter, m_time, pal, m_fonts, glassTarget, peek);
             } else {
                 const nxui::Texture* coverTex = m_sgdb.getCoverTexture(e.key);
                 const nxui::Texture* iconTex = (e.iconTex && e.iconTex->valid()) ? e.iconTex.get() : nullptr;
@@ -5068,7 +5081,7 @@ void CocoonApp::renderCinemaCoversHome(nxui::Renderer& ren) {
                 const int shotCnt = m_album.shotCountForTitle(sel->titleId);
                 if (shotCnt > 0) {
                     const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
-                                                        draw::icon::kPicnic, std::to_string(shotCnt), m_fonts);
+                                                        draw::icon::kSnapshots, std::to_string(shotCnt), m_fonts);
                     m_heroShotsPillRect = {px, py, sw, ph};
                     px += sw + 8.f;
                 }
@@ -5101,7 +5114,7 @@ void CocoonApp::renderCinemaCoversHome(nxui::Renderer& ren) {
 // LAYOUT 3: PLAYSTATION (TOP) — FULL-BLEED HERO + TOP-LEFT PS5/PS4/PSP RIBBON
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
+void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
     m_heroMoveBtnRect   = {};
@@ -5250,11 +5263,11 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
             draw::drawShadow(ren, {r.x, r.y + 3.f, r.width, r.height}, 15.f, 0.28f);
             if (e.kind == EntryKind::Folder) {
                 auto peek = collectFolderPeekIcons(e);
-                draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+                draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
             } else {
                 const bool isPlaying = isEntrySuspended(e);
                 const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-                draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+                draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                          m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
                 // Subtle 0.92f subdued contrast on unfocused game tiles so the 114x114 active card pops cleanly
@@ -5305,11 +5318,11 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
 
             if (e.kind == EntryKind::Folder) {
                 auto peek = collectFolderPeekIcons(e);
-                draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+                draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
             } else {
                 const bool isPlaying = isEntrySuspended(e);
                 const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-                draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+                draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                          m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
             }
@@ -5338,11 +5351,11 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
             draw::drawShadow(ren, {r.x - 2.f, r.y + 10.f, r.width + 4.f, r.height + 2.f}, rad + 2.f, 0.48f);
             if (e.kind == EntryKind::Folder) {
                 auto peek = collectFolderPeekIcons(e);
-                draw::drawCocoonFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
+                draw::drawChrysalisFolder(ren, r, e, false, m_time, pal, m_fonts, glassTarget, peek);
             } else {
                 const bool isPlaying = isEntrySuspended(e);
                 const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
-                draw::drawCocoonGameTile(ren, r, e, false, m_time, pal, m_fonts,
+                draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                          m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
             }
@@ -5465,7 +5478,7 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
                 const int shotCnt = m_album.shotCountForTitle(sel->titleId);
                 if (shotCnt > 0 && px + 76.f < rightGuardX) {
                     const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
-                                                        draw::icon::kPicnic, std::to_string(shotCnt), m_fonts);
+                                                        draw::icon::kSnapshots, std::to_string(shotCnt), m_fonts);
                     m_heroShotsPillRect = {px, py, sw, ph};
                     px += sw + 10.f;
                 }
@@ -5533,7 +5546,7 @@ void CocoonApp::renderDeckStageHome(nxui::Renderer& ren) {
 // 4-TAB GAME DETAILS (INFO / ACHIEVEMENTS / ACTIVITY LOG / MANAGE)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::renderGameDetails(nxui::Renderer& ren) {
+void ChrysalisApp::renderGameDetails(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
 
@@ -5563,9 +5576,9 @@ void CocoonApp::renderGameDetails(nxui::Renderer& ren) {
         const float ic = 200.f;
         const nxui::Rect ir{leftZone.center().x - ic * 0.5f, leftZone.center().y - ic * 0.65f, ic, ic};
         if (sel->kind == EntryKind::Folder) {
-            draw::drawCocoonFolder(ren, ir, *sel, false, m_time, pal, m_fonts, 0);
+            draw::drawChrysalisFolder(ren, ir, *sel, false, m_time, pal, m_fonts, 0);
         } else {
-            draw::drawCocoonGameTile(ren, ir, *sel, false, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, ir, *sel, false, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(sel->titleId), 0);
         }
         auto lines = draw::wrapLines(LibraryManager::displayTitle(*sel, m_cfg), m_fonts.heading, leftZone.width - 16.f, 2);
@@ -5679,7 +5692,7 @@ void CocoonApp::renderGameDetails(nxui::Renderer& ren) {
     }
 }
 
-void CocoonApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+void ChrysalisApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
     const auto& pal = m_theme.palette();
 
     const nxui::Rect infoCard{area.x, area.y, area.width, 344.f};
@@ -5786,7 +5799,7 @@ void CocoonApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& area
     for (auto& r : m_infoShotRects) r = {};
 
     if (gameShots.empty()) {
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic,
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSnapshots,
                                 {stripCard.center().x, stripCard.y + 52.f}, pal.textMuted, 34.f);
         std::string emptyMsg = (ent.titleId != 0)
             ? "No Switch Album screenshots captured for this game yet"
@@ -5813,7 +5826,7 @@ void CocoonApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& area
                 draw::drawTextureCoverRounded(ren, tex, tr, 14.f);
             } else {
                 ren.drawRoundedRect(tr, pal.cardSubtle, 14.f);
-                draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic, tr.center(), pal.textMuted, 26.f);
+                draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSnapshots, tr.center(), pal.textMuted, 26.f);
             }
             if (i == m_infoShotIdx) {
                 ren.drawRoundedRectOutline(tr.expanded(1.5f), pal.accentMint, 15.5f, 3.2f);
@@ -5827,7 +5840,7 @@ void CocoonApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& area
     }
 }
 
-void CocoonApp::renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+void ChrysalisApp::renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
     const auto& pal = m_theme.palette();
 
     draw::drawShadow(ren, area, pal.cardRadius, 0.22f);
@@ -5972,7 +5985,7 @@ void CocoonApp::renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Re
     }
 }
 
-void CocoonApp::renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+void ChrysalisApp::renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
     const auto& pal = m_theme.palette();
 
     draw::drawShadow(ren, area, pal.cardRadius, 0.22f);
@@ -6067,21 +6080,21 @@ void CocoonApp::renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rect& 
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// PICNIC SCREENSHOT & VIDEO CLIP VIEWER
+// SNAPSHOTS SCREENSHOT & VIDEO CLIP VIEWER
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::renderPicnic(nxui::Renderer& ren) {
+void ChrysalisApp::renderSnapshots(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const int n = m_album.totalCount();
 
     AlbumShot curShot{};
-    const bool hasShot = (n > 0) && m_album.getShot(m_picnicIndex, curShot);
+    const bool hasShot = (n > 0) && m_album.getShot(m_snapshotsIndex, curShot);
     const LibraryEntry* gameEnt = hasShot ? m_lib.findByTitleId(curShot.titleId) : nullptr;
     const std::string gameTitle = gameEnt ? LibraryManager::displayTitle(*gameEnt, m_cfg) : "Switch Capture";
 
-    if (m_picnicFullscreen && hasShot) {
+    if (m_snapshotsFullscreen && hasShot) {
         ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color::black());
-        if (const auto* tex = m_album.getTexture(m_picnicIndex, true)) {
+        if (const auto* tex = m_album.getTexture(m_snapshotsIndex, true)) {
             draw::drawTextureContain(ren, tex, {0.f, 0.f, kScreenW, kScreenH}, false);
         }
         // Subtle top-left back pill matching touch hitbox (M6)
@@ -6092,7 +6105,7 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
 
         std::string info = gameTitle + "  •  " + curShot.dateLabel +
                            (curShot.timeLabel.empty() ? "" : (" " + curShot.timeLabel)) +
-                           "  (" + std::to_string(m_picnicIndex + 1) + "/" + std::to_string(n) + ")  •  X: Delete";
+                           "  (" + std::to_string(m_snapshotsIndex + 1) + "/" + std::to_string(n) + ")  •  X: Delete";
         nxui::Vec2 sz = m_fonts.body.measure(info);
         const float w = std::min(960.f, sz.x + 44.f);
         const nxui::Rect pill{(kScreenW - w) * 0.5f, kScreenH - 64.f, w, 44.f};
@@ -6102,18 +6115,18 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
         return;
     }
 
-    draw::drawPicnicGinghamBg(ren, pal.isDark);
+    draw::drawSnapshotsGinghamBg(ren, pal.isDark);
 
     const nxui::Rect backPill{28.f, 22.f, 92.f, 44.f};
     ren.drawRoundedRect(backPill, pal.isDark ? nxui::Color(0x2E323DFFu) : nxui::Color(0xD8DCE4FFu), 22.f);
     draw::drawButtonChip(ren, backPill.x + 12.f, backPill.center().y, "B", pal, m_fonts);
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHome,
                             {backPill.x + 62.f, backPill.center().y}, pal.textPrimary, 22.f);
-    ren.drawText("Picnic", {backPill.right() + 14.f, 28.f}, &m_fonts.title, pal.textPrimary);
+    ren.drawText("Snapshots", {backPill.right() + 14.f, 28.f}, &m_fonts.title, pal.textPrimary);
 
     std::string cntText = !hasShot
         ? "No Captures"
-        : (std::to_string(m_picnicIndex + 1) + " / " + std::to_string(n));
+        : (std::to_string(m_snapshotsIndex + 1) + " / " + std::to_string(n));
     draw::drawStatPill(ren, kScreenW - 190.f, 24.f, 42.f, nxui::Color(0xFF6B8BFFu),
                        draw::icon::kFullscreen, cntText, m_fonts);
 
@@ -6125,7 +6138,7 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
         const nxui::Rect card{(kScreenW - 720.f) * 0.5f, 260.f, 720.f, 180.f};
         draw::drawShadow(ren, card, 24.f, 0.16f);
         ren.drawRoundedRect(card, pal.cardBg, 24.f);
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic,
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSnapshots,
                                 {card.center().x, card.y + 62.f}, nxui::Color(0xFF6B8BFFu), 44.f);
         ren.drawText(emptyMsg, {card.center().x - sz.x * 0.5f, card.y + 114.f},
                      &m_fonts.body, pal.textSecondary);
@@ -6134,7 +6147,7 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
 
     for (int offset = 2; offset >= 1; --offset) {
         if (offset >= n) continue;
-        int idx = (m_picnicIndex + offset) % n;
+        int idx = (m_snapshotsIndex + offset) % n;
         const float w = 520.f - offset * 52.f;
         const float h = w * 9.f / 16.f;
         const nxui::Rect fr{560.f + offset * 175.f, 195.f + offset * 34.f, w, h};
@@ -6150,12 +6163,12 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
     const nxui::Rect mainFrame{74.f, 128.f, 736.f, 434.f};
     draw::drawShadow(ren, mainFrame, 24.f, 0.24f);
     ren.drawRoundedRect(mainFrame, nxui::Color::white(), 24.f);
-    if (const auto* tex = m_album.getTexture(m_picnicIndex, !curShot.isVideo)) {
+    if (const auto* tex = m_album.getTexture(m_snapshotsIndex, !curShot.isVideo)) {
         draw::drawTextureCoverRounded(ren, tex, mainFrame.shrunk(11.f), 15.f);
     } else {
         ren.drawRoundedRect(mainFrame.shrunk(11.f), pal.cardSubtle, 15.f);
         draw::drawGlyphCentered(ren, m_fonts.icons,
-                                curShot.isVideo ? draw::icon::kVideocam : draw::icon::kPicnic,
+                                curShot.isVideo ? draw::icon::kVideocam : draw::icon::kSnapshots,
                                 mainFrame.center(), pal.textMuted, 48.f);
     }
 
@@ -6179,7 +6192,7 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
         draw::drawTextureCoverRounded(ren, gameEnt->iconTex.get(), badgeRect, 14.f);
     } else {
         ren.drawRoundedRect(badgeRect, nxui::Color(0xFF6B8BFFu), 14.f);
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPicnic, badgeRect.center(),
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSnapshots, badgeRect.center(),
                                 nxui::Color::white(), 30.f);
     }
 
@@ -6195,7 +6208,7 @@ void CocoonApp::renderPicnic(nxui::Renderer& ren) {
 // R-BUTTON QUICK CONTROL CENTER SLIDE-OUT DRAWER (OVERLAYSCREEN::QUICKDRAWER)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openQuickDrawer() {
+void ChrysalisApp::openQuickDrawer() {
     // Refresh Wi-Fi / BT radio flags quickly (single lightweight setsys read)
     bool flag = false;
     if (R_SUCCEEDED(setsysGetWirelessLanEnableFlag(&flag))) m_sysSet.wifiEnabled = flag;
@@ -6209,7 +6222,7 @@ void CocoonApp::openQuickDrawer() {
     app().requestRedraw();
 }
 
-void CocoonApp::closeQuickDrawer(bool silent) {
+void ChrysalisApp::closeQuickDrawer(bool silent) {
     if (m_overlay == OverlayScreen::QuickDrawer) {
         m_overlay = OverlayScreen::None;
     }
@@ -6219,7 +6232,7 @@ void CocoonApp::closeQuickDrawer(bool silent) {
     app().requestRedraw();
 }
 
-void CocoonApp::handleQuickDrawerInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleQuickDrawerInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -6593,7 +6606,7 @@ void CocoonApp::handleQuickDrawerInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderQuickDrawer(nxui::Renderer& ren) {
+void ChrysalisApp::renderQuickDrawer(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const float slide = m_quickDrawerSlide;
     if (slide <= 0.01f) return;
@@ -6835,7 +6848,7 @@ void CocoonApp::renderQuickDrawer(nxui::Renderer& ren) {
 // MINUS-BUTTON INSTANT GAME QUICK-ACTIONS POPOVER (OVERLAYSCREEN::QUICKACTIONS)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openQuickActionsForSelected() {
+void ChrysalisApp::openQuickActionsForSelected() {
     const LibraryEntry* sel = selectedEntry();
     if (!sel || sel->kind == EntryKind::Folder) return;
     m_quickActKey = sel->key;
@@ -6852,7 +6865,7 @@ void CocoonApp::openQuickActionsForSelected() {
     app().requestRedraw();
 }
 
-void CocoonApp::closeQuickActions(bool silent) {
+void ChrysalisApp::closeQuickActions(bool silent) {
     if (m_overlay == OverlayScreen::QuickActions) {
         m_overlay = OverlayScreen::None;
     }
@@ -6860,7 +6873,7 @@ void CocoonApp::closeQuickActions(bool silent) {
     app().requestRedraw();
 }
 
-void CocoonApp::handleQuickActionsInput(const NavDirs& nav) {
+void ChrysalisApp::handleQuickActionsInput(const NavDirs& nav) {
     auto& in = app().input();
     if (in.isDown(nxui::Button::B) || in.isDown(nxui::Button::Minus)) {
         closeQuickActions(false);
@@ -6988,7 +7001,7 @@ void CocoonApp::handleQuickActionsInput(const NavDirs& nav) {
     }
 }
 
-void CocoonApp::renderQuickActionsPopover(nxui::Renderer& ren) {
+void ChrysalisApp::renderQuickActionsPopover(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const float anim = m_quickActAnim;
     if (anim <= 0.01f) return;
@@ -7078,7 +7091,7 @@ void CocoonApp::renderQuickActionsPopover(nxui::Renderer& ren) {
     }
 }
 
-void CocoonApp::renderFloatingStatusPills(nxui::Renderer& ren) {
+void ChrysalisApp::renderFloatingStatusPills(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const float availW = kScreenW;
     const bool catVisibleOnHome = (m_screen == ActiveScreen::Home && m_cfg.showCategoryPills &&
@@ -7172,7 +7185,7 @@ void CocoonApp::renderFloatingStatusPills(nxui::Renderer& ren) {
     }
 }
 
-void CocoonApp::renderToast(nxui::Renderer& ren) {
+void ChrysalisApp::renderToast(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const float alpha = std::clamp(m_toastTimer * 2.5f, 0.f, 1.f);
     nxui::Vec2 sz = m_fonts.body.measure(m_toastMsg);
@@ -7186,4 +7199,4 @@ void CocoonApp::renderToast(nxui::Renderer& ren) {
                  &m_fonts.body, nxui::Color::white().withAlpha(alpha));
 }
 
-} // namespace cocoon
+} // namespace chrysalis

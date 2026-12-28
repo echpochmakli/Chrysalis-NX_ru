@@ -15,7 +15,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 struct RaAchievement {
     int id = 0;
@@ -127,4 +127,4 @@ private:
     std::unordered_map<std::string, CachedBadge> m_badgeTex;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

@@ -1,11 +1,11 @@
-#include "ui/CocoonDraw.hpp"
+#include "ui/ChrysalisDraw.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <unordered_map>
 
-namespace cocoon::draw {
+namespace chrysalis::draw {
 
 namespace {
 struct CachedGlyph {
@@ -45,7 +45,7 @@ void drawTopSpecularHighlight(nxui::Renderer& ren, const nxui::Rect& r, float ra
 // Mode-aware top specular helper: very subtle on Frosted Glass (<= 0.14) and Light porcelain
 // cards (<= 0.35), and NEVER drawn on Dark Mode (avoids stray white horizontal lines on dark pills/tiles).
 void drawSurfaceTopSpecular(nxui::Renderer& ren, const nxui::Rect& r, float radius,
-                            const CocoonPalette& pal,
+                            const ChrysalisPalette& pal,
                             float lightAlpha = 0.30f, float glassAlpha = 0.12f,
                             float thickness = 1.6f) {
     if (pal.useLiquidGlass) {
@@ -326,7 +326,7 @@ void drawShadow(nxui::Renderer& ren, const nxui::Rect& r, float radius, float al
 }
 
 void drawSurface(nxui::Renderer& ren, const nxui::Rect& r, float radius,
-                 const CocoonPalette& pal, int glassTarget,
+                 const ChrysalisPalette& pal, int glassTarget,
                  const nxui::Color* overrideBg) {
     drawShadow(ren, r, radius, pal.isDark ? 0.28f : 0.13f);
 
@@ -355,9 +355,9 @@ void drawSurface(nxui::Renderer& ren, const nxui::Rect& r, float radius,
 }
 
 void drawMintGlowRing(nxui::Renderer& ren, const nxui::Rect& r, float radius,
-                      float pulseTime, const CocoonPalette& pal) {
+                      float pulseTime, const ChrysalisPalette& pal) {
     const float breath = 0.85f + 0.15f * std::sin(pulseTime * 3.8f);
-    // Multi-layer soft Cocoon mint bloom
+    // Multi-layer soft Chrysalis mint bloom
     ren.drawRoundedRectOutline(r.expanded(7.f), pal.accentMint.withAlpha(0.14f * breath), radius + 7.f, 5.f);
     ren.drawRoundedRectOutline(r.expanded(4.f), pal.accentMint.withAlpha(0.32f * breath), radius + 4.f, 4.f);
     ren.drawRoundedRectOutline(r.expanded(1.5f), pal.accentMint, radius + 1.5f, 4.5f);
@@ -374,7 +374,7 @@ void drawMoveChargeRing(nxui::Renderer& ren, const nxui::Rect& r, float radius, 
 void drawMoveTileOverlay(nxui::Renderer& ren, const nxui::Rect& r, float radius,
                          float pulseTime, int slotNumber,
                          bool canLeft, bool canRight, bool canUp, bool canDown,
-                         CocoonFonts& fonts) {
+                         ChrysalisFonts& fonts) {
     const float breath = 0.82f + 0.18f * std::sin(pulseTime * 6.2f);
     const float nudge  = 2.2f * std::sin(pulseTime * 6.2f);
     const nxui::Color gold(0xFFB830FFu);
@@ -485,10 +485,10 @@ void drawTextureContain(nxui::Renderer& ren, const nxui::Texture* tex,
     ren.drawTexture(tex, {dx, dy, dw, dh}, tint);
 }
 
-void drawCocoonPatternBg(nxui::Renderer& ren, const CocoonPalette& pal, float time) {
+void drawChrysalisPatternBg(nxui::Renderer& ren, const ChrysalisPalette& pal, float time) {
     ren.drawGradientRect({0.f, 0.f, 1280.f, 720.f}, pal.bgTop, pal.bgBottom);
 
-    // Subtle Cocoon signature geometric tiles drifting gently (24 tiles vs 77 = 70% less GPU overdraw!)
+    // Subtle Chrysalis signature geometric tiles drifting gently (24 tiles vs 77 = 70% less GPU overdraw!)
     const nxui::Color tileCol = pal.isDark
         ? pal.accentMint.withAlpha(0.045f)
         : pal.accentMint.withAlpha(0.08f);
@@ -502,8 +502,8 @@ void drawCocoonPatternBg(nxui::Renderer& ren, const CocoonPalette& pal, float ti
     }
 }
 
-void drawPicnicGinghamBg(nxui::Renderer& ren, bool isDark) {
-    // Iconic Cocoon Picnic pastel pink gingham (Light) or deep sakura charcoal (Dark)
+void drawSnapshotsGinghamBg(nxui::Renderer& ren, bool isDark) {
+    // Iconic Chrysalis Snapshots pastel pink gingham (Light) or deep sakura charcoal (Dark)
     const nxui::Color base   = isDark ? nxui::Color(0x221922FFu) : nxui::Color(0xF6F1F4FFu);
     const nxui::Color stripe = isDark ? nxui::Color(0x5A2A4066u) : nxui::Color(0xFF9EB948u);
     const nxui::Color leftBg = isDark ? nxui::Color(0x191B22FFu) : nxui::Color(0xEDF0F5FFu);
@@ -519,14 +519,14 @@ void drawPicnicGinghamBg(nxui::Renderer& ren, bool isDark) {
         ren.drawRect({320.f, y, 960.f, cell}, stripe);
     }
 
-    // Crisp angled left panel (exact picnic.png aesthetic!)
+    // Crisp angled left panel (exact snapshots aesthetic!)
     ren.drawRect({0.f, 0.f, 340.f, 720.f}, leftBg);
     ren.drawTriangle({340.f, 0.f}, {445.f, 720.f}, {340.f, 720.f}, leftBg);
 }
 
 float drawStatPill(nxui::Renderer& ren, float x, float y, float height,
                    const nxui::Color& bgColor, uint32_t glyphCp,
-                   const std::string& text, CocoonFonts& fonts) {
+                   const std::string& text, ChrysalisFonts& fonts) {
     const float padL = 12.f;
     const float padR = 14.f;
     const float iconW = glyphCp ? 20.f : 0.f;
@@ -550,7 +550,7 @@ float drawStatPill(nxui::Renderer& ren, float x, float y, float height,
 }
 
 float drawButtonChip(nxui::Renderer& ren, float x, float centerY,
-                     const std::string& label, const CocoonPalette& pal, CocoonFonts& fonts) {
+                     const std::string& label, const ChrysalisPalette& pal, ChrysalisFonts& fonts) {
     nxui::Vec2 sz = fonts.micro.measure(label);
     const float w = std::max(24.f, sz.x + 12.f);
     const float h = 20.f;
@@ -561,9 +561,9 @@ float drawButtonChip(nxui::Renderer& ren, float x, float centerY,
     return w;
 }
 
-void drawCocoonFolder(nxui::Renderer& ren, const nxui::Rect& r,
+void drawChrysalisFolder(nxui::Renderer& ren, const nxui::Rect& r,
                       const LibraryEntry& entry, bool focused, float pulseTime,
-                      const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget,
+                      const ChrysalisPalette& pal, ChrysalisFonts& fonts, int glassTarget,
                       const std::vector<const nxui::Texture*>& peekIcons) {
     (void)glassTarget;
     const float rad = std::min(pal.tileRadius, r.width * 0.22f);
@@ -574,7 +574,7 @@ void drawCocoonFolder(nxui::Renderer& ren, const nxui::Rect& r,
         drawShadow(ren, r, rad, pal.isDark ? 0.30f : 0.16f);
     }
 
-    // Back folder tab sticking up on top-left (exact Cocoon preview1.webp / glassgrid.png!)
+    // Back folder tab sticking up on top-left (exact Chrysalis preview1.webp / glassgrid.png!)
     const float tabH = r.height * 0.22f;
     const float tabW = r.width * 0.44f;
     const nxui::Color tabColor = entry.folderColorTop.lighter(1.12f);
@@ -691,9 +691,9 @@ void drawCocoonFolder(nxui::Renderer& ren, const nxui::Rect& r,
     }
 }
 
-void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
+void drawChrysalisGameTile(nxui::Renderer& ren, const nxui::Rect& r,
                         const LibraryEntry& entry, bool focused, float pulseTime,
-                        const CocoonPalette& pal, CocoonFonts& fonts,
+                        const ChrysalisPalette& pal, ChrysalisFonts& fonts,
                         bool isFavorite, int glassTarget,
                         bool isPlaying, bool showGiftWrap,
                         bool showPlatformBadge, uint8_t gameStatus) {
@@ -705,7 +705,7 @@ void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
         drawShadow(ren, r, rad, pal.isDark ? 0.30f : 0.16f);
     }
 
-    // Outer Cocoon bezel frame (porcelain white in Light, dark slate in Dark, frosted glass in Glass mode)
+    // Outer Chrysalis bezel frame (porcelain white in Light, dark slate in Dark, frosted glass in Glass mode)
     if (pal.useLiquidGlass && glassTarget >= 0) {
         ren.drawLiquidGlass(glassTarget, r, rad, pal.tileFrame, 0.72f, 0.1f);
         drawTopSpecularHighlight(ren, r, rad, 0.12f, 1.6f);
@@ -721,7 +721,7 @@ void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
     const float innerRad = std::max(6.f, rad - pad * 0.7f);
 
     if (showGiftWrap) {
-        // 3DS-inspired Cocoon mint gift wrap for newly installed software!
+        // 3DS-inspired Chrysalis mint gift wrap for newly installed software!
         ren.drawRoundedRect(inner, pal.isDark ? nxui::Color(0x222938FFu) : nxui::Color(0xF5F8FCFFu), innerRad);
         const float ribW = std::max(12.f, inner.width * 0.16f);
         ren.drawRect({inner.center().x - ribW * 0.5f, inner.y, ribW, inner.height}, pal.accentMint);
@@ -804,10 +804,10 @@ void drawCocoonGameTile(nxui::Renderer& ren, const nxui::Rect& r,
 void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
                         const std::string& profileName, const nxui::Texture* avatar,
                         int totalGames, int raPoints,
-                        const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget,
+                        const ChrysalisPalette& pal, ChrysalisFonts& fonts, int glassTarget,
                         bool discordOnline, int friendsOnline, int unreadDms,
                         bool showSocTemp) {
-    // ── Top-Left Profile + Live Discord Social Pill (exact Cocoon discord_social.png!) ──
+    // ── Top-Left Profile + Live Discord Social Pill (exact Chrysalis discord_social.png!) ──
     const std::string gamesStr = std::to_string(totalGames);
     const std::string ptsStr   = raPoints > 0 ? std::to_string(raPoints) : "";
     const std::string shortName = ellipsize(profileName, fonts.small, 110.f);
@@ -849,7 +849,7 @@ void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
     cx += 40.f;
 
     if (discordOnline) {
-        // Purple Friends Online (exact Cocoon top bar!)
+        // Purple Friends Online (exact Chrysalis top bar!)
         drawGlyphCentered(ren, fonts.icons, icon::kGroup, {cx + 8.f, cy},
                           nxui::Color(0x7A68F8FFu), 19.f);
         cx += 21.f;
@@ -890,7 +890,7 @@ void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
         }
     }
 
-    // ── Top-Right Status Pill (exact Cocoon preview1.webp!) ───────────────────
+    // ── Top-Right Status Pill (exact Chrysalis preview1.webp!) ───────────────────
     char battBuf[16]{};
     std::snprintf(battBuf, sizeof(battBuf), "%d%%", status.batteryPercent);
     std::string battStr(battBuf);
@@ -965,7 +965,7 @@ DockLayout computeDockLayout(float screenW, float screenH) {
 void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
                     int focusedIdx, bool dockFocused,
                     HomeLayoutMode layoutMode, VisualMode visualMode,
-                    const CocoonPalette& pal, CocoonFonts& fonts, int glassTarget,
+                    const ChrysalisPalette& pal, ChrysalisFonts& fonts, int glassTarget,
                     const DockIconSet* dockIcons,
                     bool settingsBadge) {
     drawSurface(ren, layout.pillRect, layout.pillRect.height * 0.5f, pal, glassTarget,
@@ -1000,7 +1000,7 @@ void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
     const DockSpec specs[8] = {
         {icon::kApps,      pal.accentMint.withAlpha(0.18f), pal.accentMint,       0, "Home"},
         {layoutGlyph,      nxui::Color(0x557CF8FFu),        nxui::Color::white(), layoutIconIdx, layoutLabel},
-        {icon::kPicnic,    nxui::Color(0xFF6B8BFFu),        nxui::Color::white(), 3, "Picnic"},
+        {icon::kSnapshots,    nxui::Color(0xFF6B8BFFu),        nxui::Color::white(), 3, "Snapshots"},
         {icon::kEshop,     nxui::Color(0xFF7B24FFu),        nxui::Color::white(), 4, "Nintendo eShop"},
         {icon::kBrowser,   nxui::Color(0x2D8CFFFFu),        nxui::Color::white(), 5, "Web Browser"},
         {icon::kMusic,     nxui::Color(0xFF3E52FFu),        nxui::Color::white(), 8, "YouTube Music"},
@@ -1101,7 +1101,7 @@ void drawGameStatusBadge(nxui::Renderer& r, nxui::Font& font,
 }
 
 void drawSectionCard(nxui::Renderer& r, nxui::Font& font,
-                     const CocoonPalette& pal, const nxui::Rect& rect,
+                     const ChrysalisPalette& pal, const nxui::Rect& rect,
                      const char* headerTitle) {
     if (rect.width <= 4.f || rect.height <= 4.f) return;
     const float rad = std::min(pal.cardRadius, 18.f);
@@ -1140,12 +1140,12 @@ void drawSectionCard(nxui::Renderer& r, nxui::Font& font,
 }
 
 void drawSectionCard(nxui::Renderer& r, nxui::Font& font,
-                     const CocoonTheme& t, const nxui::Rect& rect,
+                     const ChrysalisTheme& t, const nxui::Rect& rect,
                      const char* headerTitle) {
     drawSectionCard(r, font, t.palette(), rect, headerTitle);
 }
 
-void drawPillToggle(nxui::Renderer& r, const CocoonPalette& pal,
+void drawPillToggle(nxui::Renderer& r, const ChrysalisPalette& pal,
                     float x, float y, bool on,
                     float animT, bool focused) {
     constexpr float kW = 46.f;
@@ -1181,14 +1181,14 @@ void drawPillToggle(nxui::Renderer& r, const CocoonPalette& pal,
                              nxui::Color(0.f, 0.f, 0.f, 0.12f), thumbR, 0.9f);
 }
 
-void drawPillToggle(nxui::Renderer& r, const CocoonTheme& t,
+void drawPillToggle(nxui::Renderer& r, const ChrysalisTheme& t,
                     float x, float y, bool on,
                     float animT, bool focused) {
     drawPillToggle(r, t.palette(), x, y, on, animT, focused);
 }
 
 void drawSliderBar(nxui::Renderer& r, nxui::Font& font,
-                   const CocoonPalette& pal, const nxui::Rect& barRect,
+                   const ChrysalisPalette& pal, const nxui::Rect& barRect,
                    float value01, const char* labelRight,
                    bool focused) {
     if (barRect.width < 20.f || barRect.height < 6.f) return;
@@ -1263,13 +1263,13 @@ void drawSliderBar(nxui::Renderer& r, nxui::Font& font,
 }
 
 void drawSliderBar(nxui::Renderer& r, nxui::Font& font,
-                   const CocoonTheme& t, const nxui::Rect& barRect,
+                   const ChrysalisTheme& t, const nxui::Rect& barRect,
                    float value01, const char* labelRight,
                    bool focused) {
     drawSliderBar(r, font, t.palette(), barRect, value01, labelRight, focused);
 }
 
-void drawScrollbar(nxui::Renderer& r, const CocoonPalette& pal,
+void drawScrollbar(nxui::Renderer& r, const ChrysalisPalette& pal,
                    const nxui::Rect& trackRect,
                    float scrollFrac, float visibleFrac) {
     if (trackRect.width <= 0.f || trackRect.height <= 4.f) return;
@@ -1297,14 +1297,14 @@ void drawScrollbar(nxui::Renderer& r, const CocoonPalette& pal,
     }
 }
 
-void drawScrollbar(nxui::Renderer& r, const CocoonTheme& t,
+void drawScrollbar(nxui::Renderer& r, const ChrysalisTheme& t,
                    const nxui::Rect& trackRect,
                    float scrollFrac, float visibleFrac) {
     drawScrollbar(r, t.palette(), trackRect, scrollFrac, visibleFrac);
 }
 
 void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
-                             const CocoonPalette& pal, const nxui::Rect& rect,
+                             const ChrysalisPalette& pal, const nxui::Rect& rect,
                              float gamesFrac, float albumFrac,
                              float cacheFrac, float otherFrac) {
     if (rect.width < 24.f || rect.height < 8.f) return;
@@ -1410,13 +1410,13 @@ void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
 }
 
 void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
-                             const CocoonTheme& t, const nxui::Rect& rect,
+                             const ChrysalisTheme& t, const nxui::Rect& rect,
                              float gamesFrac, float albumFrac,
                              float cacheFrac, float otherFrac) {
     drawSegmentedStorageBar(r, font, t.palette(), rect, gamesFrac, albumFrac, cacheFrac, otherFrac);
 }
 
-void drawFftVisualizer(nxui::Renderer& r, const CocoonPalette& pal,
+void drawFftVisualizer(nxui::Renderer& r, const ChrysalisPalette& pal,
                        const nxui::Rect& rect,
                        const float* bands, int bandCount,
                        float alpha, bool mirrored) {
@@ -1491,7 +1491,7 @@ void drawFftVisualizer(nxui::Renderer& r, const CocoonPalette& pal,
     }
 }
 
-void drawFftVisualizer(nxui::Renderer& r, const CocoonTheme& t,
+void drawFftVisualizer(nxui::Renderer& r, const ChrysalisTheme& t,
                        const nxui::Rect& rect,
                        const float* bands, int bandCount,
                        float alpha, bool mirrored) {
@@ -1499,7 +1499,7 @@ void drawFftVisualizer(nxui::Renderer& r, const CocoonTheme& t,
 }
 
 void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
-                        const CocoonPalette& pal, const nxui::Rect& rect,
+                        const ChrysalisPalette& pal, const nxui::Rect& rect,
                         const char* title, const char* subtitle,
                         const char* actionHint) {
     if (rect.width < 40.f || rect.height < 40.f) return;
@@ -1542,7 +1542,7 @@ void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
         r.drawCircle(ec, 20.f, pal.accentMint.withAlpha(0.22f));
         r.drawRoundedRectOutline({ec.x - 20.f, ec.y - 20.f, 40.f, 40.f},
                                  pal.accentMint.withAlpha(0.65f), 20.f, 1.4f);
-        // Clean geometric 2x2 Cocoon squircle grid emblem (zero extra icon font dependency)
+        // Clean geometric 2x2 Chrysalis squircle grid emblem (zero extra icon font dependency)
         const float sq = 7.5f;
         const float gp = 3.f;
         const float gx = ec.x - sq - gp * 0.5f;
@@ -1591,14 +1591,14 @@ void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
 }
 
 void drawEmptyStateCard(nxui::Renderer& r, nxui::Font& font,
-                        const CocoonTheme& t, const nxui::Rect& rect,
+                        const ChrysalisTheme& t, const nxui::Rect& rect,
                         const char* title, const char* subtitle,
                         const char* actionHint) {
     drawEmptyStateCard(r, font, t.palette(), rect, title, subtitle, actionHint);
 }
 
 void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
-                        const CocoonPalette& pal, float x, float y,
+                        const ChrysalisPalette& pal, float x, float y,
                         const char* glyph, const char* label,
                         float* outWidth) {
     const bool hasGlyph = (glyph && glyph[0] != '\0');
@@ -1652,7 +1652,7 @@ void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
 }
 
 void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
-                        const CocoonTheme& t, float x, float y,
+                        const ChrysalisTheme& t, float x, float y,
                         const char* glyph, const char* label,
                         float* outWidth) {
     drawButtonHintPill(r, font, t.palette(), x, y, glyph, label, outWidth);
@@ -1710,7 +1710,7 @@ void drawQrMatrix(nxui::Renderer& r, const nxui::Rect& rect,
 }
 
 void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
-                           const CocoonPalette& pal, const nxui::Rect& rect,
+                           const ChrysalisPalette& pal, const nxui::Rect& rect,
                            const nxui::Texture* coverTex,
                            const nxui::Texture* fallbackIcon,
                            const std::string& title,
@@ -1859,7 +1859,7 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
 }
 
 void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
-                           const CocoonTheme& t, const nxui::Rect& rect,
+                           const ChrysalisTheme& t, const nxui::Rect& rect,
                            const nxui::Texture* coverTex,
                            const nxui::Texture* fallbackIcon,
                            const std::string& title,
@@ -1871,4 +1871,4 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
                           focused, focusAnim, suspended, gameStatus, platformTag, showPlatformBadge);
 }
 
-} // namespace cocoon::draw
+} // namespace chrysalis::draw

@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
 TOOLCHAIN="${DEVKITPRO}/cmake/Switch.cmake"
 JOBS="${JOBS:-$(nproc)}"
-VERSION="${VERSION:-2.0.3}"
+VERSION="${VERSION:-2.1.0}"
 
 export DEVKITPRO
 export PATH="${DEVKITPRO}/tools/bin:${DEVKITPRO}/devkitA64/bin:${PATH}"
@@ -75,12 +75,12 @@ bash "${ROOT}/scripts/prepare_sdl2_audout.sh" "${DEVKITPRO}" "${SDL2_AUDOUT_DIR}
 echo "=== [7/7] Building Chrysalis Menu (QLaunch ExeFS + Standalone NRO + Shaders) ==="
 cmake -S "${ROOT}/app" -B "${ROOT}/build/qlaunch" \
     -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" -DDEVKITPRO="${DEVKITPRO}" \
-    -DSDL2_AUDOUT_DIR="${SDL2_AUDOUT_DIR}" -DCOCOON_QLAUNCH=ON
+    -DSDL2_AUDOUT_DIR="${SDL2_AUDOUT_DIR}" -DCHRYSALIS_QLAUNCH=ON
 cmake --build "${ROOT}/build/qlaunch" -j"${JOBS}"
 
 cmake -S "${ROOT}/app" -B "${ROOT}/build/nro" \
     -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" -DDEVKITPRO="${DEVKITPRO}" \
-    -DSDL2_AUDOUT_DIR="${SDL2_AUDOUT_DIR}" -DCOCOON_QLAUNCH=OFF
+    -DSDL2_AUDOUT_DIR="${SDL2_AUDOUT_DIR}" -DCHRYSALIS_QLAUNCH=OFF
 cmake --build "${ROOT}/build/nro" -j"${JOBS}"
 
 echo "=== Verifying zero audren symbols in linked ELFs ==="

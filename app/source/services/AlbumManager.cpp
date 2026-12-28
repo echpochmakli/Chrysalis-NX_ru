@@ -8,7 +8,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 const char* monthShort(int m) {
@@ -343,7 +343,7 @@ void AlbumManager::workerLoop() {
         {
             std::unique_lock<std::mutex> lk(m_mutex);
             if (m_jobs.empty() && !capsaBuf.empty()) {
-                // Free 1 MiB scratch buffer after 3s idle so memory stays tiny outside Picnic
+                // Free 1 MiB scratch buffer after 3s idle so memory stays tiny outside Snapshots
                 if (!m_decodeCv.wait_for(lk, std::chrono::seconds(3), [this] { return m_stop.load() || !m_jobs.empty(); })) {
                     std::vector<uint8_t>().swap(capsaBuf);
                 }
@@ -486,4 +486,4 @@ void AlbumManager::trimTextures() {
     m_fullLru.clear();
 }
 
-} // namespace cocoon
+} // namespace chrysalis

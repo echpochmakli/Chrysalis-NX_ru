@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 struct HbPackageInfo {
     std::string pkgName;          // HB App Store package slug (e.g. "JKSV")
@@ -124,4 +124,4 @@ private:
     std::string m_lastError;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

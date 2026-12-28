@@ -23,7 +23,7 @@ uint64_t computeNowUtcNs(uint64_t& outSec, uint64_t& outNsec) {
 }
 } // namespace
 
-namespace cocoon::clock {
+namespace chrysalis::clock {
 
 void seedTime(uint64_t posixUtc, int32_t tzOffsetSec) {
     if (posixUtc > 0) {
@@ -76,7 +76,7 @@ bool toLocalTm(uint64_t posixUtc, std::tm& outTm) {
     return gmtime_r(&tt, &outTm) != nullptr;
 }
 
-} // namespace cocoon::clock
+} // namespace chrysalis::clock
 
 // Under QLaunch (and when time:* sessions are released to prevent 2021-0003),
 // route CLOCK_MONOTONIC directly to the ARM system counter and CLOCK_REALTIME
@@ -84,12 +84,12 @@ bool toLocalTm(uint64_t posixUtc, std::tm& outTm) {
 // and YouTube Music stay accurate with zero pinned time:* IPC sessions!
 extern "C" {
 
-uint64_t cocoon_clock_now_utc_sec(void) {
-    return cocoon::clock::nowUtcSec();
+uint64_t chrysalis_clock_now_utc_sec(void) {
+    return chrysalis::clock::nowUtcSec();
 }
 
-int32_t cocoon_clock_tz_offset_sec(void) {
-    return cocoon::clock::tzOffsetSec();
+int32_t chrysalis_clock_tz_offset_sec(void) {
+    return chrysalis::clock::tzOffsetSec();
 }
 
 int __real_clock_gettime(clockid_t clk_id, struct timespec* tp);

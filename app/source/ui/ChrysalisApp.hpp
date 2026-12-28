@@ -1,5 +1,5 @@
 #pragma once
-#include "core/CocoonTheme.hpp"
+#include "core/ChrysalisTheme.hpp"
 #include "core/Config.hpp"
 #include "services/AlbumManager.hpp"
 #include "services/AudioService.hpp"
@@ -18,7 +18,7 @@
 #include "services/VideoPlayer.hpp"
 #include "services/YtMusicService.hpp"
 #include "social/DiscordService.hpp"
-#include "ui/CocoonDraw.hpp"
+#include "ui/ChrysalisDraw.hpp"
 #include <nxui/Activity.hpp>
 #include <array>
 #include <atomic>
@@ -31,12 +31,12 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class ActiveScreen {
     Home,
     GameDetails,
-    Picnic,
+    Snapshots,
 };
 
 enum class DetailsTab : int {
@@ -147,7 +147,7 @@ struct SystemSettingsCache {
     bool usb30ActiveHos = false;
 };
 
-class CocoonApp : public nxui::Activity {
+class ChrysalisApp : public nxui::Activity {
 public:
     bool onCreate() override;
     void onDestroy() override;
@@ -165,7 +165,7 @@ private:
     // Core screen & legacy modal input handlers
     void handleHomeInput(const NavDirs& nav, float dt);
     void handleDetailsInput(const NavDirs& nav, float dt);
-    void handlePicnicInput(const NavDirs& nav, float dt);
+    void handleSnapshotsInput(const NavDirs& nav, float dt);
     void handleSettingsInput(const NavDirs& nav, float dt);
     void handleSocialInput(const NavDirs& nav, float dt);
     void handleMusicInput(const NavDirs& nav, float dt);
@@ -179,7 +179,7 @@ private:
     void handleArtPickerInput(const NavDirs& nav);
     void handleHeroCropInput(const NavDirs& nav, float dt);
     void handleFolderPickerInput(const NavDirs& nav);
-    void handlePicnicVideoInput(float dt);
+    void handleSnapshotsVideoInput(float dt);
 
     // v2.0 Overlay & Drawer input handlers
     void handleQuickDrawerInput(const NavDirs& nav, float dt);
@@ -205,7 +205,7 @@ private:
     bool isEntrySuspended(const LibraryEntry& e) const;
     std::string suspendedDisplayName() const;
     void rebootToHekateStandalone();
-    void closePicnicVideo();
+    void closeSnapshotsVideo();
     void openControllerTester();
     void triggerTestRumble(int side);
     void openConfirmModal(const std::string& title, const std::string& body,
@@ -220,7 +220,7 @@ private:
     void openHeroCropEditor(const std::string& key, const std::string& title);
     void openFolderPickerForEntry(const std::string& key, const std::string& title);
 
-    // v2.0 Overlay openers & shared helpers (CocoonApp.cpp + CocoonModals.cpp)
+    // v2.0 Overlay openers & shared helpers (ChrysalisApp.cpp + ChrysalisModals.cpp)
     void openQuickDrawer();
     void closeQuickDrawer(bool silent = false);
     void openQuickActionsForSelected();
@@ -232,7 +232,7 @@ private:
     void openBackupsModal();
     void openPlaytimeChartModal();
 
-    // v2.0 Live Companion, Lock Wallpaper, Tactile Haptics, Audio & Accent helpers (implemented in CocoonApp.cpp)
+    // v2.0 Live Companion, Lock Wallpaper, Tactile Haptics, Audio & Accent helpers (implemented in ChrysalisApp.cpp)
     void pollCompanionEvents();
     void loadLockWallpaper();
     void clearLockWallpaper();
@@ -274,7 +274,7 @@ private:
     void rebuildVisibleList(bool preserveSelection = true, const std::string& explicitPrevKey = "");
     void activateDockItem(int idx);
     void openDetailsForSelected(DetailsTab tab, bool globalRa = false);
-    void openPicnic(int startIndex = -1, bool fullscreen = false);
+    void openSnapshots(int startIndex = -1, bool fullscreen = false);
     void cycleVisualMode();
     void cycleThemePack(int delta);
     void cycleSortMode();
@@ -302,8 +302,8 @@ private:
     void renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
     void renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
     void renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
-    void renderPicnic(nxui::Renderer& ren);
-    void renderPicnicVideoOverlay(nxui::Renderer& ren);
+    void renderSnapshots(nxui::Renderer& ren);
+    void renderSnapshotsVideoOverlay(nxui::Renderer& ren);
     void renderSocialDrawer(nxui::Renderer& ren);
     void renderDiscordChatPane(nxui::Renderer& ren, float slide);
     void renderMusicOverlay(nxui::Renderer& ren);
@@ -339,8 +339,8 @@ private:
 
     // Subsystems
     Config                  m_cfg;
-    CocoonTheme             m_theme;
-    CocoonFonts             m_fonts;
+    ChrysalisTheme             m_theme;
+    ChrysalisFonts             m_fonts;
     DaemonBridge            m_daemon;
     SystemInfo              m_sys;
     AudioService            m_audio;
@@ -367,9 +367,9 @@ private:
     std::unique_ptr<nxui::Texture> m_videoTex[3];
     int                     m_videoTexAt = -1;
     std::vector<uint8_t>    m_videoFrameBuf;
-    bool                    m_picnicVideoOpen = false;
+    bool                    m_snapshotsVideoOpen = false;
     bool                    m_videoPausedYtMusic = false;
-    std::string             m_picnicVideoTitle;
+    std::string             m_snapshotsVideoTitle;
 
     // Async utility workers (split cache-size scan from Ping/SD Bench/Clock Sync/Find Controllers!)
     std::thread             m_utilThread;
@@ -598,10 +598,10 @@ private:
     int                     m_globalRaGameIdx = 0;
     float                   m_detailsFade = 0.f;
 
-    // Picnic gallery state
-    int                     m_picnicIndex = 0;
-    bool                    m_picnicFullscreen = false;
-    bool                    m_picnicReturnToDetails = false;
+    // Snapshots gallery state
+    int                     m_snapshotsIndex = 0;
+    bool                    m_snapshotsFullscreen = false;
+    bool                    m_snapshotsReturnToDetails = false;
 
     // Full-screen 7-Tab Switch System Settings (Dock Settings / Quick Drawer -> All Settings)
     bool                    m_settingsOpen = false;
@@ -677,7 +677,7 @@ private:
     Snowflake               m_selectedGuildId = 0;
     std::string             m_selectedGuildName;
 
-    // Right-side floating Cocoon Discord Chat Card state
+    // Right-side floating Chrysalis Discord Chat Card state
     bool                    m_chatOpen = false;
     int                     m_socialFocus = 0; // 0 = left list, 1 = right chat card
     float                   m_chatSlide = 0.f;
@@ -689,7 +689,7 @@ private:
     bool                    m_quickReplyOpen = false;
     int                     m_quickReplyCursor = 0;
 
-    // Native Cocoon On-Screen Keyboard (zero Horizon swkbdShow!)
+    // Native Chrysalis On-Screen Keyboard (zero Horizon swkbdShow!)
     bool                    m_kbdOpen = false;
     std::string             m_kbdPrompt;
     std::string             m_kbdText;
@@ -700,7 +700,7 @@ private:
     bool                    m_kbdSymbols = false;
     bool                    m_kbdAllowEmpty = false;
 
-    // Cocoon YouTube Music Overlay (Switube / CardsNX InnerTube + FFmpeg streaming)
+    // Chrysalis YouTube Music Overlay (Switube / CardsNX InnerTube + FFmpeg streaming)
     bool                    m_musicOpen = false;
     int                     m_musicTab = 0; // 0 = Browse / Search, 1 = Up Next, 2 = Recent, 3 = Playlists, 4 = Account
     int                     m_musicCursor = 0;
@@ -826,4 +826,4 @@ private:
     nxui::Rect              m_infoShotRects[4];
 };
 
-} // namespace cocoon
+} // namespace chrysalis

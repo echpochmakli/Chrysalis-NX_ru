@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class EntryKind {
     SwitchTitle,
@@ -228,4 +228,4 @@ private:
     uint64_t m_iconLruCounter = 0;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

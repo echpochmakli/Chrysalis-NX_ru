@@ -4,7 +4,7 @@
 #include <switch.h>
 #endif
 
-namespace cocoon {
+namespace chrysalis {
 // Move background decode/network threads off Core 0 onto Switch Cores 1 & 2 so UI stays 60 FPS!
 inline void moveToWorkerCores() {
 #ifdef __SWITCH__
@@ -13,4 +13,4 @@ inline void moveToWorkerCores() {
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, (1u << 1) | (1u << 2));
 #endif
 }
-} // namespace cocoon
+} // namespace chrysalis

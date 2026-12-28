@@ -19,7 +19,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-namespace cocoon {
+namespace chrysalis {
 namespace {
 constexpr int kMaxW = 1280;
 constexpr int kMaxH = 720;
@@ -752,4 +752,4 @@ void VideoPlayer::run(Source src) {
     cleanupDemux();
 }
 
-} // namespace cocoon
+} // namespace chrysalis

@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
-option(COCOON_QLAUNCH "Build as QLaunch LibraryApplet" OFF)
+option(CHRYSALIS_QLAUNCH "Build as QLaunch LibraryApplet" OFF)
 
 set(DEVKITPRO "/opt/devkitpro" CACHE PATH "devkitPro root")
 set(SDL2_AUDOUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/sdl2-audout" CACHE PATH "SDL2 audout backend root")
@@ -77,7 +77,7 @@ add_library(nxui STATIC
 target_compile_definitions(nxui PUBLIC
     NXUI_BACKEND_DEKO3D
     __SWITCH__
-    $<$<BOOL:${COCOON_QLAUNCH}>:COCOON_QLAUNCH=1>
+    $<$<BOOL:${CHRYSALIS_QLAUNCH}>:CHRYSALIS_QLAUNCH=1>
 )
 target_include_directories(nxui PUBLIC
     ${NXUI_ROOT}/include
@@ -121,7 +121,7 @@ add_library(discord_stack STATIC
 )
 target_compile_definitions(discord_stack PUBLIC
     __SWITCH__
-    $<$<BOOL:${COCOON_QLAUNCH}>:COCOON_QLAUNCH=1>
+    $<$<BOOL:${CHRYSALIS_QLAUNCH}>:CHRYSALIS_QLAUNCH=1>
 )
 target_include_directories(discord_stack PUBLIC
     ${DISCORD_STACK_ROOT}
@@ -145,7 +145,7 @@ add_library(ytmusic_stack STATIC
 target_compile_definitions(ytmusic_stack PUBLIC
     __SWITCH__
     HOMENX_STREAMING_MODULE=1
-    $<$<BOOL:${COCOON_QLAUNCH}>:COCOON_QLAUNCH=1>
+    $<$<BOOL:${CHRYSALIS_QLAUNCH}>:CHRYSALIS_QLAUNCH=1>
 )
 target_include_directories(ytmusic_stack PUBLIC
     ${YTMUSIC_STACK_ROOT}
@@ -169,8 +169,8 @@ add_executable(ChrysalisNX ${CHRYSALIS_SOURCES})
 
 target_compile_definitions(ChrysalisNX PRIVATE
     __SWITCH__
-    COCOON_VERSION="2.0.3"
-    $<$<BOOL:${COCOON_QLAUNCH}>:COCOON_QLAUNCH=1>
+    CHRYSALIS_VERSION="2.1.0"
+    $<$<BOOL:${CHRYSALIS_QLAUNCH}>:CHRYSALIS_QLAUNCH=1>
 )
 
 target_include_directories(ChrysalisNX PRIVATE
@@ -236,7 +236,7 @@ target_link_libraries(ChrysalisNX PRIVATE
     -Wl,--end-group
 )
 
-if(COCOON_QLAUNCH)
+if(CHRYSALIS_QLAUNCH)
     # ── QLaunch ExeFS (main NSO + main.npdm for Atmosphère ECS) ──────────────
     set(MENU_DIR  "${CMAKE_CURRENT_BINARY_DIR}/menu")
     set(MAIN_NSO  "${MENU_DIR}/main")
@@ -267,7 +267,7 @@ else()
 
     add_custom_command(
         OUTPUT ${NACP_FILE}
-        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "2.0.3" ${NACP_FILE}
+        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "2.1.0" ${NACP_FILE}
         COMMENT "Generating ChrysalisNX.nacp"
     )
 

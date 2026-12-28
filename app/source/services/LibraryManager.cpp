@@ -24,7 +24,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 
@@ -95,8 +95,6 @@ bool loadDaemonAppCatalog(std::vector<DaemonCatalogRow>& out) {
     static constexpr const char* kPaths[] = {
         "sdmc:/config/ChrysalisNX/applist.bin",
         "sdmc:/config/ChrysalisNX/applist.bak",
-        "sdmc:/config/CocoonNX/applist.bin",
-        "sdmc:/config/CocoonNX/applist.bak",
         "sdmc:/config/SwitchU/applist.bin",
         "sdmc:/config/SwitchU/applist.bak",
     };
@@ -977,7 +975,7 @@ void LibraryManager::rebuildFolders() {
         m_folders.push_back(std::move(f));
     };
 
-    // Core Cocoon colored tabbed folders
+    // Core Chrysalis colored tabbed folders
     addFolder("fav",    "Favorites",     0xFF6B8BFFu, 0xE8476EFFu, 0xE87Du);
     addFolder("switch", "Switch",        0xFF9F48FFu, 0xEE7520FFu, 0xEA28u);
     addFolder("retro",  "Ports & Retro", 0xFFD04DFFu, 0xF0A61EFFu, 0xE338u);
@@ -1292,7 +1290,6 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
             if (toLowerStr(filename.substr(dot)) != ".nro") return;
             std::string lowName = toLowerStr(filename);
             if (lowName == "chrysalisnx.nro" || lowName == "chrysalisnx_update.nro" ||
-                lowName == "cocoonnx.nro" || lowName == "cocoonnx_update.nro" ||
                 lowName == "homenx.nro" ||
                 lowName.find("loader") != std::string::npos ||
                 lowName.find("switchu") != std::string::npos)
@@ -1357,8 +1354,8 @@ void LibraryManager::scanWorker(bool includeHomebrew) {
                 if (!isDir) {
                     tryAddNro(entryPath, name, "switch");
                 } else {
-                    // Skip ChrysalisNX/CocoonNX/SwitchU data folders (already excluded & contain lots of asset files)
-                    if (lowDir == "chrysalisnx" || lowDir == "cocoonnx" || lowDir == "switchu" || lowDir == "tinfoil") continue;
+                    // Skip ChrysalisNX/SwitchU data folders (already excluded & contain lots of asset files)
+                    if (lowDir == "chrysalisnx" || lowDir == "switchu" || lowDir == "tinfoil") continue;
                     if (DIR* sub = ::opendir(entryPath.c_str())) {
                         while (struct dirent* sde = ::readdir(sub)) {
                             if (m_stop.load()) break;
@@ -2225,7 +2222,7 @@ std::string LibraryManager::launchEntry(const LibraryEntry& entry, bool& outShou
     }
 
     if (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0) {
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
         return "Launching via qlaunch...";
 #else
         Result rc = appletRequestLaunchApplication(entry.titleId, nullptr);
@@ -2570,4 +2567,4 @@ void LibraryManager::clearMoveFinished() {
     m_moveStatus.finished = false;
 }
 
-} // namespace cocoon
+} // namespace chrysalis

@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <chrono>
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 constexpr size_t kMaxSocStrBytes = 3u * 1024u * 1024u;
@@ -284,7 +284,7 @@ void SocialClient::fetchDiscordSocial(const std::string& companionUrl,
     int online = 0;
     int unread = 0;
 
-    // Path 1: Cocoon-NX PC Companion (Official Discord RPC + Local Social Bridge!)
+    // Path 1: Chrysalis-NX PC Companion (Official Discord RPC + Local Social Bridge!)
     if (!companionUrl.empty()) {
         std::string url = companionUrl;
         while (!url.empty() && url.back() == '/') url.pop_back();
@@ -456,4 +456,4 @@ void SocialClient::workerLoop() {
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

@@ -13,7 +13,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 size_t raWriteStr(void* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -428,12 +428,9 @@ bool RetroAchievementsClient::downloadBadge(const std::string& badgeName, bool u
     const std::string cachePath = std::string(Config::kRaCacheDir) + "/badges/" + fname;
 
     std::error_code ec;
-    for (const std::string& cand : {cachePath, std::string("sdmc:/switch/CocoonNX/cache/ra/badges/") + fname}) {
-        ec.clear();
-        if (fs::is_regular_file(cand, ec) && !ec && fs::file_size(cand, ec) > 64 && !ec) {
-            out = img::decodeFile(cand, 96);
-            if (out.valid()) return true;
-        }
+    if (fs::is_regular_file(cachePath, ec) && !ec && fs::file_size(cachePath, ec) > 64 && !ec) {
+        out = img::decodeFile(cachePath, 96);
+        if (out.valid()) return true;
     }
 
     const std::string url = "https://media.retroachievements.org/Badge/" + fname;
@@ -740,4 +737,4 @@ void RetroAchievementsClient::workerLoop() {
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

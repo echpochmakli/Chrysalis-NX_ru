@@ -115,7 +115,7 @@ public:
     std::string qrStatus() const;   // what the phone did so far
 
     std::vector<Dm> dms(size_t max = 30) const;
-    // Unified Cocoon social list: Friends + DMs sorted Playing -> Unread -> Online -> Idle/DND -> Offline.
+    // Unified Chrysalis social list: Friends + DMs sorted Playing -> Unread -> Online -> Idle/DND -> Offline.
     std::vector<Dm> socialList(size_t max = 50) const;
     int dmMentions() const;
     // Opens (or creates) a 1-on-1 DM with a Discord friend and invokes cb(channelId) on main thread.

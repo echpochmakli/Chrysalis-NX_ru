@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <ctime>
 
-namespace cocoon::clock {
+namespace chrysalis::clock {
 
 // Seed zero-IPC UTC clock + local timezone offset from daemon MenuTimeSeed or one-shot libnx time query.
 void seedTime(uint64_t posixUtc, int32_t tzOffsetSec);
@@ -20,4 +20,4 @@ int32_t tzOffsetSec();
 // Zero-IPC conversion of UTC POSIX seconds to local broken-down time (gmtime_r with tzOffsetSec).
 bool toLocalTm(uint64_t posixUtc, std::tm& outTm);
 
-} // namespace cocoon::clock
+} // namespace chrysalis::clock

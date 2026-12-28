@@ -15,7 +15,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 constexpr uint64_t kNsPerSec  = 1000000000ULL;
@@ -224,11 +224,11 @@ void SystemInfo::pollHardware(bool use24Hour) {
         m_status.wifiStrength = 0;
     }
 
-    const uint64_t nowPosix = cocoon::clock::nowUtcSec();
+    const uint64_t nowPosix = chrysalis::clock::nowUtcSec();
 
     int year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, wday = 0;
     std::tm tmBuf{};
-    if (cocoon::clock::toLocalTm(nowPosix, tmBuf)) {
+    if (chrysalis::clock::toLocalTm(nowPosix, tmBuf)) {
         year   = tmBuf.tm_year + 1900;
         month  = tmBuf.tm_mon + 1;
         day    = tmBuf.tm_mday;
@@ -844,7 +844,7 @@ bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>
         outMsg = buf;
         return false;
     }
-    cocoon::clock::seedTime(utcSec, cocoon::clock::tzOffsetSec());
+    chrysalis::clock::seedTime(utcSec, chrysalis::clock::tzOffsetSec());
     outMsg = "System clock synced via HTTPS (" + formatDate(utcSec) + ")!";
     return true;
 }
@@ -871,7 +871,7 @@ bool SystemInfo::setManualClock(int year, int month, int day, int hour, int minu
         return false;
     }
     Result rcSet = timeSetCurrentTime(TimeType_UserSystemClock, static_cast<u64>(posixOut));
-    int32_t tzOff = cocoon::clock::tzOffsetSec();
+    int32_t tzOff = chrysalis::clock::tzOffsetSec();
     if (R_SUCCEEDED(rcSet)) {
         TimeCalendarTime c2{};
         TimeCalendarAdditionalInfo info{};
@@ -886,7 +886,7 @@ bool SystemInfo::setManualClock(int year, int month, int day, int hour, int minu
         outMsg = buf;
         return false;
     }
-    cocoon::clock::seedTime(posixOut, tzOff);
+    chrysalis::clock::seedTime(posixOut, tzOff);
     outMsg = "System clock updated!";
     return true;
 }
@@ -999,7 +999,7 @@ std::string SystemInfo::formatDate(uint64_t posixSec) {
     if (posixSec == 0) return "--";
     char buf[32]{};
     std::tm tmBuf{};
-    if (cocoon::clock::toLocalTm(posixSec, tmBuf)) {
+    if (chrysalis::clock::toLocalTm(posixSec, tmBuf)) {
         std::snprintf(buf, sizeof(buf), "%d/%d/%04d",
                       tmBuf.tm_mon + 1, tmBuf.tm_mday, tmBuf.tm_year + 1900);
         return buf;
@@ -1007,4 +1007,4 @@ std::string SystemInfo::formatDate(uint64_t posixSec) {
     return "--";
 }
 
-} // namespace cocoon
+} // namespace chrysalis

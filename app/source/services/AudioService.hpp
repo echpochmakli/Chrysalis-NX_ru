@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class SoundId : int {
     Move = 0,
@@ -161,4 +161,4 @@ private:
     mutable std::array<float, kSpectrumBands> m_smoothedBands{};
 };
 
-} // namespace cocoon
+} // namespace chrysalis

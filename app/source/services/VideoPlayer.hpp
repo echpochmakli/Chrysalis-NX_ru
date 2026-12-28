@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 class VideoPlayer {
 public:
@@ -104,4 +104,4 @@ private:
     std::atomic<uint64_t> m_wallStart{0};
 };
 
-} // namespace cocoon
+} // namespace chrysalis

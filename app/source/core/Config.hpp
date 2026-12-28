@@ -5,7 +5,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class VisualMode : int {
     Light = 0,
@@ -14,8 +14,8 @@ enum class VisualMode : int {
 };
 
 enum class HomeLayoutMode : int {
-    HeroShelf    = 0, // Default: Cocoon Hero + Logo + Pills top, Glass Shelf + Dock bottom
-    FullGrid     = 1, // Cocoon full-screen Squircle Grid + Dock
+    HeroShelf    = 0, // Default: Chrysalis Hero + Logo + Pills top, Glass Shelf + Dock bottom
+    FullGrid     = 1, // Chrysalis full-screen Squircle Grid + Dock
     CinemaCovers = 2, // Portrait 600x900 Cover Showcase + Hero Backdrop
     DeckStage    = 3, // SteamOS / PS5-style Stage + Bottom-Left Accent Glow + Left Rail
 };
@@ -64,13 +64,13 @@ struct Config {
     SortMode sortMode = SortMode::LastPlayed;
     BrowserChoice preferredBrowser = BrowserChoice::Auto;
     int shelfRows = 1;            // 1 or 2 rows in HeroShelf mode
-    bool use24HourClock = false;  // false = 12:00 PM (Cocoon default)
+    bool use24HourClock = false;  // false = 12:00 PM (Chrysalis default)
     bool showHomebrewFolder = true;
     bool showPortsRetroOnHome = false; // Toggle whether Ports, Retro forwarders, & Tico ROMs appear on Home/Hero shelf
-    bool autoFetchSgdb = false;   // Off by default: use local SwitchU/Tico/Cocoon caches + bulk Fetch All in [R] menu!
+    bool autoFetchSgdb = false;   // Off by default: use local SwitchU/Tico/Chrysalis caches + bulk Fetch All in [R] menu!
     bool autoCheckUpdates = true; // Check GitHub Releases automatically in the background on startup
     bool autoDayNightTheme = false; // Automatically switch Light (07:00-19:00) / Dark (19:00-07:00)
-    bool lockScreenEnabled = true;  // Show Cocoon wake Lock Screen on resume from sleep
+    bool lockScreenEnabled = true;  // Show Chrysalis wake Lock Screen on resume from sleep
     bool showSocTempPill = false;   // Optional SoC temp & GPU MHz pill in top bar
     bool heroHighQuality = true;    // 1280px vs 960px Hero decode cap
     bool giftWrapNewInstalls = true; // 3DS-style gift wrap for newly installed titles
@@ -89,10 +89,10 @@ struct Config {
     std::string customLockWallpaper;  // Optional custom lock screen image path
     int returnAnimStyle = 0;          // 0=Smooth Shrink, 1=Crossfade, 2=Off
 
-    // v2.0 iiSU / Cocoon / OG Nintendo audio, aesthetic & QoL settings
+    // v2.0 iiSU / Chrysalis / OG Nintendo audio, aesthetic & QoL settings
     int sfxPack = 1;                  // 0=Chrysalis Glass, 1=Plaza Warm, 2=Pocket Crisp, 3=Wii Minimal, 4=Classic RomFS, 5=Custom / SD Sounds
     int ambientBgmMode = 1;           // 0=Off, 1=Auto Fallback, 2=Always Cozy Ambient
-    int accentPreset = 5;             // 0=Cocoon Mint, 1=Wii U Sky, 2=iiSU Violet, 3=Famicom Coral, 4=Sakura Peach, 5=Adaptive Game Art
+    int accentPreset = 5;             // 0=Chrysalis Mint, 1=Wii U Sky, 2=iiSU Violet, 3=Famicom Coral, 4=Sakura Peach, 5=Adaptive Game Art
     int gridColumns = 5;              // Full Grid tile density (4..7 columns)
     int folderPlacement = 0;          // 0=Start, 1=End, 2=Hidden (root HOME view)
     bool showCategoryPills = true;    // iiSU quick category filter pill bar on HOME
@@ -131,7 +131,6 @@ struct Config {
     std::unordered_set<std::string> seenGiftSet;
 
     static constexpr const char* kBaseDir       = "sdmc:/switch/ChrysalisNX";
-    static constexpr const char* kLegacyBase    = "sdmc:/switch/CocoonNX";
     static constexpr const char* kConfigPath    = "sdmc:/switch/ChrysalisNX/config.json";
     static constexpr const char* kOverridePath  = "sdmc:/switch/ChrysalisNX/config.override.json";
     static constexpr const char* kThemesDir     = "sdmc:/switch/ChrysalisNX/themes";
@@ -164,4 +163,4 @@ struct Config {
     static const char* folderPlacementName(int mode);
 };
 
-} // namespace cocoon
+} // namespace chrysalis

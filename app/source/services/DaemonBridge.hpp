@@ -5,13 +5,13 @@
 #include <string>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 // Chrysalis-NX extension commands (backward-compatible with SwitchU daemon; handled by chrysalis-daemon)
-inline constexpr uint32_t kCocoonCmdRebootToHekate        = 47;
-inline constexpr uint32_t kCocoonCmdLaunchHomebrewWithArgs = 48;
-inline constexpr uint32_t kCocoonCmdLaunchShop            = 49;
-inline constexpr uint32_t kCocoonCmdLaunchWebBrowser      = 50;
+inline constexpr uint32_t kChrysalisCmdRebootToHekate        = 47;
+inline constexpr uint32_t kChrysalisCmdLaunchHomebrewWithArgs = 48;
+inline constexpr uint32_t kChrysalisCmdLaunchShop            = 49;
+inline constexpr uint32_t kChrysalisCmdLaunchWebBrowser      = 50;
 
 struct LaunchHomebrewWithArgsPayload {
     char path[0x300];
@@ -29,7 +29,7 @@ static_assert(sizeof(LaunchWebBrowserPayload) == 0x400);
 class DaemonBridge {
 public:
     static bool isQLaunchBuild() {
-#ifdef COCOON_QLAUNCH
+#ifdef CHRYSALIS_QLAUNCH
         return true;
 #else
         return false;
@@ -118,4 +118,4 @@ private:
     switchu::smi::OperationOutcome m_lastFailure{};
 };
 
-} // namespace cocoon
+} // namespace chrysalis

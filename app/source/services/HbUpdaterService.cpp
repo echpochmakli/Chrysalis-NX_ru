@@ -22,7 +22,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 
@@ -618,7 +618,7 @@ bool HbUpdaterService::fetchRepoJson(bool forceRefresh, std::string& outJson, st
     outJson.clear();
     outErr.clear();
 
-    const uint64_t nowUtc = cocoon::clock::nowUtcSec();
+    const uint64_t nowUtc = chrysalis::clock::nowUtcSec();
     if (!forceRefresh) {
         std::string metaStr;
         if (readFileString(kCacheMetaPath, metaStr, 128)) {
@@ -1351,4 +1351,4 @@ void HbUpdaterService::runUpdateAll() {
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

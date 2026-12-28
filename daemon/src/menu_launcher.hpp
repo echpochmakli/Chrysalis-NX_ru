@@ -147,13 +147,7 @@ inline Result prepare() {
     }
     if (kEnableExternalContentLaunch) {
         const uint64_t registerStartedAt = armGetSystemTick();
-        // Prefer ChrysalisNX menu ExeFS, falling back to legacy CocoonNX path so an incremental upgrade never bricks.
         const char* menuExefsPath = "/switch/ChrysalisNX/bin/menu";
-        struct stat st{};
-        if (stat("sdmc:/switch/ChrysalisNX/bin/menu/main", &st) != 0 &&
-            stat("sdmc:/switch/CocoonNX/bin/menu/main", &st) == 0) {
-            menuExefsPath = "/switch/CocoonNX/bin/menu";
-        }
         Result ecsRc = switchu::daemon::registerExternalContent(
             switchu::smi::kMenuTakeoverProgramId, menuExefsPath);
         if (R_FAILED(ecsRc)) {

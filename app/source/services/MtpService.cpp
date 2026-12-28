@@ -7,7 +7,7 @@
 #include <cstring>
 #include <mutex>
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 
@@ -185,4 +185,4 @@ MtpSnapshot MtpService::snapshot() const {
     return out;
 }
 
-} // namespace cocoon
+} // namespace chrysalis

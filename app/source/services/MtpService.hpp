@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <string>
 
-namespace cocoon {
+namespace chrysalis {
 
 enum class MtpTransferOp {
     None,
@@ -41,4 +41,4 @@ private:
     bool m_threadLive = false;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

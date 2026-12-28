@@ -8,7 +8,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 void ensureDirsOnce() {
@@ -24,75 +24,7 @@ void ensureDirsOnce() {
     fs::create_directories(Config::kRaCacheDir, ec);
 }
 
-// Buffered stdio file copy (devkitA64 std::filesystem::copy_file fails on Switch FAT32 sdmc:/)
-bool copyFileBuffered(const std::string& srcPath, const std::string& dstPath) {
-    FILE* in = std::fopen(srcPath.c_str(), "rb");
-    if (!in) return false;
-    FILE* out = std::fopen(dstPath.c_str(), "wb");
-    if (!out) {
-        std::fclose(in);
-        return false;
-    }
-    std::vector<uint8_t> buf(32 * 1024);
-    bool ok = true;
-    while (true) {
-        size_t n = std::fread(buf.data(), 1, buf.size(), in);
-        if (n > 0 && std::fwrite(buf.data(), 1, n, out) != n) {
-            ok = false;
-            break;
-        }
-        if (n < buf.size()) {
-            if (std::ferror(in)) ok = false;
-            break;
-        }
-    }
-    if (std::fflush(out) != 0) ok = false;
-    const bool closeOk = (std::fclose(out) == 0);
-    std::fclose(in);
-    return ok && closeOk;
-}
-
-// Seamless one-time migration (and 0-byte self-heal) from legacy CocoonNX data files to ChrysalisNX
-void migrateLegacyFilesIfNeeded() {
-    std::error_code ec;
-    const fs::path legacyDir(Config::kLegacyBase);
-    if (!fs::is_directory(legacyDir, ec)) return;
-
-    const char* files[] = {
-        "config.json",
-        "yt_auth.json",
-        "yt_playlists.json",
-        "yt_recent.json",
-        "discord.json",
-        "discord_accounts.json",
-    };
-    bool copiedAny = false;
-    for (const char* f : files) {
-        fs::path src = legacyDir / f;
-        fs::path dst = fs::path(Config::kBaseDir) / f;
-        ec.clear();
-        if (!fs::is_regular_file(src, ec) || ec) continue;
-        ec.clear();
-        const uintmax_t srcSz = fs::file_size(src, ec);
-        if (ec || srcSz == 0) continue;
-        ec.clear();
-        const bool dstExists = fs::is_regular_file(dst, ec) && !ec;
-        uintmax_t dstSz = 0;
-        if (dstExists) {
-            ec.clear();
-            dstSz = fs::file_size(dst, ec);
-            if (ec) dstSz = 0;
-        }
-        if (!dstExists || dstSz == 0) {
-            if (copyFileBuffered(src.string(), dst.string())) {
-                copiedAny = true;
-            }
-        }
-    }
-    if (copiedAny) {
-        switchu::commitSdCard("chrysalis_migrate");
-    }
-}
+// Configuration load/save helpers for Chrysalis-NX
 
 bool computeFileSig(const char* path, uint64_t& outSize, uint64_t& outHash) {
     outSize = 0;
@@ -132,7 +64,6 @@ void Config::rebuildLookupSets() {
 
 void Config::load() {
     ensureDirsOnce();
-    migrateLegacyFilesIfNeeded();
 
     sgdbApiKey.clear();
     raUsername.clear();
@@ -216,7 +147,7 @@ void Config::load() {
             if (j.contains("return_anim_style") && j["return_anim_style"].is_number_integer())
                 returnAnimStyle = std::clamp(j["return_anim_style"].get<int>(), 0, 2);
 
-            // v2.0 iiSU / Cocoon / OG Nintendo audio, aesthetic & QoL settings
+            // v2.0 iiSU / Chrysalis / OG Nintendo audio, aesthetic & QoL settings
             if (j.contains("sfx_pack") && j["sfx_pack"].is_number_integer())
                 sfxPack = std::clamp(j["sfx_pack"].get<int>(), 0, 5);
             if (j.contains("ambient_bgm_mode") && j["ambient_bgm_mode"].is_number_integer())
@@ -647,7 +578,7 @@ const char* Config::sfxPackName(int pack) {
 
 const char* Config::accentPresetName(int preset) {
     switch (preset) {
-        case 0: return "Cocoon Mint";
+        case 0: return "Chrysalis Mint";
         case 1: return "Wii U Sky";
         case 2: return "iiSU Violet";
         case 3: return "Famicom Coral";
@@ -666,4 +597,4 @@ const char* Config::folderPlacementName(int mode) {
     }
 }
 
-} // namespace cocoon
+} // namespace chrysalis

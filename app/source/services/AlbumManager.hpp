@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 struct AlbumShot {
     bool useCapsa = false;
@@ -54,9 +54,9 @@ public:
     // Delete screenshot/video from Horizon Album (or filesystem fallback)
     std::string deleteShot(int index);
 
-    // Resolve an Album video entry to a readable SD path for Picnic's MP4 player!
+    // Resolve an Album video entry to a readable SD path for Snapshots's MP4 player!
     std::string resolveVideoPath(int index) const;
-    // Free cached Picnic GPU textures when closing Picnic to preserve 64 MiB VRAM headroom
+    // Free cached Snapshots GPU textures when closing Snapshots to preserve 64 MiB VRAM headroom
     void trimTextures();
 
 private:
@@ -106,4 +106,4 @@ private:
     std::unordered_map<std::string, std::list<LruEntry>::iterator> m_fullMap;
 };
 
-} // namespace cocoon
+} // namespace chrysalis

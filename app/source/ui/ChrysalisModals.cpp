@@ -1,4 +1,4 @@
-#include "ui/CocoonApp.hpp"
+#include "ui/ChrysalisApp.hpp"
 #include <nxui/Application.hpp>
 #include <nxui/core/Input.hpp>
 #include <switch.h>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 namespace fs = std::filesystem;
@@ -199,10 +199,10 @@ std::string formatKbSize(uint64_t kb) {
 } // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 1. COCOON WAKE LOCK SCREEN (Authentic 3-Tap Same-Button + Custom Wallpaper)
+// 1. CHRYSALIS WAKE LOCK SCREEN (Authentic 3-Tap Same-Button + Custom Wallpaper)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::handleLockScreenInput(float dt) {
+void ChrysalisApp::handleLockScreenInput(float dt) {
     auto& in = app().input();
 
     if (m_lockTapTimer > 0.f) {
@@ -275,7 +275,7 @@ void CocoonApp::handleLockScreenInput(float dt) {
     }
 }
 
-void CocoonApp::renderLockScreen(nxui::Renderer& ren) {
+void ChrysalisApp::renderLockScreen(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const bool hasCustomWall = !m_cfg.customLockWallpaper.empty() &&
                                m_lockWallpaperTex && m_lockWallpaperTex->valid();
@@ -314,7 +314,7 @@ void CocoonApp::renderLockScreen(nxui::Renderer& ren) {
     ren.drawText(statBuf, {topPill.center().x - ssz.x * 0.5f, topPill.center().y - ssz.y * 0.5f - 1.f},
                  &m_fonts.body, pal.textPrimary);
 
-    // Big Frosted Cocoon Clock Card
+    // Big Frosted Chrysalis Clock Card
     const nxui::Rect clkCard{(kScreenW - 480.f) * 0.5f, 168.f, 480.f, 224.f};
     draw::drawShadow(ren, clkCard, 32.f, 0.36f);
     if (hasCustomWall) {
@@ -374,13 +374,13 @@ void CocoonApp::renderLockScreen(nxui::Renderer& ren) {
 // 2. QUICK POWER MENU MODAL (SLEEP / RESTART / REBOOT TO HEKATE / POWER OFF)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openPowerMenu() {
+void ChrysalisApp::openPowerMenu() {
     m_powerMenuOpen = true;
     m_powerMenuCursor = 0;
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handlePowerMenuInput(const NavDirs& nav) {
+void ChrysalisApp::handlePowerMenuInput(const NavDirs& nav) {
     auto& in = app().input();
 
     if (in.isDown(nxui::Button::B) || in.isDown(nxui::Button::Plus)) {
@@ -456,7 +456,7 @@ void CocoonApp::handlePowerMenuInput(const NavDirs& nav) {
     }
 }
 
-void CocoonApp::renderPowerMenuModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderPowerMenuModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.66f));
 
@@ -510,7 +510,7 @@ void CocoonApp::renderPowerMenuModal(nxui::Renderer& ren) {
 // 3. MULTI-USER ACCOUNT PICKER MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openAccountPickerForLaunch(const LibraryEntry& entry) {
+void ChrysalisApp::openAccountPickerForLaunch(const LibraryEntry& entry) {
     auto snap = std::make_shared<LibraryEntry>();
     snap->kind         = entry.kind;
     snap->key          = entry.key;
@@ -527,7 +527,7 @@ void CocoonApp::openAccountPickerForLaunch(const LibraryEntry& entry) {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::openAccountPickerForSwitch() {
+void ChrysalisApp::openAccountPickerForSwitch() {
     if (m_sys.accounts().empty()) {
         showToast("No Nintendo Switch user profiles found", 2.2f);
         m_audio.play(SoundId::Back);
@@ -539,7 +539,7 @@ void CocoonApp::openAccountPickerForSwitch() {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleAccountPickerInput(const NavDirs& nav) {
+void ChrysalisApp::handleAccountPickerInput(const NavDirs& nav) {
     auto& in = app().input();
     const auto& accs = m_sys.accounts();
     const int n = std::min(8, static_cast<int>(accs.size()));
@@ -614,7 +614,7 @@ void CocoonApp::handleAccountPickerInput(const NavDirs& nav) {
     }
 }
 
-void CocoonApp::renderAccountPickerModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderAccountPickerModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const auto& accs = m_sys.accounts();
     const int n = std::min(8, static_cast<int>(accs.size()));
@@ -697,7 +697,7 @@ void CocoonApp::renderAccountPickerModal(nxui::Renderer& ren) {
 // 4. 4-PART ARTWORK STUDIO (HERO / LOGO / COVER / LOCAL SD + WRONG GAME SEARCH)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openArtPickerModal(const std::string& key, uint64_t titleId,
+void ChrysalisApp::openArtPickerModal(const std::string& key, uint64_t titleId,
                                    const std::string& title, bool isLogo) {
     if (const LibraryEntry* e = m_lib.findByKey(key)) {
         openArtStudioModal(*e, isLogo ? 1 : 0);
@@ -710,11 +710,11 @@ void CocoonApp::openArtPickerModal(const std::string& key, uint64_t titleId,
     openArtStudioModal(req, isLogo ? 1 : 0);
 }
 
-void CocoonApp::openArtStudioModal(const LibraryEntry& entry, int initialTab) {
+void ChrysalisApp::openArtStudioModal(const LibraryEntry& entry, int initialTab) {
     openArtStudioModal(ArtRequest::fromEntry(entry), initialTab);
 }
 
-void CocoonApp::openArtStudioModal(const ArtRequest& req, int initialTab) {
+void ChrysalisApp::openArtStudioModal(const ArtRequest& req, int initialTab) {
     m_artPickerOpen = true;
     m_artPickerTab = std::clamp(initialTab, 0, 3);
     m_artPickerIsLogo = (m_artPickerTab == 1);
@@ -742,7 +742,7 @@ void CocoonApp::openArtStudioModal(const ArtRequest& req, int initialTab) {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleArtPickerInput(const NavDirs& nav) {
+void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
     auto& in = app().input();
 
     auto switchTab = [&](int nextTab) {
@@ -1059,7 +1059,7 @@ void CocoonApp::handleArtPickerInput(const NavDirs& nav) {
     }
 }
 
-void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.74f));
 
@@ -1273,27 +1273,50 @@ void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
             if (curRow >= m_artPickerScroll + kVisRows) m_artPickerScroll = curRow - kVisRows + 1;
             m_artPickerScroll = std::clamp(m_artPickerScroll, 0, std::max(0, totalRows - kVisRows));
 
-            // HeliumNX-exact wanted preview list: visible rows -> 1 row below -> 1 row above
-            std::vector<std::pair<std::string, std::string>> wanted;
-            wanted.reserve(static_cast<size_t>((kVisRows + 2) * kCols));
-            auto pushWantedRow = [&](int row) {
-                if (row < 0 || row >= totalRows) return;
-                for (int c = 0; c < kCols; ++c) {
-                    const int idx = row * kCols + c;
-                    if (idx >= n) break;
-                    const std::string& thumb = !cands[idx].thumbUrl.empty() ? cands[idx].thumbUrl : cands[idx].url;
-                    if (!thumb.empty()) {
-                        wanted.emplace_back(thumb, cands[idx].url);
+            // HeliumNX-exact wanted preview list: visible rows -> 1 row below -> 1 row above.
+            // Only push when scroll/tab/candidates change (or every 2s for 6s failed retries),
+            // instead of allocating & locking m_candMutex 60x/sec every render frame!
+            static uint64_t    s_lastWantedCandVer  = ~0ULL;
+            static int         s_lastWantedTab      = -1;
+            static int         s_lastWantedScroll   = -1;
+            static int         s_lastWantedCount    = -1;
+            static std::string s_lastWantedKey;
+            static float       s_lastWantedPushTime = -10.f;
+            const uint64_t curCandVer = m_sgdb.candidateVersion();
+            if (s_lastWantedCandVer != curCandVer ||
+                s_lastWantedTab != m_artPickerTab ||
+                s_lastWantedScroll != m_artPickerScroll ||
+                s_lastWantedCount != n ||
+                s_lastWantedKey != m_artEntry.key ||
+                (m_time - s_lastWantedPushTime) >= 2.0f) {
+                s_lastWantedCandVer  = curCandVer;
+                s_lastWantedTab      = m_artPickerTab;
+                s_lastWantedScroll   = m_artPickerScroll;
+                s_lastWantedCount    = n;
+                s_lastWantedKey      = m_artEntry.key;
+                s_lastWantedPushTime = m_time;
+
+                std::vector<std::pair<std::string, std::string>> wanted;
+                wanted.reserve(static_cast<size_t>((kVisRows + 2) * kCols));
+                auto pushWantedRow = [&](int row) {
+                    if (row < 0 || row >= totalRows) return;
+                    for (int c = 0; c < kCols; ++c) {
+                        const int idx = row * kCols + c;
+                        if (idx >= n) break;
+                        const std::string& thumb = !cands[idx].thumbUrl.empty() ? cands[idx].thumbUrl : cands[idx].url;
+                        if (!thumb.empty()) {
+                            wanted.emplace_back(thumb, cands[idx].url);
+                        }
                     }
+                };
+                const int visEnd = std::min(totalRows, m_artPickerScroll + kVisRows);
+                for (int r = m_artPickerScroll; r < visEnd; ++r) {
+                    pushWantedRow(r);
                 }
-            };
-            const int visEnd = std::min(totalRows, m_artPickerScroll + kVisRows);
-            for (int r = m_artPickerScroll; r < visEnd; ++r) {
-                pushWantedRow(r);
+                pushWantedRow(m_artPickerScroll + kVisRows);
+                pushWantedRow(m_artPickerScroll - 1);
+                m_sgdb.setWantedCandidateThumbs(wanted);
             }
-            pushWantedRow(m_artPickerScroll + kVisRows);
-            pushWantedRow(m_artPickerScroll - 1);
-            m_sgdb.setWantedCandidateThumbs(wanted);
 
             const float gapX = 16.f, gapY = 16.f;
             const float gridW = body.width - (totalRows > kVisRows ? 16.f : 0.f);
@@ -1469,7 +1492,7 @@ void CocoonApp::renderArtPickerModal(nxui::Renderer& ren) {
 // 5. LIVE HERO CROP / PAN / ZOOM / DIM EDITOR MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openHeroCropEditor(const std::string& key, const std::string& title) {
+void ChrysalisApp::openHeroCropEditor(const std::string& key, const std::string& title) {
     m_heroCropOpen = true;
     m_heroCropKey = key;
     m_heroCropTitle = title;
@@ -1478,7 +1501,7 @@ void CocoonApp::openHeroCropEditor(const std::string& key, const std::string& ti
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleHeroCropInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleHeroCropInput(const NavDirs& nav, float dt) {
     auto& in = app().input();
 
     if (in.isDown(nxui::Button::B)) {
@@ -1523,7 +1546,7 @@ void CocoonApp::handleHeroCropInput(const NavDirs& nav, float dt) {
     if (in.isHeld(nxui::Button::R))  m_heroCropDraft.dim  = std::clamp(m_heroCropDraft.dim  + dt * 0.40f, 0.0f, 0.6f);
 }
 
-void CocoonApp::renderHeroCropModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderHeroCropModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.78f));
 
@@ -1565,7 +1588,7 @@ void CocoonApp::renderHeroCropModal(nxui::Renderer& ren) {
 // 6. CUSTOM FOLDER ASSIGNMENT PICKER MODAL (Fixes #234 customOrder Shift Bug!)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openFolderPickerForEntry(const std::string& key, const std::string& title) {
+void ChrysalisApp::openFolderPickerForEntry(const std::string& key, const std::string& title) {
     m_folderPickerOpen = true;
     m_folderPickerCursor = 0;
     m_folderPickerScroll = 0;
@@ -1574,7 +1597,7 @@ void CocoonApp::openFolderPickerForEntry(const std::string& key, const std::stri
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleFolderPickerInput(const NavDirs& nav) {
+void ChrysalisApp::handleFolderPickerInput(const NavDirs& nav) {
     auto& in = app().input();
     if (in.isDown(nxui::Button::B)) {
         m_folderPickerOpen = false;
@@ -1673,7 +1696,7 @@ void CocoonApp::handleFolderPickerInput(const NavDirs& nav) {
     }
 }
 
-void CocoonApp::renderFolderPickerModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderFolderPickerModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.68f));
 
@@ -1751,7 +1774,7 @@ void CocoonApp::renderFolderPickerModal(nxui::Renderer& ren) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 namespace {
-CompanionCallbacks buildCompanionCallbacks(CocoonApp* /*app*/,
+CompanionCallbacks buildCompanionCallbacks(ChrysalisApp* /*app*/,
                                            const LibraryEntry* sel,
                                            const Config& cfg,
                                            AlbumManager& album) {
@@ -1762,7 +1785,7 @@ CompanionCallbacks buildCompanionCallbacks(CocoonApp* /*app*/,
         cb.activeGameTitle = LibraryManager::displayTitle(*sel, cfg);
     }
 
-    // Bridge Picnic AlbumManager cleanly when scanned; otherwise CompanionServer runs its own caps:a + SD scan
+    // Bridge Snapshots AlbumManager cleanly when scanned; otherwise CompanionServer runs its own caps:a + SD scan
     if (album.totalCount() > 0) {
         cb.listAlbum = [&album]() -> std::vector<CompanionAlbumItem> {
             auto shots = album.shotsSnapshot();
@@ -1862,7 +1885,7 @@ CompanionCallbacks buildCompanionCallbacks(CocoonApp* /*app*/,
 }
 } // namespace
 
-void CocoonApp::openCompanionModal() {
+void ChrysalisApp::openCompanionModal() {
     m_quickDrawerSlide = 0.f;
     m_overlay = OverlayScreen::Companion;
     m_companionCursor = 0;
@@ -1879,7 +1902,7 @@ void CocoonApp::openCompanionModal() {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleCompanionInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleCompanionInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -1948,7 +1971,7 @@ void CocoonApp::handleCompanionInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderCompanionModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderCompanionModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const CompanionStatus st = m_companion.status();
 
@@ -2027,7 +2050,7 @@ void CocoonApp::renderCompanionModal(nxui::Renderer& ren) {
     const Feat feats[3] = {
         {draw::icon::kKey,      "Paste SteamGridDB, RetroAchievements & Discord API keys", pal.accentMint},
         {draw::icon::kHeroView, "Upload Home Wallpapers, Lock Screens & Custom Heroes/Logos (auto HEIC/WebP)", pal.badgeTime},
-        {draw::icon::kPicnic,   "Browse & download Picnic screenshots and MP4 gameplay videos", pal.badgeTrophy},
+        {draw::icon::kSnapshots,   "Browse & download Snapshots screenshots and MP4 gameplay videos", pal.badgeTrophy},
     };
     float fy = featCard.y + 40.f;
     for (const auto& f : feats) {
@@ -2110,7 +2133,7 @@ bool isExcludedPickUtility(const LibraryEntry& e) {
 
     static constexpr const char* kSubstrTokens[] = {
         "hbmenu", "homebrew menu", "sphaira", "tinfoil", "awoo", "goldleaf",
-        "jksv", "chrysalis", "cocoon", "cardsnx", "switchu", "heliumnx",
+        "jksv", "chrysalis", "cardsnx", "switchu", "heliumnx",
         "fizeau", "sys-clk", "edizon", "ftpd", "retroarch",
         "aio-switch-updater", "nxdumptool", "checkpoint", "daybreak",
         "tinwoo", "hekate", "chromium", "browsenx", "netsurf", "brewser",
@@ -2301,7 +2324,7 @@ void rebuildPickPoolAndSpin(Config& cfg,
 }
 } // namespace
 
-void CocoonApp::openPickForMe() {
+void ChrysalisApp::openPickForMe() {
     m_quickDrawerSlide = 0.f;
     m_overlay = OverlayScreen::PickForMe;
     m_pickFilter = PickForMeFilter::All;
@@ -2313,7 +2336,7 @@ void CocoonApp::openPickForMe() {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handlePickForMeInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handlePickForMeInput(const NavDirs& nav, float dt) {
     auto& in = app().input();
 
     // Update roulette reel deceleration physics
@@ -2427,7 +2450,7 @@ void CocoonApp::handlePickForMeInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderPickForMeModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.74f));
 
@@ -2506,7 +2529,7 @@ void CocoonApp::renderPickForMeModal(nxui::Renderer& ren) {
         if (e) {
             m_lib.requestIcon(*const_cast<LibraryEntry*>(e));
             const bool isCenter = (absDist < 0.45f);
-            draw::drawCocoonGameTile(ren, tr, *e, isCenter && !m_pickSpinning, m_time, pal, m_fonts,
+            draw::drawChrysalisGameTile(ren, tr, *e, isCenter && !m_pickSpinning, m_time, pal, m_fonts,
                                      m_cfg.isFavorite(e->titleId), -1, isEntrySuspended(*e), false,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e->key));
         }
@@ -2537,7 +2560,7 @@ void CocoonApp::renderPickForMeModal(nxui::Renderer& ren) {
         m_lib.requestIcon(*const_cast<LibraryEntry*>(winner));
         const float icSz = 104.f + 6.f * std::sin(pop * 3.14159f);
         const nxui::Rect icR{winCard.x + 22.f, winCard.center().y - icSz * 0.5f, icSz, icSz};
-        draw::drawCocoonGameTile(ren, icR, *winner, true, m_time, pal, m_fonts,
+        draw::drawChrysalisGameTile(ren, icR, *winner, true, m_time, pal, m_fonts,
                                  m_cfg.isFavorite(winner->titleId), -1, isEntrySuspended(*winner), false,
                                  m_cfg.showPlatformBadges, m_cfg.getGameStatus(winner->key));
 
@@ -2594,7 +2617,7 @@ void CocoonApp::renderPickForMeModal(nxui::Renderer& ren) {
 // 9. v2.0 ATMOSPHERE SYSMODULES MANAGER MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openSysmodulesModal() {
+void ChrysalisApp::openSysmodulesModal() {
     m_quickDrawerSlide = 0.f;
     m_overlay = OverlayScreen::Sysmodules;
     m_sysmodules.refresh();
@@ -2604,7 +2627,7 @@ void CocoonApp::openSysmodulesModal() {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -2691,7 +2714,7 @@ void CocoonApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderSysmodulesModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.72f));
 
@@ -2823,7 +2846,7 @@ void CocoonApp::renderSysmodulesModal(nxui::Renderer& ren) {
 // 10. v2.0 HB APP STORE .NRO UPDATER MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openHbUpdaterModal() {
+void ChrysalisApp::openHbUpdaterModal() {
     m_quickDrawerSlide = 0.f;
     m_overlay = OverlayScreen::HbUpdater;
     m_hbCursor = 0;
@@ -2837,7 +2860,7 @@ void CocoonApp::openHbUpdaterModal() {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -2947,7 +2970,7 @@ void CocoonApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderHbUpdaterModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.72f));
 
@@ -3135,7 +3158,7 @@ void CocoonApp::renderHbUpdaterModal(nxui::Renderer& ren) {
 // 11. v2.0 CONFIG BACKUP & RESTORE MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openBackupsModal() {
+void ChrysalisApp::openBackupsModal() {
     m_quickDrawerSlide = 0.f;
     m_overlay = OverlayScreen::Backups;
     m_backupList = m_backup.listBackups();
@@ -3144,7 +3167,7 @@ void CocoonApp::openBackupsModal() {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleBackupsInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleBackupsInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -3248,7 +3271,7 @@ void CocoonApp::handleBackupsInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderBackupsModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.72f));
 
@@ -3393,7 +3416,7 @@ std::vector<PlayStatSummary> buildPlaytimeRanking(SystemInfo& sys, const Library
 }
 } // namespace
 
-void CocoonApp::openPlaytimeChartModal() {
+void ChrysalisApp::openPlaytimeChartModal() {
     m_quickDrawerSlide = 0.f;
     m_overlay = OverlayScreen::PlaytimeChart;
     m_playtimeRange = 0;
@@ -3403,7 +3426,7 @@ void CocoonApp::openPlaytimeChartModal() {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -3494,7 +3517,7 @@ void CocoonApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.72f));
 
@@ -3645,4 +3668,4 @@ void CocoonApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
                  {card.x + 28.f, card.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 }
 
-} // namespace cocoon
+} // namespace chrysalis

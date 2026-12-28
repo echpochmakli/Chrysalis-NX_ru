@@ -1,4 +1,4 @@
-#include "ui/CocoonApp.hpp"
+#include "ui/ChrysalisApp.hpp"
 #include "third_party/qrcodegen.hpp"
 #include <nxui/Application.hpp>
 #include <nxui/core/Input.hpp>
@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 constexpr float kScreenW = 1280.f;
@@ -31,7 +31,7 @@ std::string normSearch(const std::string& s) {
     return out;
 }
 
-nxui::Color statusColor(const std::string& st, const CocoonPalette& pal) {
+nxui::Color statusColor(const std::string& st, const ChrysalisPalette& pal) {
     if (st == "online") return pal.accentMint;
     if (st == "dnd")    return nxui::Color(0xF25C68FFu);
     if (st == "idle")   return nxui::Color(0xF6B338FFu);
@@ -90,7 +90,7 @@ std::string utf8Initial(const std::string& s) {
     return s.substr(start, len);
 }
 
-// Native Cocoon On-Screen Keyboard layout (zero Horizon swkbdShow!)
+// Native Chrysalis On-Screen Keyboard layout (zero Horizon swkbdShow!)
 struct KbdRowSpec {
     const char* keys[10];
     int count;
@@ -125,7 +125,7 @@ const KbdRowSpec* kbdRowsFor(bool shift, bool symbols) {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-const LibraryEntry* CocoonApp::findLibraryEntryMatchingActivity(const std::string& activity) const {
+const LibraryEntry* ChrysalisApp::findLibraryEntryMatchingActivity(const std::string& activity) const {
     if (activity.size() < 3) return nullptr;
     const std::string na = normSearch(activity);
     if (na.size() < 3) return nullptr;
@@ -141,7 +141,7 @@ const LibraryEntry* CocoonApp::findLibraryEntryMatchingActivity(const std::strin
     return nullptr;
 }
 
-void CocoonApp::refreshSocialCaches() {
+void ChrysalisApp::refreshSocialCaches() {
     const bool dcReady = (m_discord.state() == DiscordService::State::Ready);
     const uint64_t ver = m_discord.version();
     if (!dcReady) {
@@ -194,7 +194,7 @@ void CocoonApp::refreshSocialCaches() {
     }
 }
 
-void CocoonApp::openSocialDrawer(bool jumpToAlert) {
+void ChrysalisApp::openSocialDrawer(bool jumpToAlert) {
     m_socialOpen = true;
     m_socialQrModal = false;
     m_quickReplyOpen = false;
@@ -216,7 +216,7 @@ void CocoonApp::openSocialDrawer(bool jumpToAlert) {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::openDiscordChat(Snowflake channelId, const std::string& title,
+void ChrysalisApp::openDiscordChat(Snowflake channelId, const std::string& title,
                                 const std::string& avatarUrl, const std::string& subtitle) {
     if (!channelId) return;
     m_activeChannelId = channelId;
@@ -230,7 +230,7 @@ void CocoonApp::openDiscordChat(Snowflake channelId, const std::string& title,
     m_discord.openChannel(channelId);
 }
 
-void CocoonApp::openKeyboard(const std::string& prompt,
+void ChrysalisApp::openKeyboard(const std::string& prompt,
                              std::function<void(const std::string&)> onSubmit,
                              bool allowEmpty) {
     m_kbdOpen = true;
@@ -249,7 +249,7 @@ void CocoonApp::openKeyboard(const std::string& prompt,
 // Input: [L] Social & Live Discord Drawer + Right-Side Chat Card
 // ─────────────────────────────────────────────────────────────────────────────
 
-void CocoonApp::handleSocialInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -325,7 +325,7 @@ void CocoonApp::handleSocialInput(const NavDirs& nav, float dt) {
             return;
         }
         if (in.isDown(nxui::Button::X)) {
-            // Token Sign-In using native Cocoon On-Screen Keyboard (Tier B!)
+            // Token Sign-In using native Chrysalis On-Screen Keyboard (Tier B!)
             m_socialQrModal = false;
             openKeyboard("Enter Discord User Session Token...", [this](const std::string& tok) {
                 m_discord.signInWithUserToken(tok);
@@ -387,7 +387,7 @@ void CocoonApp::handleSocialInput(const NavDirs& nav, float dt) {
         return -1;
     };
 
-    // Touch handling across both Left Cocoon Rail and Right Chat Card
+    // Touch handling across both Left Chrysalis Rail and Right Chat Card
     if (in.touchUp() && in.touchDuration() < 0.35f) {
         const float tx = in.touchX(), ty = in.touchY();
         // Tap outside both cards -> close
@@ -565,7 +565,7 @@ void CocoonApp::handleSocialInput(const NavDirs& nav, float dt) {
         return;
     }
 
-    // ── Focus 0: Left Cocoon Social Rail ─────────────────────────────────────
+    // ── Focus 0: Left Chrysalis Social Rail ─────────────────────────────────────
     if (in.isDown(nxui::Button::B)) {
         if (m_socialTab == 1 && m_selectedGuildId != 0) {
             m_selectedGuildId = 0;
@@ -722,10 +722,10 @@ void CocoonApp::handleSocialInput(const NavDirs& nav, float dt) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Input & Render: Native Cocoon On-Screen Keyboard (ZERO swkbdShow!)
+// Input & Render: Native Chrysalis On-Screen Keyboard (ZERO swkbdShow!)
 // ─────────────────────────────────────────────────────────────────────────────
 
-void CocoonApp::handleKeyboardInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleKeyboardInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
     const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols);
@@ -872,7 +872,7 @@ void CocoonApp::handleKeyboardInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderKeyboardOverlay(nxui::Renderer& ren) {
+void ChrysalisApp::renderKeyboardOverlay(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols);
 
@@ -918,7 +918,7 @@ void CocoonApp::renderKeyboardOverlay(nxui::Renderer& ren) {
     ren.drawText("Send", {sendBtn.x + 48.f, sendBtn.center().y - 10.f}, &m_fonts.body,
                  canSend ? nxui::Color::white() : pal.textMuted);
 
-    // 4 Rows of crisp rounded Cocoon keys
+    // 4 Rows of crisp rounded Chrysalis keys
     const float innerX = card.x + 18.f;
     const float innerW = card.width - 36.f;
     const float gridTop = card.y + 80.f;
@@ -972,7 +972,7 @@ void CocoonApp::renderKeyboardOverlay(nxui::Renderer& ren) {
 // Render: Live Incoming Discord DM / Mention Alert Banner right on HOME!
 // ─────────────────────────────────────────────────────────────────────────────
 
-void CocoonApp::renderDiscordAlertBanner(nxui::Renderer& ren) {
+void ChrysalisApp::renderDiscordAlertBanner(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const float alpha = std::clamp(m_discordAlertTimer * 2.2f, 0.f, 1.f);
     const float slide = std::clamp((6.5f - m_discordAlertTimer) * 6.5f, 0.f, 1.f);
@@ -1006,10 +1006,10 @@ void CocoonApp::renderDiscordAlertBanner(nxui::Renderer& ren) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Render: [L] Cocoon Social & Live Discord Drawer (exact discord_social.png!)
+// Render: [L] Chrysalis Social & Live Discord Drawer (exact discord_social.png!)
 // ─────────────────────────────────────────────────────────────────────────────
 
-void CocoonApp::renderSocialDrawer(nxui::Renderer& ren) {
+void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
     refreshSocialCaches();
     const auto& pal = m_theme.palette();
     const auto st = m_discord.state();
@@ -1126,7 +1126,7 @@ void CocoonApp::renderSocialDrawer(nxui::Renderer& ren) {
         ++shownAv;
     }
 
-    // 3. Cocoon Pill Service Switcher Bar + Right Circular [Y] Account/QR Button (exact discord_social.png!)
+    // 3. Chrysalis Pill Service Switcher Bar + Right Circular [Y] Account/QR Button (exact discord_social.png!)
     const float barY = (shownAv > 0) ? (panel.y + 142.f) : (panel.y + 84.f);
     const nxui::Rect tabBar{panel.x + 18.f, barY, panel.width - 88.f, 44.f};
     ren.drawRoundedRect(tabBar, pal.cardSubtle, 22.f);
@@ -1318,7 +1318,7 @@ void CocoonApp::renderSocialDrawer(nxui::Renderer& ren) {
                 ren.drawRoundedRect(row, nxui::Color(0x5865F228u), 14.f);
                 ren.drawRoundedRectOutline(row, nxui::Color(0x5865F299u), 14.f, 1.2f);
             } else if (isGame) {
-                // Soft Cocoon tinted banner behind friends playing a game (matching discord_social.png!)
+                // Soft Chrysalis tinted banner behind friends playing a game (matching discord_social.png!)
                 ren.drawGradientRect(row, pal.accentMint.withAlpha(0.08f), nxui::Color(0x5865F21Cu));
             }
 
@@ -1483,13 +1483,13 @@ void CocoonApp::renderSocialDrawer(nxui::Renderer& ren) {
     ren.drawText("A: Chat  •  ZL/ZR: Tabs  •  -: Switch User  •  Y: Discord  •  L: Close",
                  {panel.x + 18.f, panel.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 
-    // 5. Right-Side Floating Cocoon Live Chat Card!
+    // 5. Right-Side Floating Chrysalis Live Chat Card!
     if (m_chatSlide > 0.01f && m_activeChannelId != 0) {
         renderDiscordChatPane(ren, m_chatSlide);
     }
 }
 
-void CocoonApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
+void ChrysalisApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
     const auto& pal = m_theme.palette();
     const float w = 768.f;
     const float x = 496.f + (1.f - slide) * 160.f;
@@ -1677,4 +1677,4 @@ void CocoonApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
                  {card.x + 24.f, card.bottom() - 22.f}, &m_fonts.micro, pal.textMuted);
 }
 
-} // namespace cocoon
+} // namespace chrysalis

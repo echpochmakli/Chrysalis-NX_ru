@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 
@@ -167,7 +167,7 @@ const char* monthShort(int mon1to12) {
 std::string formatLocalDateLabel(uint64_t utcSec) {
     if (utcSec == 0) return "Unknown date";
     std::tm tmBuf{};
-    if (!cocoon::clock::toLocalTm(utcSec, tmBuf)) return "Unknown date";
+    if (!chrysalis::clock::toLocalTm(utcSec, tmBuf)) return "Unknown date";
     int hr12 = tmBuf.tm_hour % 12;
     if (hr12 == 0) hr12 = 12;
     char buf[48]{};
@@ -183,7 +183,7 @@ std::string formatLocalDateLabel(uint64_t utcSec) {
 
 std::string formatTimestampPrefix(uint64_t utcSec) {
     std::tm tmBuf{};
-    if (utcSec != 0 && cocoon::clock::toLocalTm(utcSec, tmBuf)) {
+    if (utcSec != 0 && chrysalis::clock::toLocalTm(utcSec, tmBuf)) {
         char buf[80]{};
         std::snprintf(buf, sizeof(buf), "%04d%02d%02d_%02d%02d%02d",
                       tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
@@ -336,7 +336,7 @@ bool BackupService::createBackup(const std::string& label,
         return false;
     }
 
-    const uint64_t nowUtc = cocoon::clock::nowUtcSec();
+    const uint64_t nowUtc = chrysalis::clock::nowUtcSec();
     const std::string safeLbl = sanitizeLabel(label);
     const std::string baseId = formatTimestampPrefix(nowUtc) + "_" + safeLbl;
 
@@ -795,4 +795,4 @@ void BackupService::clearUsb30RebootNeeded() {
     m_usb30RebootNeeded = false;
 }
 
-} // namespace cocoon
+} // namespace chrysalis

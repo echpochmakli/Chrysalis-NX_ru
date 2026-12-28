@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b> · <b>v2.0.0</b></i><br/>
-  <i>Built with gratitude to <b>SwitchU</b>, <b>CardsNX / HomeNX</b>, <b>HeliumNX</b>, <b>Sphaira</b>, <b>uLaunch</b>, <b>Switube</b>, <b>SwitchCord</b> &amp; <b>Tico</b> — and aesthetically inspired by <b>iiSU</b> &amp; <b>Cocoon</b>.</i>
+  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b> · <b>v2.1.0</b></i><br/>
+  <i>Independent custom HOME menu built with gratitude to <b>SwitchU</b>, <b>CardsNX / HomeNX</b>, <b>HeliumNX</b>, <b>Sphaira</b>, <b>uLaunch</b>, <b>Switube</b>, <b>SwitchCord</b> &amp; <b>Tico</b>.</i>
 </p>
 
 ---
@@ -29,20 +29,20 @@
 | :---: | :---: |
 | ![Chrysalis Game Info & Media](assets/screenshots/game-info.jpg) | ![Chrysalis RetroAchievements](assets/screenshots/achievements.jpg) |
 
-| Complete System Settings & USB MTP | Picnic Media Gallery & Video Player |
+| Complete System Settings & USB MTP | Snapshots Media Gallery & Video Player |
 | :---: | :---: |
-| ![Chrysalis System Settings](assets/screenshots/settings.jpg) | ![Chrysalis Picnic Gallery](assets/screenshots/picnic-gallery.jpg) |
+| ![Chrysalis System Settings](assets/screenshots/settings.jpg) | ![Chrysalis Snapshots Gallery](assets/screenshots/snapshots-gallery.jpg) |
 
 ---
 
 ## Highlights (v2.0.0)
 
 - **4 Home Layouts, Moveable Icons & Visual Modes** — Switch live between **Hero + Glass Shelf** (full-bleed hero artwork, clean game logos, 1 or 2 shelf rows), **Full Squircle Grid** (with **3DS-style 4–7 column live zoom**), **Cinema Cover Flow** (600×900 portrait covers), and **Deck / Stage**. Includes **Light**, **Dark**, **Frosted Glass**, **Auto Day/Night**, custom **SD Theme Packs**, and **persistent drag/controller icon reordering** (hold `A` or long-press & drag any game or folder tile).
-- **iiSU + Cocoon + OG Nintendo Polish** — Glossy specular glass bevels, spring-physics tile pop & gliding focus ring, **2×2 live folder peek thumbnails**, corner platform micro-badges, **Quick Category Filter** pill bar, `ZL`/`ZR` fast page-skip + **A–Z alpha scrubber**, tactile **HD Rumble haptics**, **Cozy boot/wake greeting pill**, and **4 Original Procedural Retro-Nintendo-Inspired SFX Packs** (*Chrysalis Glass*, *Plaza Warm*, *Pocket Crisp*, *Wii Minimal*) plus time-of-day **Cozy Ambient BGM** — 100% clean-room synthesized with zero copyrighted Nintendo audio.
+- **Modern-Retro Handheld Polish** — Glossy specular glass bevels, spring-physics tile pop & gliding focus ring, **2×2 live folder peek thumbnails**, corner platform micro-badges, **Quick Category Filter** pill bar, `ZL`/`ZR` fast page-skip + **A–Z alpha scrubber**, tactile **HD Rumble haptics**, **Cozy boot/wake greeting pill**, and **4 Original Procedural Retro-Nintendo-Inspired SFX Packs** (*Chrysalis Glass*, *Plaza Warm*, *Pocket Crisp*, *Wii Minimal*) plus time-of-day **Cozy Ambient BGM** — 100% clean-room synthesized with zero copyrighted Nintendo audio.
 - **Zero-Key Instant Art + SteamGridDB v2 Engine + 4-Part Art Studio** — Instant out-of-the-box artwork with no API key required via Steam Store CDN, `nlib.cc` / `tinfoil.media`, and `libretro-thumbnails`. Pair with a free SteamGridDB key (or auto-imported existing CardsNX / HeliumNX / SwitchU keys & caches) for CardsNX/HeliumNX-inspired Roman-numeral & sequel-safe matching, quality scoring, DMCA placeholder rejection, `busiestX()` subject-aware framing, `clearBackground()` / `trimClear()` logo baking, dynamic per-game accent glow, a **4-Part Artwork Studio** (`Hero / Logo / Cover / Local SD`), **`Y` "Wrong Game? Search SGDB"** overrides, and per-game **RetroAchievements** progress.
 - **`R`-Button Quick Control Center Drawer & `-` Instant Game Quick-Actions Popover** — Press `R` anywhere on HOME for an instant glass drawer featuring Brightness, decoupled **HOME BGM vs YouTube Music** volume sliders, Wi-Fi / Airplane / Bluetooth Audio toggles, **live SoC temperature with a 60°C thermal alert**, live **Layout / SFX Pack / Accent** switchers, **Now Playing + 32-band FFT music visualizer**, and a 4-tile **Power bar** (Sleep / Reboot / Hekate / Shutdown). Press `-` on any tile for an instant **Game Quick-Actions** popover.
 - **Power-User Suite** — Everything you need right on HOME:
-  - **QR Phone-to-Switch LAN Companion:** Scan a QR code from your phone over local Wi-Fi to paste API keys (SteamGridDB / RetroAchievements / Discord), upload HEIC-converted wallpapers, lock-screen art, and custom game heroes, or browse & download Picnic screenshots/MP4s.
+  - **QR Phone-to-Switch LAN Companion:** Scan a QR code from your phone over local Wi-Fi to paste API keys (SteamGridDB / RetroAchievements / Discord), upload HEIC-converted wallpapers, lock-screen art, and custom game heroes, or browse & download Snapshots screenshots/MP4s.
   - **Library & Play Analytics:** **"Pick for Me"** weighted backlog roulette, per-game **Completion Status** tags (*Playing / Backlog / Beaten / 100% / Dropped*), and a **Most Played** visual bar chart & lifetime play-time stats.
   - **System & Homebrew Maintenance:** **Sysmodules Manager** (`boot2.flag` toggle with brick-proof core protect-list), **HB App Store `.nro` Updater**, **Config Backup & Restore** (with automatic pre-restore snapshots), and a safe **USB 3.0** toggle (`system_settings.ini` with automatic `.original.ini` backup).
   - **Display & Battery Craftsmanship:** Custom **Lock Screen wallpaper**, seamless **return-from-game capture transition**, gentle **OLED idle dimming**, and **3-tier deep-idle battery saving**.
@@ -53,7 +53,7 @@
 - **Built-in YouTube Music Player** — Background music streaming (keeps playing while browsing!), **Speed Dial**, **Recently Played**, **Repeat / Shuffle / Queue**, **Offline `.aac` Downloads**, and optional **Google TV OAuth QR / Browser Cookie** sign-in with **2-way YouTube playlist sync**.
 - **Integrated Discord Client & Optional Rich Presence** — Built-in **Social Drawer** for DMs, servers, channels, message composer, QR code / token login, and optional **opt-in** in-game Discord Rich Presence (disabled by default in Settings).
 - **Tico Retro ROMs & Universal Detection** — Auto-discovers installed Switch titles, homebrew `.nro` apps, forwarder deduplication, and **Tico** retro ROMs (`sdmc:/tico/roms/<system>/` and `sdmc:/roms/<system>/`) with dynamic `module.json` core lookup — launching **PS2 (`tico-nethersx2`)**, **PSP (`tico-ppsspp`)**, **3DS**, **DS**, **GBA**, **SNES**, **N64**, **PS1**, **GameCube/Wii**, and more directly in **Full-RAM** mode.
-- **Picnic Media Viewer** — Full-screen screenshot gallery & hardware-accelerated FFmpeg video capture player with per-game filtering and quick sharing.
+- **Snapshots Media Viewer** — Full-screen screenshot gallery & hardware-accelerated FFmpeg video capture player with per-game filtering and quick sharing.
 
 ---
 
@@ -129,7 +129,7 @@ Huge thanks to the Nintendo Switch homebrew creators and designers whose open-so
 - **[ITotalJustice / Sphaira](https://github.com/ITotalJustice/sphaira)** (**GPL-3.0**) — Switch homebrew ecosystem engineering, NACP/NRO metadata conventions, and Homebrew App Store integration patterns that inspired the wider Switch launcher ecosystem.
 - **[Cyan (`cyanctl`)](https://github.com/cyanctl)** — lock screen, Discord sign-in, music player, and RAM stability work upstream in HomeNX/CardsNX.
 - **[dl3g0](https://github.com/dl3g0/Switube)** (**Switube**) — YouTube Music streaming & PCM audio architecture.
-- **iiSU** & **Cocoon** — major aesthetic & tactile UX inspiration (glossy specular glass bevels, spring-physics tiles, live 2×2 folder peeks, corner platform micro-badges, category filter pills, and cozy modern-retro handheld warmth), alongside **Corando98** (**LemoNX**), **SwitchCord**, and **Tico**.
+- **Switch homebrew & handheld UI community** — **iiSU**, **Corando98** (**LemoNX**), **SwitchCord**, and **Tico**.
 - **[Atmosphère-NX](https://github.com/Atmosphere-NX)** (`libstratosphere`, `libhaze`), **[XorTroll](https://github.com/XorTroll/uLaunch)** (`uLoader`), and **[switchbrew](https://github.com/switchbrew)** (`libnx`, `nx-hbloader`).
 
 Chrysalis-NX is released under the **GNU General Public License v3.0** (`LICENSE`).  

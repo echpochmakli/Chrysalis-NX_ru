@@ -1,9 +1,13 @@
 #include <nxui/core/GpuDevice.hpp>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <array>
 #include <cstdarg>
+#ifdef NXUI_BACKEND_DEKO3D
+#include <malloc.h>
+#endif
 
 #ifdef NXUI_BACKEND_DEKO3D
 extern "C" {
@@ -11,6 +15,8 @@ extern "C" {
     void __nx_win_init(void);
     // Weak in libnx (0): __nx_win_init opens this managed layer id.
     extern u64 __nx_vi_layer_id;
+    extern char* fake_heap_start;
+    extern char* fake_heap_end;
 }
 #endif
 
@@ -34,11 +40,48 @@ static void dkDebugCallback(void* userData, const char* context, DkResult result
 }
 
 bool GpuDevice::initialize() {
+    // Measure actual granted process heap (NOT InfoType_TotalMemorySize, which
+    // reports the process ceiling even when Switch 1 + sysmodules + a suspended
+    // game leave only 64-128 MiB in the Applet Pool!).
+    size_t heapBytes = 0;
+    if (fake_heap_end > fake_heap_start) {
+        heapBytes = static_cast<size_t>(fake_heap_end - fake_heap_start);
+    } else {
+        u64 total = 0, used = 0;
+        if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+            R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+            total > used) {
+            heapBytes = static_cast<size_t>(total - used);
+        }
+    }
+
+    uint32_t stagingBytes = kUploadStagingBytes; // 4 MiB on 176+ MiB heaps
+    if (heapBytes >= 240u * 1024u * 1024u) {
+        m_imageBudget = 80ull * 1024ull * 1024ull;
+        stagingBytes  = 4u * 1024u * 1024u;
+    } else if (heapBytes >= 176u * 1024u * 1024u) {
+        m_imageBudget = 64ull * 1024ull * 1024ull;
+        stagingBytes  = 4u * 1024u * 1024u;
+    } else if (heapBytes >= 120u * 1024u * 1024u) {
+        m_imageBudget = 44ull * 1024ull * 1024ull;
+        stagingBytes  = 2u * 1024u * 1024u;
+    } else if (heapBytes > 0) {
+        // Switch 1 tight 64-96 MiB Applet Pool (heavy game suspended + sysmodules):
+        // 1 MiB per staging slot saves 6 MiB immediately; strip uploads handle full 1280x720!
+        m_imageBudget = 28ull * 1024ull * 1024ull;
+        stagingBytes  = 1u * 1024u * 1024u;
+    } else {
+        m_imageBudget = kDefaultImageBudget;
+    }
+
     m_dev   = dk::DeviceMaker{}.setCbDebug(dkDebugCallback).create();
+    if (!m_dev) return false;
     m_queue = dk::QueueMaker{m_dev}.setFlags(DkQueueFlags_Graphics).create();
+    if (!m_queue) return false;
 
     for (int i = 0; i < NUM_FB; ++i) {
-        m_cmdPool[i].create(m_dev, CMD_BUF_SIZE, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        if (!m_cmdPool[i].create(m_dev, CMD_BUF_SIZE, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached))
+            return false;
         m_cmdbuf[i] = dk::CmdBufMaker{m_dev}.create();
         m_cmdbuf[i].addMemory(m_cmdPool[i].block, 0, CMD_BUF_SIZE);
     }
@@ -51,12 +94,12 @@ bool GpuDevice::initialize() {
         }
         slot.cmdbuf = dk::CmdBufMaker{m_dev}.create();
         slot.cmdbuf.addMemory(slot.cmdPool.block, 0, kUploadCmdBufSize);
-        if (!slot.stagingPool.create(m_dev, kUploadStagingBytes,
+        if (!slot.stagingPool.create(m_dev, stagingBytes,
                                      DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)) {
-            // Low-memory fallback: 2 MiB staging block still handles fast
-            // heroes/icons/fonts while >2 MiB uploads use tempStaging cleanly.
-            slot.stagingPool.create(m_dev, 2u * 1024u * 1024u,
-                                    DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+            if (!slot.stagingPool.create(m_dev, 1u * 1024u * 1024u,
+                                         DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)) {
+                return false;
+            }
         }
         slot.inFlight = false;
     }
@@ -65,8 +108,10 @@ bool GpuDevice::initialize() {
     m_uploadBatchCount = 0;
     m_frameCount = 0;
 
-    m_codePool.create(m_dev, CODE_POOL_SIZE,
-        DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+    if (!m_codePool.create(m_dev, CODE_POOL_SIZE,
+            DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code)) {
+        return false;
+    }
 
     uint32_t dataSize = 0;
     for (int i = 0; i < NUM_FB; ++i) {
@@ -78,7 +123,9 @@ bool GpuDevice::initialize() {
     dataSize += MAX_TEXTURES * sizeof(DkImageDescriptor) + DK_IMAGE_DESCRIPTOR_ALIGNMENT;
     dataSize += MAX_SAMPLERS * sizeof(DkSamplerDescriptor) + DK_SAMPLER_DESCRIPTOR_ALIGNMENT;
     dataSize = (dataSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
-    m_dataPool.create(m_dev, dataSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (!m_dataPool.create(m_dev, dataSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)) {
+        return false;
+    }
 
     for (int i = 0; i < NUM_FB; ++i) {
         m_vtxOff[i]   = m_dataPool.alloc(VTX_BUF_SIZE, 256);
@@ -89,35 +136,20 @@ bool GpuDevice::initialize() {
     m_imgDescOff = m_dataPool.alloc(MAX_TEXTURES * sizeof(DkImageDescriptor), DK_IMAGE_DESCRIPTOR_ALIGNMENT);
     m_samDescOff = m_dataPool.alloc(MAX_SAMPLERS * sizeof(DkSamplerDescriptor), DK_SAMPLER_DESCRIPTOR_ALIGNMENT);
 
-    // Scale dynamic image budget safely to available process memory so HQ
-    // heroes + portrait covers + icons have generous room on 192–288 MiB heaps
-    // while keeping tight headroom when QLaunch runs on 96–128 MiB beside a
-    // heavy suspended game.
-    m_imageBudget = kDefaultImageBudget;
-    {
-        u64 total = 0;
-        if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0))) {
-            if (total >= 256ull * 1024ull * 1024ull)
-                m_imageBudget = 80ull * 1024ull * 1024ull;
-            else if (total >= 192ull * 1024ull * 1024ull)
-                m_imageBudget = 72ull * 1024ull * 1024ull;
-            else if (total < 144ull * 1024ull * 1024ull)
-                m_imageBudget = 56ull * 1024ull * 1024ull;
-        }
-    }
-
-    createFramebuffers();
-    createDepthStencil();
+    if (!createFramebuffers()) return false;
+    if (!createDepthStencil()) return false;
+    // Offscreen blur targets are optional on ultra-tight Switch 1 pools
     createOffscreenTargets();
 
     std::array<DkImage const*, NUM_FB> fbArray;
     for (int i = 0; i < NUM_FB; ++i) fbArray[i] = &m_fbImages[i];
     m_swapchain = dk::SwapchainMaker{m_dev, nwindowGetDefault(), fbArray}.create();
+    if (!m_swapchain) return false;
 
     return true;
 }
 
-void GpuDevice::createFramebuffers() {
+bool GpuDevice::createFramebuffers() {
     dk::ImageLayout fbLayout;
     dk::ImageLayoutMaker{m_dev}
         .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsagePresent |
@@ -133,7 +165,8 @@ void GpuDevice::createFramebuffers() {
         totalFb = (totalFb + fbAlign - 1) & ~(fbAlign - 1);
         totalFb += fbSize;
     }
-    m_fbPool.create(m_dev, totalFb, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+    if (!m_fbPool.create(m_dev, totalFb, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image))
+        return false;
 
     uint32_t off = 0;
     for (int i = 0; i < NUM_FB; ++i) {
@@ -141,9 +174,10 @@ void GpuDevice::createFramebuffers() {
         m_fbImages[i].initialize(fbLayout, m_fbPool.block, off);
         off += fbSize;
     }
+    return true;
 }
 
-void GpuDevice::createDepthStencil() {
+bool GpuDevice::createDepthStencil() {
     dk::ImageLayout dsLayout;
     dk::ImageLayoutMaker{m_dev}
         .setFlags(DkImageFlags_UsageRender | DkImageFlags_HwCompression)
@@ -153,11 +187,14 @@ void GpuDevice::createDepthStencil() {
 
     uint32_t dsSize = dsLayout.getSize();
     dsSize = (dsSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
-    m_dsPool.create(m_dev, dsSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+    if (!m_dsPool.create(m_dev, dsSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image))
+        return false;
     m_dsImage.initialize(dsLayout, m_dsPool.block, 0);
+    return true;
 }
 
-void GpuDevice::createOffscreenTargets() {
+bool GpuDevice::createOffscreenTargets() {
+    m_offscreenReady = false;
     // Half-resolution offscreen targets for blur (640x360)
     constexpr uint32_t offW = FB_WIDTH / 2;
     constexpr uint32_t offH = FB_HEIGHT / 2;
@@ -176,7 +213,10 @@ void GpuDevice::createOffscreenTargets() {
         totalOff = (totalOff + offAlign - 1) & ~(offAlign - 1);
         totalOff += offSize;
     }
-    m_offPool.create(m_dev, totalOff, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+    if (!hasSafeProcessHeadroom(totalOff) ||
+        !m_offPool.create(m_dev, totalOff, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)) {
+        return false;
+    }
 
     uint32_t off = 0;
     for (int i = 0; i < NUM_OFFSCREEN; ++i) {
@@ -185,10 +225,39 @@ void GpuDevice::createOffscreenTargets() {
         off += offSize;
     }
     m_offscreenReady = true;
+    return true;
+}
+
+bool GpuDevice::hasSafeProcessHeadroom(uint32_t bytes) const {
+    if (bytes == 0 || bytes > UINT32_MAX - (kGpuAlign * 2u))
+        return false;
+    const uint32_t aligned = (bytes + kGpuAlign - 1) & ~(kGpuAlign - 1);
+    u64 total = 0, used = 0;
+    if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+        R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+        total > used) {
+        const u64 headroom = m_allocationHeadroom;
+        const u64 freeMemory = total - used;
+        if (freeMemory < static_cast<u64>(aligned) + headroom)
+            return false;
+    }
+    // Probe memalign BEFORE calling into deko3d (exact allocator used by
+    // dk::detail::Device::allocMem, +4 KiB for deko3d metadata):
+    // deko3d calls RaiseError(DkResult_OutOfMemory = 2359-0003) -> svcBreak
+    // unconditionally if allocation fails due to heap exhaustion OR fragmentation!
+    void* probe = ::memalign(kGpuAlign, static_cast<size_t>(aligned) + kGpuAlign);
+    if (!probe) return false;
+    std::free(probe);
+    return true;
 }
 
 int GpuDevice::beginFrame() {
+    if (!m_swapchain || !m_queue) return -1;
     m_slot = m_queue.acquireImage(m_swapchain);
+    if (m_slot < 0 || m_slot >= NUM_FB) {
+        m_slot = -1;
+        return -1;
+    }
     ++m_frameCount;
 
     // Wait for the GPU to finish the PREVIOUS frame that used this slot's
@@ -203,6 +272,7 @@ int GpuDevice::beginFrame() {
 }
 
 void GpuDevice::endFrame() {
+    if (!m_swapchain || !m_queue || m_slot < 0 || m_slot >= NUM_FB) return;
     // Signal the fence for this slot so the NEXT time beginFrame()
     // acquires the same slot, it can wait for completion.
     m_cmdbuf[m_slot].signalFence(m_frameFences[m_slot]);
@@ -231,6 +301,8 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
 
     const uint32_t byteSize = static_cast<uint32_t>(outW) * static_cast<uint32_t>(outH) * 4u;
     const uint32_t stagingSize = (byteSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
+    if (!hasSafeProcessHeadroom(stagingSize))
+        return false;
     // MemBlockMaker::create() returns a plain handle; only UniqueMemBlock frees it.
     dk::UniqueMemBlock staging = dk::MemBlockMaker{m_dev, stagingSize}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
@@ -251,6 +323,8 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
             .initialize(layout);
         const uint32_t imgSize =
             (static_cast<uint32_t>(layout.getSize()) + kGpuAlign - 1) & ~(kGpuAlign - 1);
+        if (!hasSafeProcessHeadroom(imgSize))
+            return false;
         tempImageMem = dk::MemBlockMaker{m_dev, imgSize}
             .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
             .create();
@@ -454,26 +528,9 @@ dk::UniqueMemBlock GpuDevice::allocImageMemory(uint32_t size) {
                      (unsigned long long)m_imageBudget);
         return {};  // return empty MemBlock — caller should check validity
     }
-    u64 total = 0;
-    u64 used = 0;
-    if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-        R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-        total > used) {
-        // Keep a process free-memory cushion so concurrent sysmodules
-        // (Frame Tap, Ultrahand, etc.) do not push the menu into soft-locks.
-        // Default 2 MiB; Frame Tap viewer light path raises this temporarily.
-        const u64 headroom = m_allocationHeadroom;
-        const u64 freeMemory = total - used;
-        if (freeMemory < static_cast<u64>(size) + headroom) {
-            GpuDevice::logGpu(
-                "[GpuDevice] refusing %u image bytes: free=%llu used=%llu total=%llu headroom=%llu\n",
-                size,
-                static_cast<unsigned long long>(freeMemory),
-                static_cast<unsigned long long>(used),
-                static_cast<unsigned long long>(total),
-                static_cast<unsigned long long>(headroom));
-            return {};
-        }
+    if (!hasSafeProcessHeadroom(size)) {
+        GpuDevice::logGpu("[GpuDevice] refusing %u image bytes (low process/heap headroom)\n", size);
+        return {};
     }
     auto blk = dk::MemBlockMaker{m_dev, size}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
@@ -527,26 +584,13 @@ GpuDevice::ImageAlloc GpuDevice::allocImageFromPool(uint32_t size, uint32_t alig
         }
     }
 
-    // Need a new chunk — verify process headroom against the full chunkSize.
+    // Need a new chunk — verify process & malloc heap headroom against the full chunkSize.
     uint32_t chunkSize = std::max(kImageChunkSize, size);
     chunkSize = (chunkSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
 
-    u64 total = 0, used = 0;
-    if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-        R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-        total > used) {
-        const u64 headroom = m_allocationHeadroom;
-        const u64 freeMemory = total - used;
-        if (freeMemory < static_cast<u64>(chunkSize) + headroom) {
-            GpuDevice::logGpu(
-                "[GpuDevice] pool refusing %u chunk bytes: free=%llu used=%llu total=%llu headroom=%llu\n",
-                chunkSize,
-                static_cast<unsigned long long>(freeMemory),
-                static_cast<unsigned long long>(used),
-                static_cast<unsigned long long>(total),
-                static_cast<unsigned long long>(headroom));
-            return {};
-        }
+    if (!hasSafeProcessHeadroom(chunkSize)) {
+        GpuDevice::logGpu("[GpuDevice] pool refusing %u chunk bytes (low process/heap headroom)\n", chunkSize);
+        return {};
     }
 
     auto blk = dk::MemBlockMaker{m_dev, chunkSize}
@@ -621,30 +665,39 @@ bool GpuDevice::uploadTexture(dk::Image& dst, const void* pixels, uint32_t size,
         return false;
     }
 
+    // Stream oversized textures in horizontal row strips through the ALREADY-ALLOCATED
+    // slot.stagingPool — ZERO dynamic dk::MemBlockMaker::create() calls during upload!
+    // Prevents deko3d's unconditional RaiseError(DkResult_OutOfMemory = 2359-0003) crash.
     auto uploadOversizedSync = [&](UploadSlot& slot) -> bool {
-        if (size > UINT32_MAX - (kGpuAlign - 1))
-            return false;
-        uint32_t allocSize = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
-        dk::UniqueMemBlock tempStaging = dk::MemBlockMaker{m_dev, allocSize}
-            .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
-            .create();
-        void* srcCpu = tempStaging ? tempStaging.getCpuAddr() : nullptr;
-        DkGpuAddr srcGpu = tempStaging ? tempStaging.getGpuAddr() : 0;
-        if (!srcCpu || !srcGpu) {
-            GpuDevice::logGpu("[GpuDevice] Failed temp staging allocation for texture (%u bytes)\n", size);
+        const uint64_t rowBytes64 = static_cast<uint64_t>(w) * 4ull;
+        if (!slot.stagingPool.cpuBase || rowBytes64 == 0 || rowBytes64 > slot.stagingPool.size) {
+            GpuDevice::logGpu("[GpuDevice] staging pool (%u B) too small for %ux%u row (%llu B)\n",
+                              slot.stagingPool.size, w, h, (unsigned long long)rowBytes64);
             return false;
         }
-        std::memcpy(srcCpu, pixels, size);
-        slot.cmdbuf.clear();
-        slot.cmdbuf.addMemory(slot.cmdPool.block, 0, kUploadCmdBufSize);
+        const uint32_t rowBytes = static_cast<uint32_t>(rowBytes64);
+        const uint32_t maxRows  = std::max<uint32_t>(1u, slot.stagingPool.size / rowBytes);
+        const auto* srcBytes    = static_cast<const uint8_t*>(pixels);
         dk::ImageView view{dst};
-        slot.cmdbuf.copyBufferToImage({srcGpu, 0, 0}, view, {0, 0, 0, w, h, 1});
-        slot.cmdbuf.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
-        slot.cmdbuf.signalFence(slot.fence);
-        m_queue.submitCommands(slot.cmdbuf.finishList());
-        m_queue.flush();
-        // Wait on this slot's fence before tempStaging goes out of scope.
-        slot.fence.wait();
+
+        for (uint32_t y = 0; y < h; y += maxRows) {
+            const uint32_t stripH = std::min<uint32_t>(maxRows, h - y);
+            const size_t stripBytes = static_cast<size_t>(stripH) * static_cast<size_t>(rowBytes);
+            std::memcpy(slot.stagingPool.cpuBase,
+                        srcBytes + static_cast<size_t>(y) * static_cast<size_t>(rowBytes),
+                        stripBytes);
+            slot.cmdbuf.clear();
+            slot.cmdbuf.addMemory(slot.cmdPool.block, 0, kUploadCmdBufSize);
+            slot.cmdbuf.copyBufferToImage(
+                {slot.stagingPool.gpuAddr(0), 0, 0},
+                view,
+                {0, y, 0, w, stripH, 1});
+            slot.cmdbuf.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            slot.cmdbuf.signalFence(slot.fence);
+            m_queue.submitCommands(slot.cmdbuf.finishList());
+            m_queue.flush();
+            slot.fence.wait();
+        }
         slot.inFlight = false;
         return true;
     };

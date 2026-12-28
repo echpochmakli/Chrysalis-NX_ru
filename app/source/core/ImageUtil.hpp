@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace cocoon::img {
+namespace chrysalis::img {
 
 struct DecodedImage {
     std::vector<uint8_t> rgba;
@@ -747,4 +747,4 @@ inline nxui::Color extractAccentColor(const DecodedImage& im) {
     return nxui::Color::fromHSL(h, std::clamp(s, 0.0f, 0.35f), std::clamp(l, 0.46f, 0.64f), 1.0f);
 }
 
-} // namespace cocoon::img
+} // namespace chrysalis::img

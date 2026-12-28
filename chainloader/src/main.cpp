@@ -1,7 +1,7 @@
 // Chrysalis-NX Full-RAM Chainloader (adapted from CardsNX / HomeNX Loader, GPL-3.0).
 // Installed temporarily as sdmc:/hbmenu.nro when chrysalis-daemon launches a homebrew .nro
 // or Tico retro ROM in Full-RAM mode via nx-hbloader on a donor title.
-// Reads sdmc:/config/ChrysalisNX/hbl_next.txt (fallback: sdmc:/config/CocoonNX/hbl_next.txt):
+// Reads sdmc:/config/ChrysalisNX/hbl_next.txt:
 //   Line 1: target .nro path (e.g. sdmc:/switch/sphaira/sphaira.nro or Tico core)
 //   Line 2 (optional): full argv string (e.g. "\"core.nro\" \"rom.nds\" \"nds\"")
 // When the launched .nro exits, nx-hbloader restarts us in the same PID; we restore
@@ -15,11 +15,9 @@
 namespace {
 
 constexpr const char* kNext        = "sdmc:/config/ChrysalisNX/hbl_next.txt";
-constexpr const char* kLegacyNext  = "sdmc:/config/CocoonNX/hbl_next.txt";
 constexpr const char* kChained     = "sdmc:/config/ChrysalisNX/hbl_chained.txt";
 constexpr const char* kRunning     = "sdmc:/config/ChrysalisNX/hbl_now.txt";
 constexpr const char* kOriginal    = "sdmc:/hbmenu.nro.chrysalis-original";
-constexpr const char* kLegacyOrig  = "sdmc:/hbmenu.nro.cocoon-original";
 constexpr const char* kHbmenu      = "sdmc:/hbmenu.nro";
 
 bool exists(const std::string& path) {
@@ -43,7 +41,7 @@ std::string readLine(const char* path) {
 }
 
 bool readNextRequest(std::string& outPath, std::string& outArgv, const char*& usedPath) {
-    usedPath = exists(kNext) ? kNext : (exists(kLegacyNext) ? kLegacyNext : nullptr);
+    usedPath = exists(kNext) ? kNext : nullptr;
     if (!usedPath) return false;
     FILE* f = std::fopen(usedPath, "r");
     if (!f) return false;
@@ -85,10 +83,9 @@ bool chain(const std::string& path, const std::string& customArgv = "") {
 }
 
 void restoreHbmenu() {
-    const char* backup = exists(kOriginal) ? kOriginal : (exists(kLegacyOrig) ? kLegacyOrig : nullptr);
-    if (!backup) return;
+    if (!exists(kOriginal)) return;
     std::remove(kHbmenu);
-    std::rename(backup, kHbmenu);
+    std::rename(kOriginal, kHbmenu);
     fsdevCommitDevice("sdmc");
 }
 
@@ -96,8 +93,7 @@ bool chainFallbackHb() {
     for (const char* p : {
              "sdmc:/switch/sphaira/sphaira.nro",
              "sdmc:/switch/sphaira.nro",
-             "sdmc:/switch/ChrysalisManager/ChrysalisManager.nro",
-             "sdmc:/switch/CocoonManager/CocoonManager.nro"}) {
+             "sdmc:/switch/ChrysalisManager/ChrysalisManager.nro"}) {
         if (chain(p)) return true;
     }
     return false;
@@ -157,7 +153,7 @@ int main(int argc, char** argv) {
     if (readNextRequest(nextPath, nextArgv, usedNextPath)) {
         if (usedNextPath) std::remove(usedNextPath);
         if (nextPath == "hbmenu" || nextPath == kHbmenu) {
-            if (exists(kOriginal) || exists(kLegacyOrig)) {
+            if (exists(kOriginal)) {
                 restoreHbmenu();
                 if (R_SUCCEEDED(envSetNextLoad(kHbmenu, "\"sdmc:/hbmenu.nro\""))) return 0;
             }
@@ -181,7 +177,7 @@ int main(int argc, char** argv) {
     if (inForwarder()) svcExitProcess();
 
     // 5. Opened directly via Album with no pending Chrysalis request -> restore user's original hbmenu!
-    if (exists(kOriginal) || exists(kLegacyOrig)) {
+    if (exists(kOriginal)) {
         restoreHbmenu();
         if (R_SUCCEEDED(envSetNextLoad(kHbmenu, "\"sdmc:/hbmenu.nro\""))) return 0;
     }

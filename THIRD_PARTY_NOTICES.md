@@ -29,7 +29,7 @@ Chrysalis-NX is licensed under **GPL-3.0** and gratefully acknowledges the follo
 - **[ad3333m / CardsNX](https://github.com/ad3333m/CardsNX)** (GPL-3.0) — QLaunch daemon sleep/wake flow, SteamGridDB scoring & DMCA placeholder rejection, adaptive game-accent color extraction, 32-band FFT music visualization, Discord/media integrations, and Switch launcher engineering.
 - **[PoloNX / SwitchU](https://github.com/PoloNX/SwitchU)** (GPL-3.0) — `libnxui` deko3d UI engine, shaders, and QLaunch foundation.
 - **[ITotalJustice / Sphaira](https://github.com/ITotalJustice/sphaira)** (GPL-3.0) — Switch NACP/NRO conventions, Homebrew App Store package handling patterns, and Switch homebrew tooling inspiration.
-- **iiSU** & **Cocoon** — visual & interaction design inspiration (glossy glass bevels, spring-physics tiles, live 2×2 folder peeks, platform micro-badges, category filter pills, and cozy handheld polish).
+- **Switch homebrew community** — visual and UX inspiration across handheld launchers. Chrysalis-NX is an independent Switch homebrew project.
 
 ### License Compatibility Note (GPL-2.0 vs GPL-3.0)
 Like upstream SwitchU and CardsNX, Chrysalis-NX's QLaunch daemon links `libstratosphere` (GPL-2.0) and the UI binary links `libhaze` (GPL-2.0) alongside GPL-3.0 components (`libnxui`, SwitchU, Switube). Because GPL-2.0-only and GPL-3.0 are legally incompatible when distributed as combined binaries, please keep this in mind if redistributing compiled binaries; complete corresponding source code is provided in this repository and its submodules.

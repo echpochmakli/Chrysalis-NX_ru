@@ -1,4 +1,4 @@
-#include "ui/CocoonApp.hpp"
+#include "ui/ChrysalisApp.hpp"
 #include "core/DisplayFit.hpp"
 #include <nxui/Application.hpp>
 #include <nxui/core/Input.hpp>
@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace cocoon {
+namespace chrysalis {
 
 namespace {
 namespace fs = std::filesystem;
@@ -174,7 +174,7 @@ enum class SetId : int {
     RebootHekate,
     RestartConsole,
     PowerOffConsole,
-    DisableCocoon,
+    DisableChrysalis,
     ExitToHbMenu,
 };
 
@@ -467,7 +467,7 @@ uint32_t updaterIcon(const UpdateSnapshot& up) {
 // ASYNC SYSTEM UTILITIES & SAFE POWER SHUTDOWN (SPLIT m_cacheScanBusy + SLEEP FIX)
 // ═════════════════════════════════════════════════════════════════════════════
 
-bool CocoonApp::syncExternalConfigAfterMtp(bool restartServices) {
+bool ChrysalisApp::syncExternalConfigAfterMtp(bool restartServices) {
     if (!m_cfg.reloadIfChangedOnDisk()) return false;
     if (restartServices) {
         m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
@@ -484,13 +484,13 @@ bool CocoonApp::syncExternalConfigAfterMtp(bool restartServices) {
     return true;
 }
 
-void CocoonApp::prepareForSleep() {
+void ChrysalisApp::prepareForSleep() {
     if (m_movingIcon) cancelMoveIcon(true);
     m_holdAActive = false;
     m_touchHoldTileIdx = -1;
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
-    closePicnicVideo();
+    closeSnapshotsVideo();
     // #234 P2 Fix: enterSleepState() already persists m_cfg.save() — never double-save on sleep!
     const bool alreadySleeping = m_sleeping;
     enterSleepState();
@@ -500,7 +500,7 @@ void CocoonApp::prepareForSleep() {
     switchu::commitSdCard("chrysalis-sleep");
 }
 
-void CocoonApp::rebootToHekateStandalone() {
+void ChrysalisApp::rebootToHekateStandalone() {
     SetSysProductModel model = SetSysProductModel_Invalid;
     setsysGetProductModel(&model);
     if (model != SetSysProductModel_Nx) {
@@ -548,7 +548,7 @@ void CocoonApp::rebootToHekateStandalone() {
     showToast("Hekate payload missing (check sdmc:/bootloader/update.bin)", 3.0f);
 }
 
-void CocoonApp::prepareSafePowerAction() {
+void ChrysalisApp::prepareSafePowerAction() {
     m_companion.stop();
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
@@ -559,7 +559,7 @@ void CocoonApp::prepareSafePowerAction() {
     if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
     m_utilStop.store(false);
     m_ytMusic.stop();
-    closePicnicVideo();
+    closeSnapshotsVideo();
     triggerTestRumble(-1);
     m_cfg.save();
     switchu::commitSdCard("chrysalis-power-action");
@@ -568,7 +568,7 @@ void CocoonApp::prepareSafePowerAction() {
     }
 }
 
-void CocoonApp::startAsyncCacheSizeScan() {
+void ChrysalisApp::startAsyncCacheSizeScan() {
     // #234 P1 Fix: Dedicated m_cacheScanBusy/m_cacheScanThread — NEVER collides with Ping/SD Bench/Clock Sync!
     if (m_cacheScanBusy.exchange(true)) return;
     if (m_cacheScanThread.joinable()) m_cacheScanThread.join();
@@ -588,7 +588,7 @@ void CocoonApp::startAsyncCacheSizeScan() {
     });
 }
 
-void CocoonApp::startAsyncPingTest() {
+void ChrysalisApp::startAsyncPingTest() {
     if (m_utilBusy.exchange(true)) {
         showToast("Another utility check is already running...", 1.8f);
         return;
@@ -606,7 +606,7 @@ void CocoonApp::startAsyncPingTest() {
     });
 }
 
-void CocoonApp::startAsyncSdBench() {
+void ChrysalisApp::startAsyncSdBench() {
     if (m_utilBusy.exchange(true)) {
         showToast("Another utility check is already running...", 1.8f);
         return;
@@ -624,7 +624,7 @@ void CocoonApp::startAsyncSdBench() {
     });
 }
 
-void CocoonApp::startAsyncClockSync() {
+void ChrysalisApp::startAsyncClockSync() {
     if (m_utilBusy.exchange(true)) {
         showToast("Another utility check is already running...", 1.8f);
         return;
@@ -646,7 +646,7 @@ void CocoonApp::startAsyncClockSync() {
 // SYSTEM SETTINGS INITIALIZATION & HARDWARE POLLING
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openSettings(int tab) {
+void ChrysalisApp::openSettings(int tab) {
     m_settingsOpen = true;
     m_settingsTab = std::clamp(tab, 0, kTabCount - 1);
     m_settingsCursor = 0;
@@ -658,7 +658,7 @@ void CocoonApp::openSettings(int tab) {
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::refreshSystemSettingsCache() {
+void ChrysalisApp::refreshSystemSettingsCache() {
     auto& s = m_sysSet;
 
     // 1. Firmware, Model, Nickname, Mode
@@ -752,7 +752,7 @@ void CocoonApp::refreshSystemSettingsCache() {
         s.tvMatchPower = (tv.flags & 1u) != 0;
     }
     uint32_t us = 0;
-    if (cocoon::display::readTvUnderscan(us)) {
+    if (chrysalis::display::readTvUnderscan(us)) {
         s.tvUnderscan = std::clamp(static_cast<int>(us), 0, 20);
     }
     ColorSetId csid = ColorSetId_Light;
@@ -798,7 +798,7 @@ void CocoonApp::refreshSystemSettingsCache() {
 static std::vector<SettingRow> buildTabSettingsRows(
     int tab,
     const Config& cfg,
-    const CocoonTheme& theme,
+    const ChrysalisTheme& theme,
     const SystemInfo& sys,
     const MtpService& mtp,
     const SteamGridDbClient& sgdb,
@@ -851,7 +851,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
                  draw::icon::kPalette);
         addCycle(SetId::AccentPreset, "Appearance & Theme", "Accent Color Preset",
                  Config::accentPresetName(cfg.accentPreset),
-                 "Pick a signature highlight tint (Cocoon Mint, Wii U Sky, iiSU Violet, Famicom Coral, Sakura Peach, or Adaptive Game Art).",
+                 "Pick a signature highlight tint (Chrysalis Mint, Wii U Sky, iiSU Violet, Famicom Coral, Sakura Peach, or Adaptive Game Art).",
                  draw::icon::kSparkle);
         addToggle(SetId::AdaptiveAccentGlow, "Appearance & Theme", "Adaptive Accent Glow", cfg.adaptiveAccentGlow,
                   "Dynamically tint focus halos, badges & accents from the currently focused game's Hero artwork.",
@@ -899,7 +899,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
                   "Show a brief time-of-day welcome pill with battery & title count on boot and wake from sleep.",
                   draw::icon::kSun);
         addToggle(SetId::ZlZrPageSkip, "Home & Navigation", "ZL / ZR Fast Page-Skip", cfg.zlZrPageSkip,
-                  "Jump 5 tiles or a full grid page with ZL / ZR on HOME (turn Off for legacy ZL=Theme / ZR=Picnic).",
+                  "Jump 5 tiles or a full grid page with ZL / ZR on HOME (turn Off for legacy ZL=Theme / ZR=Snapshots).",
                   draw::icon::kChevron);
         addToggle(SetId::NowPlayingPill, "Home & Navigation", "HOME Now Playing Pill", cfg.showNowPlayingPill,
                   "Display an animated Now Playing pill with live mini-FFT bars on HOME while music is active.",
@@ -959,7 +959,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
                   draw::icon::kRefresh);
         addAction(SetId::AutoImportSgdbKey, "Artwork & Services", "Auto-Import SGDB Key",
                   "Scan SwitchU / CardsNX / Helium",
-                  "Read-only scan of existing SwitchU, CardsNX, HeliumNX & Cocoon configs to import your SteamGridDB key in 1 tap.",
+                  "Read-only scan of existing SwitchU, CardsNX & HeliumNX configs to import your SteamGridDB key in 1 tap.",
                   draw::icon::kKey);
         addAction(SetId::SetSgdbKey, "Artwork & Services", "SteamGridDB API Key",
                   cfg.sgdbApiKey.empty() ? "Not Set (Tap to Enter)" : "Configured ••••••",
@@ -985,7 +985,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
                  draw::icon::kPerson);
         addAction(SetId::RescanAll, "Artwork & Services", "Rescan Libraries",
                   "Switch / Tico / Themes / Album",
-                  "Rescan installed games, Tico ROMs, SD theme packs, and Picnic Album captures.",
+                  "Rescan installed games, Tico ROMs, SD theme packs, and Snapshots Album captures.",
                   draw::icon::kFolder);
 
         // Updates & Transfer
@@ -1146,7 +1146,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
                   "Adjust HOME menu background music volume without affecting YouTube Music or video clips.",
                   draw::icon::kMusic);
         addSlider(SetId::MediaVol, "Audio & Sound Packs", "Media & YouTube Music Volume", cfg.mediaVolume, medBuf,
-                  "Dedicated loudness control for YouTube Music streaming and Picnic MP4 video playback.",
+                  "Dedicated loudness control for YouTube Music streaming and Snapshots MP4 video playback.",
                   draw::icon::kHeadset);
         addToggle(SetId::FftVisualizer, "Audio & Sound Packs", "Live FFT Audio Visualizer", cfg.showFftVisualizer,
                   "Render real-time 32-band logarithmic spectrum bars in YouTube Music, Quick Drawer & HOME pill.",
@@ -1197,7 +1197,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
         addCycle(SetId::AlbumStorage, "Storage & Cache", "Primary Album Save Location",
                  ss.primaryAlbumStorage == 1 ? "microSD Card" : "System Memory",
                  "Choose whether screenshots and 30-second video clips save to microSD or internal NAND.",
-                 draw::icon::kPicnic);
+                 draw::icon::kSnapshots);
         addReadOnly(SetId::LibSummary, "Storage & Cache", "Installed Library Summary", libSummary,
                     "Total discovered Switch titles, Tico retro ROMs, and Homebrew .nro apps.",
                     draw::icon::kApps);
@@ -1220,7 +1220,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
             : (backup.usb30RebootNeeded() ? "Off (Reboot to Apply)" : "Off");
 
         addAction(SetId::ToolCompanion, "Power-User Tools", "QR Phone-to-Switch Companion", "Scan QR on Phone",
-                  "Start temporary LAN companion to paste API keys, upload Wallpapers/Heroes & download Picnic captures.",
+                  "Start temporary LAN companion to paste API keys, upload Wallpapers/Heroes & download Snapshots captures.",
                   draw::icon::kCast, true);
         addAction(SetId::ToolSysmodules, "Power-User Tools", "Atmosphère Sysmodules Manager", "Manage boot2.flag",
                   "Inspect live running sysmodules and safely toggle boot flags (critical system IDs protected).",
@@ -1259,7 +1259,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
         if (DaemonBridge::isQLaunchBuild()) {
             addAction(SetId::NativeAlbum, "System Applets & Power", "Horizon Native Album", "System Album Applet",
                       "Open Nintendo Switch's built-in Album applet.",
-                      draw::icon::kPicnic);
+                      draw::icon::kSnapshots);
             addAction(SetId::MiiEditor, "System Applets & Power", "Mii Editor", "System Mii Maker",
                       "Open Nintendo Switch's built-in Mii Maker applet.",
                       draw::icon::kPerson);
@@ -1277,7 +1277,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
                   "Safely commit SD writes and power off your Switch completely.",
                   draw::icon::kPower, false, true);
         if (DaemonBridge::isQLaunchBuild() || ss.hasExefsNsp) {
-            addAction(SetId::DisableCocoon, "System Applets & Power", "Disable Custom HOME (Stock)",
+            addAction(SetId::DisableChrysalis, "System Applets & Power", "Disable Custom HOME (Stock)",
                       "Revert 0100000000001000",
                       "Rename Chrysalis's exefs.nsp to .disabled and reboot into stock Horizon HOME.",
                       draw::icon::kWarning, false, true);
@@ -1295,7 +1295,7 @@ static std::vector<SettingRow> buildActiveSettingsRows(
     int activeTab,
     const std::string& searchQuery,
     const Config& cfg,
-    const CocoonTheme& theme,
+    const ChrysalisTheme& theme,
     const SystemInfo& sys,
     const MtpService& mtp,
     const SteamGridDbClient& sgdb,
@@ -1329,7 +1329,7 @@ static std::vector<SettingRow> buildActiveSettingsRows(
 // SYSTEM SETTINGS INPUT
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::triggerChrysalisUpdateAction(bool forceReinstall) {
+void ChrysalisApp::triggerChrysalisUpdateAction(bool forceReinstall) {
     const auto up = m_updater.snapshot();
     if (up.state == UpdateState::Checking) {
         showToast("Already checking GitHub for updates...", 2.0f);
@@ -1402,7 +1402,7 @@ void CocoonApp::triggerChrysalisUpdateAction(bool forceReinstall) {
     m_audio.play(SoundId::Select);
 }
 
-void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
     auto& in = app().input();
 
     if (m_ctrlRumbleTimer > 0.f) {
@@ -1587,7 +1587,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
         bool hasSgdb = m_sgdb.hasFocusedAccentColor();
         const bool allowAdaptive = hasSgdb && m_cfg.adaptiveAccentGlow;
         const int effPreset = (m_cfg.accentPreset == 5 && !m_cfg.adaptiveAccentGlow) ? 0 : m_cfg.accentPreset;
-        m_theme.applyAccentColor(CocoonTheme::accentColorForPreset(effPreset, &sgdbAcc, allowAdaptive));
+        m_theme.applyAccentColor(ChrysalisTheme::accentColorForPreset(effPreset, &sgdbAcc, allowAdaptive));
     };
 
     switch (act) {
@@ -2251,7 +2251,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 tv.tv_resolution = (m_sysSet.tvResolution + step + 4) % 4;
                 if (R_SUCCEEDED(setsysSetTvSettings(&tv))) {
                     m_sysSet.tvResolution = tv.tv_resolution;
-                    cocoon::display::notifyOmmTvSettingsChanged();
+                    chrysalis::display::notifyOmmTvSettingsChanged();
                     m_audio.play(SoundId::Select);
                 }
             }
@@ -2261,7 +2261,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
             int nu = (touchSliderFrac >= 0.f)
                 ? std::clamp(20 - static_cast<int>(std::round(touchSliderFrac * 20.f)), 0, 20)
                 : std::clamp(m_sysSet.tvUnderscan - step, 0, 20);
-            if (cocoon::display::setTvUnderscanAndApply(static_cast<uint32_t>(nu))) {
+            if (chrysalis::display::setTvUnderscanAndApply(static_cast<uint32_t>(nu))) {
                 m_sysSet.tvUnderscan = nu;
                 m_audio.play(step > 0 ? SoundId::SliderUp : SoundId::SliderDown);
             }
@@ -2273,7 +2273,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 tv.rgb_range = (m_sysSet.rgbRange + step + 3) % 3;
                 if (R_SUCCEEDED(setsysSetTvSettings(&tv))) {
                     m_sysSet.rgbRange = tv.rgb_range;
-                    cocoon::display::notifyOmmTvSettingsChanged();
+                    chrysalis::display::notifyOmmTvSettingsChanged();
                     m_audio.play(SoundId::Select);
                 }
             }
@@ -2630,7 +2630,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     });
             }
             return;
-        case SetId::DisableCocoon:
+        case SetId::DisableChrysalis:
             if (pressA) {
                 if (m_lib.moveStatus().active || m_updater.isInstalling()) {
                     showToast("Wait for active transfer/update to finish first!", 2.5f);
@@ -2676,7 +2676,7 @@ void CocoonApp::handleSettingsInput(const NavDirs& nav, float dt) {
 // SYSTEM SETTINGS RENDERER (v2.0 MODERN CARD-GROUPED UX + SEARCH + TOGGLES)
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
+void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
 
     if (!m_sysSet.sgdbCacheScanning) {
@@ -3077,14 +3077,14 @@ void CocoonApp::renderSettingsDrawer(nxui::Renderer& ren) {
 // BUILT-IN LIVE CONTROLLER, STICK & HD RUMBLE TESTER MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openControllerTester() {
+void ChrysalisApp::openControllerTester() {
     m_ctrlTestOpen = true;
     m_ctrlExitHoldSec = 0.f;
     m_ctrlRumbleTimer = 0.f;
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::triggerTestRumble(int side) {
+void ChrysalisApp::triggerTestRumble(int side) {
     if (side < 0) {
         m_ctrlRumbleTimer = 0.f;
         sendVibPulse(0, 0.f);
@@ -3094,7 +3094,7 @@ void CocoonApp::triggerTestRumble(int side) {
     m_ctrlRumbleTimer = 0.22f;
 }
 
-void CocoonApp::handleControllerTesterInput(float dt) {
+void ChrysalisApp::handleControllerTesterInput(float dt) {
     auto& in = app().input();
 
     if (m_ctrlRumbleTimer > 0.f) {
@@ -3146,7 +3146,7 @@ void CocoonApp::handleControllerTesterInput(float dt) {
     }
 }
 
-void CocoonApp::renderControllerTester(nxui::Renderer& ren) {
+void ChrysalisApp::renderControllerTester(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     auto& in = app().input();
 
@@ -3397,7 +3397,7 @@ std::vector<ManageRow> buildManageRows(
 }
 } // namespace
 
-void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry* sel) {
+void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry* sel) {
     auto& in = app().input();
     if (!sel || sel->kind == EntryKind::Folder) return;
 
@@ -3651,7 +3651,7 @@ void CocoonApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEntry*
     }
 }
 
-void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
     const auto& pal = m_theme.palette();
 
     draw::drawShadow(ren, area, pal.cardRadius, 0.22f);
@@ -3805,7 +3805,7 @@ void CocoonApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& ar
 // REUSABLE 2-STEP SAFETY CONFIRMATION MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
-void CocoonApp::openConfirmModal(const std::string& title, const std::string& body,
+void ChrysalisApp::openConfirmModal(const std::string& title, const std::string& body,
                                  const std::string& yesLabel, bool destructive,
                                  std::function<void()> onConfirm) {
     m_confirmOpen = true;
@@ -3818,7 +3818,7 @@ void CocoonApp::openConfirmModal(const std::string& title, const std::string& bo
     m_audio.play(SoundId::OpenModal);
 }
 
-void CocoonApp::handleConfirmInput(const NavDirs& nav, float dt) {
+void ChrysalisApp::handleConfirmInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
 
@@ -3870,7 +3870,7 @@ void CocoonApp::handleConfirmInput(const NavDirs& nav, float dt) {
     }
 }
 
-void CocoonApp::renderConfirmModal(nxui::Renderer& ren) {
+void ChrysalisApp::renderConfirmModal(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const nxui::Color dangerCol(0xF25C68FFu);
     const nxui::Color accent = m_confirmDestructive ? dangerCol : pal.accentMint;
@@ -3922,4 +3922,4 @@ void CocoonApp::renderConfirmModal(nxui::Renderer& ren) {
                  &m_fonts.body, m_confirmFocusYes ? nxui::Color::white() : accent);
 }
 
-} // namespace cocoon
+} // namespace chrysalis

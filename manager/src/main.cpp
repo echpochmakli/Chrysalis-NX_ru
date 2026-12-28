@@ -17,20 +17,13 @@ namespace {
 constexpr const char* kActiveNsp         = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp";
 constexpr const char* kDisabledNsp       = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp.disabled";
 constexpr const char* kChrysalisBackup   = "sdmc:/switch/ChrysalisNX/backups/chrysalis_exefs.nsp";
-constexpr const char* kLegacyBackup      = "sdmc:/switch/CocoonNX/backups/cocoon_exefs.nsp";
 constexpr const char* kPrevQlaunchBackup = "sdmc:/switch/ChrysalisNX/backups/prev_qlaunch_exefs.nsp";
-constexpr const char* kSwitchuBackup     = "sdmc:/switch/CocoonNX/backups/switchu_exefs.nsp";
 constexpr const char* kMenuMain          = "sdmc:/switch/ChrysalisNX/bin/menu/main";
 constexpr const char* kMenuNpdm          = "sdmc:/switch/ChrysalisNX/bin/menu/main.npdm";
-constexpr const char* kLegacyMenuMain    = "sdmc:/switch/CocoonNX/bin/menu/main";
-constexpr const char* kLegacyMenuNpdm    = "sdmc:/switch/CocoonNX/bin/menu/main.npdm";
 constexpr const char* kRecoveryFlag      = "sdmc:/config/ChrysalisNX/recovery.flag";
-constexpr const char* kLegacyRecovery    = "sdmc:/config/CocoonNX/recovery.flag";
 constexpr const char* kStrikesFile       = "sdmc:/config/ChrysalisNX/boot_strikes.bin";
-constexpr const char* kLegacyStrikes     = "sdmc:/config/CocoonNX/boot_strikes.bin";
 constexpr const char* kHbmenu            = "sdmc:/hbmenu.nro";
 constexpr const char* kHbmenuOrig        = "sdmc:/hbmenu.nro.chrysalis-original";
-constexpr const char* kLegacyHbmenuOrig  = "sdmc:/hbmenu.nro.cocoon-original";
 
 bool fileExists(const char* p) {
     std::error_code ec;
@@ -72,19 +65,16 @@ bool copyFileAtomic(const char* src, const char* dst) {
 
 const char* resolveChrysalisBackup() {
     if (fileExists(kChrysalisBackup)) return kChrysalisBackup;
-    if (fileExists(kLegacyBackup))    return kLegacyBackup;
     return nullptr;
 }
 
 const char* resolvePrevQlaunchBackup() {
     if (fileExists(kPrevQlaunchBackup)) return kPrevQlaunchBackup;
-    if (fileExists(kSwitchuBackup))     return kSwitchuBackup;
     return nullptr;
 }
 
 bool hasMenuExefsInstalled() {
-    return (fileExists(kMenuMain) && fileExists(kMenuNpdm)) ||
-           (fileExists(kLegacyMenuMain) && fileExists(kLegacyMenuNpdm));
+    return fileExists(kMenuMain) && fileExists(kMenuNpdm);
 }
 
 std::string detectActiveHome() {
@@ -100,14 +90,11 @@ std::string detectActiveHome() {
 }
 
 int readStrikes() {
-    for (const char* p : {kStrikesFile, kLegacyStrikes}) {
-        std::ifstream f(p, std::ios::binary);
-        if (!f) continue;
-        uint32_t v = 0;
-        f.read(reinterpret_cast<char*>(&v), sizeof(v));
-        if (f) return static_cast<int>(v);
-    }
-    return 0;
+    std::ifstream f(kStrikesFile, std::ios::binary);
+    if (!f) return 0;
+    uint32_t v = 0;
+    f.read(reinterpret_cast<char*>(&v), sizeof(v));
+    return f ? static_cast<int>(v) : 0;
 }
 
 bool rebootToHekateNow() {
@@ -214,7 +201,6 @@ int main(int argc, char** argv) {
                         }
                         if (copyFileAtomic(bak, kActiveNsp)) {
                             fs::remove(kStrikesFile, ec);
-                            fs::remove(kLegacyStrikes, ec);
                             fsdevCommitDevice("sdmc");
                             statusMsg = backedUpPrev
                                 ? "SUCCESS: Previous QLaunch backed up & Chrysalis activated! Choose Option 6 to Reboot."
@@ -251,9 +237,8 @@ int main(int argc, char** argv) {
                     break;
                 case 3: // Toggle recovery.flag
                     fs::create_directories("sdmc:/config/ChrysalisNX", ec);
-                    if (fileExists(kRecoveryFlag) || fileExists(kLegacyRecovery)) {
+                    if (fileExists(kRecoveryFlag)) {
                         fs::remove(kRecoveryFlag, ec);
-                        fs::remove(kLegacyRecovery, ec);
                         fsdevCommitDevice("sdmc");
                         statusMsg = "Safe Mode DISABLED (recovery.flag removed).";
                     } else {
@@ -265,25 +250,18 @@ int main(int argc, char** argv) {
                     break;
                 case 4: // Clear strikes + chainloader flags + restore hbmenu
                     fs::remove(kStrikesFile, ec);
-                    fs::remove(kLegacyStrikes, ec);
                     for (const char* p : {
                              "sdmc:/config/ChrysalisNX/hbl_next.txt",
                              "sdmc:/config/ChrysalisNX/hbl_chained.txt",
-                             "sdmc:/config/ChrysalisNX/hbl_now.txt",
-                             "sdmc:/config/CocoonNX/hbl_next.txt",
-                             "sdmc:/config/CocoonNX/hbl_chained.txt",
-                             "sdmc:/config/CocoonNX/hbl_now.txt"}) {
+                             "sdmc:/config/ChrysalisNX/hbl_now.txt"}) {
                         ec.clear();
                         fs::remove(p, ec);
                     }
-                    for (const char* orig : {kHbmenuOrig, kLegacyHbmenuOrig}) {
-                        if (fileExists(orig)) {
-                            ec.clear();
-                            fs::remove(kHbmenu, ec);
-                            ec.clear();
-                            fs::rename(orig, kHbmenu, ec);
-                            break;
-                        }
+                    if (fileExists(kHbmenuOrig)) {
+                        ec.clear();
+                        fs::remove(kHbmenu, ec);
+                        ec.clear();
+                        fs::rename(kHbmenuOrig, kHbmenu, ec);
                     }
                     fsdevCommitDevice("sdmc");
                     statusMsg = "Cleared strikes, chainloader flags & restored original hbmenu.nro (if swapped).";
@@ -319,7 +297,7 @@ int main(int argc, char** argv) {
                         resolveChrysalisBackup() ? "\x1b[32mPresent\x1b[0m" : "\x1b[31mMissing\x1b[0m",
                         hasMenuExefsInstalled() ? "\x1b[32mOK\x1b[0m" : "\x1b[31mMissing\x1b[0m");
             std::printf("  Previous Backup  : %s\n", resolvePrevQlaunchBackup() ? "\x1b[32mPresent\x1b[0m" : "\x1b[33mNot Found\x1b[0m");
-            std::printf("  Safe Mode Flag   : %s\n", (fileExists(kRecoveryFlag) || fileExists(kLegacyRecovery)) ? "\x1b[33mENABLED (recovery.flag)\x1b[0m" : "Off");
+            std::printf("  Safe Mode Flag   : %s\n", fileExists(kRecoveryFlag) ? "\x1b[33mENABLED (recovery.flag)\x1b[0m" : "Off");
             std::printf("  Boot Strikes     : %d / 3\n\n", readStrikes());
 
             for (int i = 0; i < kCount; ++i) {

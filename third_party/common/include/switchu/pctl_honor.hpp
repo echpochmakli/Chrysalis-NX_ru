@@ -87,16 +87,44 @@ inline Result stopPlayTimer() {
     return serviceDispatch(session.svc(), kCmdStopPlayTimer);
 }
 
+struct PlayTimerState {
+    bool ok = false;
+    bool enabled = false;
+    bool temporaryUnlocked = false;
+    bool restricted = false;
+};
+
+/// Single-session snapshot of play timer status (avoids opening 2-3 pctl sessions).
+inline PlayTimerState queryPlayTimerState() {
+    PlayTimerState st{};
+    ScopedSession session;
+    if (!session.ok)
+        return st;
+    st.ok = true;
+    bool enabled = false;
+    if (R_SUCCEEDED(dispatchBool(session.svc(), kCmdIsPlayTimerEnabled, &enabled))) {
+        st.enabled = enabled;
+        if (!enabled)
+            return st;
+    } else {
+        // Older firmware / error reading IsPlayTimerEnabled: fall through to check directly.
+        st.enabled = true;
+    }
+    bool temp = false;
+    if (R_SUCCEEDED(pctlIsRestrictionTemporaryUnlocked(&temp)) && temp) {
+        st.temporaryUnlocked = true;
+        return st;
+    }
+    bool restricted = false;
+    if (R_SUCCEEDED(dispatchBool(session.svc(), kCmdIsRestrictedByPlayTimer, &restricted)))
+        st.restricted = restricted;
+    return st;
+}
+
 /// True when PlayGuard / stock play timer should block play right now.
 inline bool playCurrentlyBlocked() {
-    bool temporary = false;
-    if (R_SUCCEEDED(isTemporaryUnlocked(&temporary)) && temporary)
-        return false;
-
-    bool restricted = false;
-    if (R_FAILED(isRestrictedByPlayTimer(&restricted)))
-        return false;
-    return restricted;
+    const PlayTimerState st = queryPlayTimerState();
+    return st.ok && !st.temporaryUnlocked && st.restricted;
 }
 
 /// Launch/resume gate used by menu + daemon.

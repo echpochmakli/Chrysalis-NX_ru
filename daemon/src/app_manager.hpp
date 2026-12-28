@@ -3,6 +3,8 @@
 #include <switch.h>
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace switchu::daemon::app {
 
@@ -56,13 +58,18 @@ public:
     Event* stateChangedEvent();
 
 private:
+    struct RequestExitWorker;
+
+    AppletApplication* activeApp() const;
+    void reapRetiredWorkers();
     Result stopCurrent(std::uint64_t gracefulTimeoutNs, const char* reason,
                        bool requestExitOnCaller = false);
     void closeAccessor();
     void resetToIdle();
     Result failTransition(Result rc, const char* stage, bool applicationStarted);
 
-    AppletApplication m_application{};
+    std::shared_ptr<AppletApplication> m_application;
+    std::vector<std::unique_ptr<RequestExitWorker>> m_retiredWorkers;
     SessionState m_state = SessionState::Idle;
     std::uint64_t m_sessionId = 0;
     std::uint64_t m_titleId = 0;

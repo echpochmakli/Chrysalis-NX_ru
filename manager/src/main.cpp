@@ -3,7 +3,9 @@
 // even from Applet Mode or recovery situations!
 #include <switch.h>
 #include <switchu/hekate_rtc.hpp>
+#include <malloc.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -36,31 +38,116 @@ uint64_t fileSize(const char* p) {
     return ec ? 0 : static_cast<uint64_t>(sz);
 }
 
-bool copyFileAtomic(const char* src, const char* dst) {
-    std::error_code ec;
-    fs::create_directories(fs::path(dst).parent_path(), ec);
-    std::string tmp = std::string(dst) + ".tmp";
-    std::ifstream in(src, std::ios::binary);
+bool fileHashFnv1a(const char* p, uint64_t& outHash, uint64_t& outSize) {
+    outHash = 0;
+    outSize = 0;
+    std::ifstream in(p, std::ios::binary);
     if (!in) return false;
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
+    uint64_t h = 14695981039346656037ULL;
+    uint64_t total = 0;
     char buf[65536];
     while (in) {
         in.read(buf, sizeof(buf));
-        std::streamsize n = in.gcount();
-        if (n > 0) out.write(buf, n);
+        const std::streamsize n = in.gcount();
+        if (n > 0) {
+            for (std::streamsize i = 0; i < n; ++i) {
+                h ^= static_cast<unsigned char>(buf[i]);
+                h *= 1099511628211ULL;
+            }
+            total += static_cast<uint64_t>(n);
+        }
     }
-    out.flush();
-    if (!out.good()) {
+    if (in.bad() || total == 0) return false;
+    outHash = h;
+    outSize = total;
+    return true;
+}
+
+bool filesHaveSameContent(const char* a, const char* b) {
+    if (!a || !b) return false;
+    const uint64_t szA = fileSize(a);
+    const uint64_t szB = fileSize(b);
+    if (szA == 0 || szA != szB) return false;
+    uint64_t hA = 0, sA = 0, hB = 0, sB = 0;
+    return fileHashFnv1a(a, hA, sA) && fileHashFnv1a(b, hB, sB)
+        && sA == sB && hA == hB;
+}
+
+bool copyFileAtomic(const char* src, const char* dst) {
+    std::error_code ec;
+    fs::create_directories(fs::path(dst).parent_path(), ec);
+    const std::string tmp = std::string(dst) + ".tmp";
+    const std::string bak = std::string(dst) + ".bak";
+    fs::remove(tmp, ec);
+    ec.clear();
+
+    uint64_t total = 0;
+    {
+        std::ifstream in(src, std::ios::binary);
+        if (!in) return false;
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        char buf[65536];
+        while (in) {
+            in.read(buf, sizeof(buf));
+            const std::streamsize n = in.gcount();
+            if (n > 0) {
+                out.write(buf, n);
+                if (!out.good()) break;
+                total += static_cast<uint64_t>(n);
+            }
+        }
+        const bool readFailed = in.bad();
+        out.flush();
+        const bool writeOk = out.good();
         out.close();
-        fs::remove(tmp, ec);
+        const bool closeOk = static_cast<bool>(out);
+        if (readFailed || !writeOk || !closeOk || total == 0) {
+            fs::remove(tmp, ec);
+            return false;
+        }
+    }
+
+    const bool hadDst = fileExists(dst);
+    if (hadDst) {
+        fs::remove(bak, ec);
+        ec.clear();
+        fs::rename(dst, bak, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            return false;
+        }
+    }
+
+    ec.clear();
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code restoreEc;
+        if (hadDst)
+            fs::rename(bak, dst, restoreEc);
+        fs::remove(tmp, restoreEc);
+        fsdevCommitDevice("sdmc");
         return false;
     }
-    out.close();
-    fs::remove(dst, ec);
-    fs::rename(tmp, dst, ec);
-    fsdevCommitDevice("sdmc");
-    return !ec;
+
+    const Result commitRc = fsdevCommitDevice("sdmc");
+    if (R_FAILED(commitRc)) {
+        std::error_code restoreEc;
+        if (hadDst) {
+            fs::remove(dst, restoreEc);
+            restoreEc.clear();
+            fs::rename(bak, dst, restoreEc);
+            fsdevCommitDevice("sdmc");
+        }
+        return false;
+    }
+
+    if (hadDst) {
+        ec.clear();
+        fs::remove(bak, ec);
+        fsdevCommitDevice("sdmc");
+    }
+    return true;
 }
 
 const char* resolveChrysalisBackup() {
@@ -79,13 +166,11 @@ bool hasMenuExefsInstalled() {
 
 std::string detectActiveHome() {
     if (!fileExists(kActiveNsp)) return "Stock Horizon OS (Custom HOME Disabled)";
-    uint64_t curSz = fileSize(kActiveNsp);
     const char* chBak = resolveChrysalisBackup();
     const char* pvBak = resolvePrevQlaunchBackup();
-    uint64_t chSz = chBak ? fileSize(chBak) : 0;
-    uint64_t pvSz = pvBak ? fileSize(pvBak) : 0;
-    if (chSz > 0 && curSz == chSz) return "Chrysalis-NX (Active)";
-    if (pvSz > 0 && curSz == pvSz) return "Previous QLaunch Backup (Active)";
+    if (chBak && filesHaveSameContent(kActiveNsp, chBak)) return "Chrysalis-NX (Active)";
+    if (pvBak && filesHaveSameContent(kActiveNsp, pvBak)) return "Previous QLaunch Backup (Active)";
+    const uint64_t curSz = fileSize(kActiveNsp);
     return "Custom QLaunch (" + std::to_string(curSz / 1024) + " KiB)";
 }
 
@@ -97,37 +182,57 @@ int readStrikes() {
     return f ? static_cast<int>(v) : 0;
 }
 
+bool spsmRebootNow() {
+    if (R_FAILED(spsmInitialize()))
+        return false;
+    const Result rc = spsmShutdown(true);
+    spsmExit();
+    return R_SUCCEEDED(rc);
+}
+
 bool rebootToHekateNow() {
-    fsdevCommitDevice("sdmc");
+    if (R_FAILED(fsdevCommitDevice("sdmc")))
+        return false;
+
     SetSysProductModel model = SetSysProductModel_Invalid;
     if (R_SUCCEEDED(setsysInitialize())) {
-        setsysGetProductModel(&model);
+        if (R_FAILED(setsysGetProductModel(&model)))
+            model = SetSysProductModel_Invalid;
         setsysExit();
     }
+    if (model == SetSysProductModel_Invalid)
+        return false;
+
     if (model != SetSysProductModel_Nx) {
         if (!switchu::hekate_rtc::requestMenuOnNextBoot()) return false;
-        if (R_SUCCEEDED(spsmInitialize())) {
-            spsmShutdown(true);
-            spsmExit();
-        }
-        return true;
+        return spsmRebootNow();
     }
     // Erista: send payload via bpc:ams
     const char* payloadPath = nullptr;
     for (const char* cand : {"sdmc:/bootloader/update.bin", "sdmc:/atmosphere/reboot_payload.bin"}) {
-        if (fileExists(cand) && fileSize(cand) <= 0x24000) {
+        const uint64_t sz = fileSize(cand);
+        if (fileExists(cand) && sz > 0 && sz <= 0x24000) {
             payloadPath = cand;
             break;
         }
     }
     if (!payloadPath) return false;
-    alignas(0x1000) static u8 payload[0x24000]{};
-    std::memset(payload, 0, sizeof(payload));
+    constexpr size_t kPayloadSize = 0x24000;
+    u8* payload = static_cast<u8*>(memalign(0x1000, kPayloadSize));
+    if (!payload) return false;
+    std::memset(payload, 0, kPayloadSize);
     FILE* f = std::fopen(payloadPath, "rb");
-    if (!f) return false;
-    size_t got = std::fread(payload, 1, sizeof(payload), f);
+    if (!f) {
+        std::free(payload);
+        return false;
+    }
+    const size_t got = std::fread(payload, 1, kPayloadSize, f);
+    const bool readErr = std::ferror(f) != 0;
     std::fclose(f);
-    if (got == 0) return false;
+    if (readErr || got == 0) {
+        std::free(payload);
+        return false;
+    }
     if (got > 0x98 && !payload[0x94] && !payload[0x95] && !payload[0x96] && !payload[0x97]) {
         payload[0x94] = 0x01;
         payload[0x95] = 0x00;
@@ -139,15 +244,12 @@ bool rebootToHekateNow() {
         serviceCreate(&bpcAms, port);
         rc = serviceDispatch(&bpcAms, 65001,
             .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias },
-            .buffers = { { payload, sizeof(payload) } });
+            .buffers = { { payload, kPayloadSize } });
         serviceClose(&bpcAms);
     }
+    std::free(payload);
     if (R_FAILED(rc)) return false;
-    if (R_SUCCEEDED(bpcInitialize())) {
-        bpcRebootSystem();
-        bpcExit();
-    }
-    return true;
+    return spsmRebootNow();
 }
 
 } // namespace
@@ -195,18 +297,25 @@ int main(int argc, char** argv) {
                     } else {
                         // Auto-backup any pre-existing custom QLaunch (e.g. SwitchU/CardsNX/uLaunch) before replacing!
                         bool backedUpPrev = false;
+                        bool backupAborted = false;
                         if (fileExists(kActiveNsp) && !fileExists(kPrevQlaunchBackup) &&
-                            fileSize(kActiveNsp) != fileSize(bak)) {
+                            !filesHaveSameContent(kActiveNsp, bak)) {
                             backedUpPrev = copyFileAtomic(kActiveNsp, kPrevQlaunchBackup);
+                            if (!backedUpPrev) {
+                                backupAborted = true;
+                                statusMsg = "ERROR: Failed to back up previous QLaunch — aborting Enable!";
+                            }
                         }
-                        if (copyFileAtomic(bak, kActiveNsp)) {
-                            fs::remove(kStrikesFile, ec);
-                            fsdevCommitDevice("sdmc");
-                            statusMsg = backedUpPrev
-                                ? "SUCCESS: Previous QLaunch backed up & Chrysalis activated! Choose Option 6 to Reboot."
-                                : "SUCCESS: Chrysalis activated! Choose Option 6 to Reboot.";
-                        } else {
-                            statusMsg = "ERROR: Failed to copy Chrysalis exefs.nsp!";
+                        if (!backupAborted) {
+                            if (copyFileAtomic(bak, kActiveNsp)) {
+                                fs::remove(kStrikesFile, ec);
+                                fsdevCommitDevice("sdmc");
+                                statusMsg = backedUpPrev
+                                    ? "SUCCESS: Previous QLaunch backed up & Chrysalis activated! Choose Option 6 to Reboot."
+                                    : "SUCCESS: Chrysalis activated! Choose Option 6 to Reboot.";
+                            } else {
+                                statusMsg = "ERROR: Failed to copy Chrysalis exefs.nsp!";
+                            }
                         }
                     }
                     break;
@@ -258,21 +367,33 @@ int main(int argc, char** argv) {
                         fs::remove(p, ec);
                     }
                     if (fileExists(kHbmenuOrig)) {
+                        const std::string hbBak = std::string(kHbmenu) + ".bak";
+                        const bool hadHb = fileExists(kHbmenu);
                         ec.clear();
-                        fs::remove(kHbmenu, ec);
-                        ec.clear();
-                        fs::rename(kHbmenuOrig, kHbmenu, ec);
+                        if (hadHb) {
+                            fs::remove(hbBak, ec);
+                            ec.clear();
+                            fs::rename(kHbmenu, hbBak, ec);
+                        }
+                        if (!ec) {
+                            fs::rename(kHbmenuOrig, kHbmenu, ec);
+                            if (ec && hadHb) {
+                                std::error_code restoreEc;
+                                fs::rename(hbBak, kHbmenu, restoreEc);
+                            } else if (!ec && hadHb) {
+                                std::error_code rmEc;
+                                fs::remove(hbBak, rmEc);
+                            }
+                        }
                     }
                     fsdevCommitDevice("sdmc");
                     statusMsg = "Cleared strikes, chainloader flags & restored original hbmenu.nro (if swapped).";
                     break;
                 case 5: // Reboot Console
                     fsdevCommitDevice("sdmc");
-                    if (R_SUCCEEDED(spsmInitialize())) {
-                        spsmShutdown(true);
-                        spsmExit();
-                    }
-                    statusMsg = "Reboot requested...";
+                    statusMsg = spsmRebootNow()
+                        ? "Reboot requested..."
+                        : "ERROR: spsmShutdown(true) failed!";
                     break;
                 case 6: // Reboot to Hekate
                     if (!rebootToHekateNow()) {

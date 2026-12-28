@@ -47,12 +47,23 @@ inline constexpr const char* kUserAgent =
 inline constexpr size_t kKeep = 16 * 1024; // messages bigger than this are skipped, never stored
 
 inline Thread g_thread;
+inline UEvent g_wakeEvent{};
+inline bool g_wakeEventInit = false;
 inline std::atomic<bool> g_run{false};
+inline std::atomic<bool> g_cfgDirty{true};
+inline std::atomic<bool> g_sdRemoved{false};
 inline bool g_started = false;
+inline time_t g_lastCheckedCfgMtime = 0;
+inline off_t g_lastCheckedCfgSize = -1;
+inline time_t g_lastCheckedDiscMtime = 0;
+inline off_t g_lastCheckedDiscSize = -1;
+inline bool g_lastCheckedRecovery = false;
+inline bool g_mtimeInitialized = false;
 inline std::atomic<long long> g_discordEpochOffsetMs{0}; // (Discord server UTC ms - monotonic tick ms)
 inline std::atomic<uint64_t>  g_activeDonorTid{0};       // Non-zero while Full-RAM homebrew/port/Tico borrows a donor TID
 
 inline std::string readActiveFullRamTitle() {
+    if (g_sdRemoved.load(std::memory_order_acquire)) return {};
     std::FILE* f = std::fopen("sdmc:/switch/ChrysalisNX/cache/active_fullram.txt", "rb");
     if (!f) return {};
     char line1[512]{}, line2[512]{};
@@ -69,12 +80,23 @@ inline int abortIfStopped(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
     return g_run.load(std::memory_order_acquire) ? 0 : 1;
 }
 
-inline void sleepAbortableMs(u64 ms) {
-    while (ms > 0 && g_run.load(std::memory_order_acquire)) {
-        const u64 step = ms < 100ULL ? ms : 100ULL;
-        svcSleepThread(step * 1'000'000ULL);
-        ms -= step;
+inline void ensureWakeEvent() {
+    if (!g_wakeEventInit) {
+        ueventCreate(&g_wakeEvent, true);
+        g_wakeEventInit = true;
     }
+}
+
+inline void waitAbortableMs(u64 ms) {
+    if (!g_run.load(std::memory_order_acquire))
+        return;
+    ensureWakeEvent();
+    const u64 timeoutNs = (ms == UINT64_MAX) ? UINT64_MAX : (ms * 1'000'000ULL);
+    waitSingle(waiterForUEvent(&g_wakeEvent), timeoutNs);
+}
+
+inline void sleepAbortableMs(u64 ms) {
+    waitAbortableMs(ms);
 }
 
 inline u64 monotonicMs() {
@@ -147,6 +169,7 @@ struct Config {
 };
 
 inline void plog(const char* fmt, ...) {
+    if (g_sdRemoved.load(std::memory_order_acquire)) return;
     constexpr const char* kPath = "sdmc:/config/ChrysalisNX/presence.log";
     FILE* f = std::fopen(kPath, "a");
     if (!f) return;
@@ -171,15 +194,20 @@ inline void plog(const char* fmt, ...) {
 inline Config readConfig() {
     Config c;
     c.enabled = false; // Strictly opt-in (off by default)
+    if (g_sdRemoved.load(std::memory_order_acquire)) return c;
     // Honor Safe Mode: pause Discord Rich Presence when recovery.flag is present
     struct stat st{};
     if (stat("sdmc:/config/ChrysalisNX/recovery.flag", &st) == 0) {
         return c;
     }
+    constexpr off_t kMaxJsonBytes = 256 * 1024;
     try {
         for (const char* cfgPath : {
                  "sdmc:/switch/ChrysalisNX/config.json",
                  "sdmc:/switch/ChrysalisNX/config.json.bak"}) {
+            struct stat cfgSt{};
+            if (stat(cfgPath, &cfgSt) != 0 || cfgSt.st_size <= 0 || cfgSt.st_size > kMaxJsonBytes)
+                continue;
             std::ifstream f(cfgPath);
             if (!f) continue;
             const auto j = nlohmann::json::parse(f, nullptr, false);
@@ -189,9 +217,14 @@ inline Config readConfig() {
                 break;
             }
         }
+        if (!c.enabled) return c;
         if (c.appId.empty()) c.appId = kAppId;
         for (const char* discPath : {
-                 "sdmc:/switch/ChrysalisNX/discord.json"}) {
+                 "sdmc:/switch/ChrysalisNX/discord.json",
+                 "sdmc:/switch/ChrysalisNX/discord.json.bak"}) {
+            struct stat discSt{};
+            if (stat(discPath, &discSt) != 0 || discSt.st_size <= 0 || discSt.st_size > kMaxJsonBytes)
+                continue;
             std::ifstream d(discPath);
             if (!d) continue;
             const auto j = nlohmann::json::parse(d, nullptr, false);
@@ -364,13 +397,18 @@ public:
 
     void close() {
         if (!m_curl) return;
-        const unsigned char bye[2] = {0x03, 0xE8}; // 1000: done
-        sendFrame(0x8, bye, 2);
+        if (g_run.load(std::memory_order_acquire)) {
+            const unsigned char bye[2] = {0x03, 0xE8}; // 1000: done
+            sendFrame(0x8, bye, 2);
+        }
         curl_easy_cleanup(m_curl);
         m_curl = nullptr;
         m_have = 0;
         m_left = 0;
         m_skip = false;
+        m_inCtrl = false;
+        m_ctrlOp = 0;
+        m_ctrlPayload.clear();
         m_message.clear();
         m_ready.clear();
     }
@@ -418,7 +456,7 @@ private:
                 return false;
             }
         }
-        return m_curl != nullptr;
+        return n == 0 && m_curl != nullptr;
     }
 
     bool sendFrame(int opcode, const unsigned char* d, size_t n) {
@@ -449,6 +487,8 @@ private:
     }
 
     // The frame reader: a header, then its payload (kept if small, else skipped as it streams past).
+    // Control frames (op >= 0x8) use separate state per RFC 6455 §5.4 so an interleaved Ping/Pong
+    // never corrupts an in-progress fragmented data message.
     bool feed(const char* d, size_t n) {
         while (n > 0) {
             if (m_left == 0 && m_have < 14) { // collecting a header
@@ -464,21 +504,36 @@ private:
                     len = 0;
                     for (int i = 0; i < 8; ++i) len = (len << 8) | m_head[2 + i];
                 }
-                m_op = m_head[0] & 0x0F;
-                m_fin = (m_head[0] & 0x80) != 0;
+                const int frameOp = m_head[0] & 0x0F;
+                const bool frameFin = (m_head[0] & 0x80) != 0;
                 m_have = 0;
-                if (m_op != 0x0) { // a new message (not a continuation)
-                    m_message.clear();
-                    m_skip = false;
+                if (frameOp >= 0x8) {
+                    m_inCtrl = true;
+                    m_ctrlOp = frameOp;
+                    m_ctrlPayload.clear();
+                } else {
+                    m_inCtrl = false;
+                    m_fin = frameFin;
+                    if (frameOp != 0x0) { // a new data message (not a continuation)
+                        m_op = frameOp;
+                        m_message.clear();
+                        m_skip = false;
+                    }
+                    if (len > kKeep || m_message.size() > kKeep - len) m_skip = true;
                 }
-                if (m_message.size() + len > kKeep && m_op <= 0x2) m_skip = true;
                 m_left = len;
                 if (len == 0 && !frameDone()) return false;
                 continue;
             }
             const size_t take = static_cast<size_t>(std::min<u64>(m_left, n));
-            if (!m_skip || m_op >= 0x8) m_message.append(d, take);
-            else if (m_message.size() < 96) m_message.append(d, std::min<size_t>(take, 96 - m_message.size())); // (its start: "s")
+            if (m_inCtrl) {
+                if (m_ctrlPayload.size() < 125)
+                    m_ctrlPayload.append(d, std::min<size_t>(take, 125 - m_ctrlPayload.size()));
+            } else if (!m_skip) {
+                m_message.append(d, take);
+            } else if (m_message.size() < 96) {
+                m_message.append(d, std::min<size_t>(take, 96 - m_message.size())); // (its start: "s")
+            }
             d += take;
             n -= take;
             m_left -= take;
@@ -488,14 +543,20 @@ private:
     }
 
     bool frameDone() {
-        if (m_op == 0x8) return false; // closed
-        if (m_op == 0x9) { // ping: pong with the same
-            const std::string ping = m_message;
-            m_message.clear();
-            return sendFrame(0xA, reinterpret_cast<const unsigned char*>(ping.data()), ping.size());
-        }
-        if (m_op == 0xA) {
-            m_message.clear();
+        if (m_inCtrl) {
+            const int ctrlOp = m_ctrlOp;
+            m_inCtrl = false;
+            m_ctrlOp = 0;
+            if (ctrlOp == 0x8) {
+                m_ctrlPayload.clear();
+                return false; // closed
+            }
+            if (ctrlOp == 0x9) { // ping: pong with the same
+                const std::string ping = std::move(m_ctrlPayload);
+                m_ctrlPayload.clear();
+                return sendFrame(0xA, reinterpret_cast<const unsigned char*>(ping.data()), ping.size());
+            }
+            m_ctrlPayload.clear();
             return true;
         }
         if (m_fin) {
@@ -513,6 +574,9 @@ private:
     u64 m_left = 0;
     int m_op = 0;
     bool m_fin = true, m_skip = false;
+    bool m_inCtrl = false;
+    int m_ctrlOp = 0;
+    std::string m_ctrlPayload;
     std::string m_message;
     std::vector<std::string> m_ready;
 };
@@ -541,6 +605,7 @@ inline std::string gameName(u64 tid) {
 // Homebrew: the .nro Chrysalis's loader handed over to (hbl_now.txt). It runs inside a borrowed
 // game, so without this the status named that game. Older than the game: from before, not this.
 inline std::string homebrewNow(long long gameStartSec) {
+    if (g_sdRemoved.load(std::memory_order_acquire)) return {};
     for (const char* kNow : {
              "sdmc:/config/ChrysalisNX/hbl_now.txt"}) {
         struct stat st{};
@@ -672,9 +737,9 @@ inline void threadFunc(void*) {
     bool netUp = false, pmUp = false;
     Gateway gw;
     Config cfg;
-    u64 cfgAt = 0, retryAt = 0, beatAt = 0, beatEvery = 0, hbCheckAt = 0;
+    u64 retryAt = 0, beatAt = 0, beatEvery = 0, hbCheckAt = 0, tidCheckAt = 0;
     std::string hbPath; // the .nro running now (homebrew), else empty
-    u64 shownTid = 0, startedTid = 0, startTickMs = 0;
+    u64 tid = 0, shownTid = 0, startedTid = 0, startTickMs = 0;
     long long seq = -1, startMs = 0, hbStartSec = 0;
     int failures = 0;
     std::string status = "online", name, icon;
@@ -701,30 +766,40 @@ inline void threadFunc(void*) {
     std::vector<std::string> msgs;
     while (g_run.load(std::memory_order_acquire)) {
         try { // (nothing in here may take HOME down: anything unexpected waits and tries again)
+        if (g_sdRemoved.load(std::memory_order_acquire)) {
+            if (gw.isOpen()) gw.close();
+            closePm();
+            waitAbortableMs(UINT64_MAX);
+            continue;
+        }
         const u64 t = now();
-        if (t >= cfgAt) {
+        if (g_cfgDirty.exchange(false, std::memory_order_acq_rel)) {
             cfg = readConfig();
-            cfgAt = t + 15000;
+            tidCheckAt = 0;
         }
         if (!cfg.enabled || cfg.token.empty()) {
             // Strictly lazy IPC: never pin pm:dmnt or pm:info while Discord RPC
-            // is disabled or unconfigured, and release both immediately when turned off.
+            // is disabled or unconfigured, and park at 0 Hz until woken.
             if (gw.isOpen()) {
                 gw.close();
                 switchu::FileLog::log("[presence] disabled: signed out");
                 plog("disabled: signed out");
             }
             closePm();
+            tid = 0;
             shownTid = 0;
             startedTid = 0;
             startTickMs = 0;
             startMs = 0;
             hbStartSec = 0;
             hbPath.clear();
-            sleepAbortableMs(1000);
+            waitAbortableMs(UINT64_MAX);
             continue;
         }
-        const u64 tid = openPm() ? runningGame() : 0;
+        if (t >= tidCheckAt || tid == 0) {
+            tid = openPm() ? runningGame() : 0;
+            tidCheckAt = t + 2000;
+        }
         if (tid == 0) { // nothing to show: signed out (the status goes)
             if (gw.isOpen()) {
                 gw.close();
@@ -737,7 +812,9 @@ inline void threadFunc(void*) {
             startMs = 0;
             hbStartSec = 0;
             hbPath.clear();
-            sleepAbortableMs(1000);
+            // Park until daemon notifies an app launch/state change (30s fallback).
+            waitAbortableMs(30000);
+            tidCheckAt = 0;
             continue;
         }
         if (tid != startedTid) { // a game started: its name, when, and the account's own status
@@ -780,15 +857,24 @@ inline void threadFunc(void*) {
                 }
             }
         }
-        if (!gw.isOpen() && t >= retryAt) { // probe newlib's 8 MiB heap (compiler barrier prevents dead-store elision)
-            void* probe = nlMalloc(3u << 20);
-            asm volatile("" : "+r"(probe) :: "memory");
-            const bool roomy = probe != nullptr;
-            nlFree(probe);
-            if (!roomy) {
-                plog("under 3 MB free in newlib heap: not connecting, trying again in 30 s");
+        if (!gw.isOpen() && t >= retryAt) {
+            // Probe both newlib heap (2 MiB) and Stratosphere g_amsHeap (512 KiB);
+            // compiler barriers prevent dead-store elision.
+            void* nlProbe = nlMalloc(2u << 20);
+            asm volatile("" : "+r"(nlProbe) :: "memory");
+            const bool nlRoomy = nlProbe != nullptr;
+            nlFree(nlProbe);
+
+            void* amsProbe = std::malloc(512u << 10);
+            asm volatile("" : "+r"(amsProbe) :: "memory");
+            const bool amsRoomy = amsProbe != nullptr;
+            std::free(amsProbe);
+
+            if (!nlRoomy || !amsRoomy) {
+                plog("heap low (nl=%d ams=%d): not connecting, trying again in 30 s",
+                     nlRoomy ? 1 : 0, amsRoomy ? 1 : 0);
                 retryAt = t + 30000;
-                sleepAbortableMs(1000);
+                waitAbortableMs(2000);
                 continue;
             }
         }
@@ -797,13 +883,13 @@ inline void threadFunc(void*) {
             netUp = ensureNet();
             plog(netUp ? "network up" : "network didn't start");
             if (!netUp) {
-                sleepAbortableMs(5000);
+                waitAbortableMs(5000);
                 continue;
             }
         }
         if (!gw.isOpen()) {
             if (t < retryAt) {
-                sleepAbortableMs(250);
+                waitAbortableMs(std::min<u64>(retryAt - t, 1000));
                 continue;
             }
             // Invisible on Discord stays invisible: nothing is shown then.
@@ -876,36 +962,121 @@ inline void threadFunc(void*) {
             gw.sendText(seq >= 0 ? "{\"op\":1,\"d\":" + std::to_string(seq) + "}" : std::string("{\"op\":1,\"d\":null}"));
             beatAt = now() + beatEvery;
         }
-        svcSleepThread(100'000'000ULL);
+        waitAbortableMs(500);
         } catch (...) {
             gw.close();
             retryAt = now() + 30000;
             switchu::FileLog::log("[presence] something went wrong: trying again in 30 s");
             plog("something went wrong: trying again in 30 s");
-            sleepAbortableMs(1000);
+            waitAbortableMs(1000);
         }
     }
     gw.close(); // (the network stays: the companion app may still use it)
     closePm();
 }
 
+inline void recordConfigMtimes() {
+    struct stat st{};
+    const bool hasCfg = (stat("sdmc:/switch/ChrysalisNX/config.json", &st) == 0);
+    g_lastCheckedCfgMtime = hasCfg ? st.st_mtime : 0;
+    g_lastCheckedCfgSize = hasCfg ? st.st_size : -1;
+    st = {};
+    const bool hasDisc = (stat("sdmc:/switch/ChrysalisNX/discord.json", &st) == 0);
+    g_lastCheckedDiscMtime = hasDisc ? st.st_mtime : 0;
+    g_lastCheckedDiscSize = hasDisc ? st.st_size : -1;
+    st = {};
+    g_lastCheckedRecovery = (stat("sdmc:/config/ChrysalisNX/recovery.flag", &st) == 0);
+    g_mtimeInitialized = true;
+}
+
+inline bool configFilesMtimeChanged() {
+    if (g_sdRemoved.load(std::memory_order_acquire))
+        return false;
+    struct stat st{};
+    const bool hasCfg = (stat("sdmc:/switch/ChrysalisNX/config.json", &st) == 0);
+    const time_t cfgM = hasCfg ? st.st_mtime : 0;
+    const off_t cfgS = hasCfg ? st.st_size : -1;
+    st = {};
+    const bool hasDisc = (stat("sdmc:/switch/ChrysalisNX/discord.json", &st) == 0);
+    const time_t discM = hasDisc ? st.st_mtime : 0;
+    const off_t discS = hasDisc ? st.st_size : -1;
+    st = {};
+    const bool hasRec = (stat("sdmc:/config/ChrysalisNX/recovery.flag", &st) == 0);
+    if (!g_mtimeInitialized || cfgM != g_lastCheckedCfgMtime || cfgS != g_lastCheckedCfgSize
+        || discM != g_lastCheckedDiscMtime || discS != g_lastCheckedDiscSize
+        || hasRec != g_lastCheckedRecovery) {
+        g_lastCheckedCfgMtime = cfgM;
+        g_lastCheckedCfgSize = cfgS;
+        g_lastCheckedDiscMtime = discM;
+        g_lastCheckedDiscSize = discS;
+        g_lastCheckedRecovery = hasRec;
+        g_mtimeInitialized = true;
+        return true;
+    }
+    return false;
+}
+
 } // namespace detail
 
 inline void start() {
     if (detail::g_started) return;
-    detail::g_run.store(true);
+    detail::ensureWakeEvent();
+    detail::g_run.store(true, std::memory_order_release);
+    detail::g_cfgDirty.store(true, std::memory_order_release);
     // Low priority, a roomy stack (TLS needs it).
-    // Its stack from newlib's heap too (not the 2 MB shared one).
-    static void* stack = _memalign_r(_REENT, 0x1000, 0x80000);
-    if (stack && R_SUCCEEDED(threadCreate(&detail::g_thread, detail::threadFunc, nullptr, stack, 0x80000, 0x3F, -2))
-        && R_SUCCEEDED(threadStart(&detail::g_thread))) {
-        detail::g_started = true;
+    // Its stack from newlib's heap too (not the shared Stratosphere heap).
+    static void* stack = nullptr;
+    if (!stack)
+        stack = _memalign_r(_REENT, 0x1000, 0x80000);
+    if (stack && R_SUCCEEDED(threadCreate(&detail::g_thread, detail::threadFunc, nullptr, stack, 0x80000, 0x3F, -2))) {
+        if (R_SUCCEEDED(threadStart(&detail::g_thread))) {
+            detail::g_started = true;
+            return;
+        }
+        threadClose(&detail::g_thread);
     }
+    detail::g_run.store(false, std::memory_order_release);
+}
+
+// Lazy boot start: skips allocating the 512 KiB stack and spawning a thread
+// altogether when Discord Rich Presence is disabled (the default).
+inline void startIfEnabled() {
+    if (detail::g_started || detail::g_sdRemoved.load(std::memory_order_acquire))
+        return;
+    detail::recordConfigMtimes();
+    const detail::Config cfg = detail::readConfig();
+    if (cfg.enabled && !cfg.token.empty()) {
+        start();
+    }
+}
+
+inline void notifyStateChanged(bool configMayHaveChanged = false) {
+    if (detail::g_sdRemoved.load(std::memory_order_acquire))
+        return;
+    if (detail::g_started) {
+        if (configMayHaveChanged)
+            detail::g_cfgDirty.store(true, std::memory_order_release);
+        ueventSignal(&detail::g_wakeEvent);
+        return;
+    }
+    if (configMayHaveChanged && detail::configFilesMtimeChanged()) {
+        const detail::Config cfg = detail::readConfig();
+        if (cfg.enabled && !cfg.token.empty()) {
+            start();
+        }
+    }
+}
+
+inline void onSdCardRemoved() {
+    detail::g_sdRemoved.store(true, std::memory_order_release);
+    if (detail::g_started)
+        ueventSignal(&detail::g_wakeEvent);
 }
 
 inline void stop() {
     if (!detail::g_started) return;
-    detail::g_run.store(false);
+    detail::g_run.store(false, std::memory_order_release);
+    ueventSignal(&detail::g_wakeEvent);
     threadWaitForExit(&detail::g_thread);
     threadClose(&detail::g_thread);
     detail::g_started = false;

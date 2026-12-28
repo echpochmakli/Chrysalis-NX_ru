@@ -7,6 +7,7 @@
 // When the launched .nro exits, nx-hbloader restarts us in the same PID; we restore
 // the user's original sdmc:/hbmenu.nro and exit cleanly back to Chrysalis HOME!
 #include <switch.h>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -168,8 +169,13 @@ int main(int argc, char** argv) {
     // still holds the active NRO and the daemon has not exited/cleaned up.
     if (appletGetAppletType() == AppletType_Application) {
         const std::string runningPath = readLine(kRunning);
-        if (!runningPath.empty() && runningPath.find("chromium-nx") != std::string::npos && exists(runningPath)) {
-            if (chain(runningPath)) return 0;
+        if (!runningPath.empty()) {
+            std::string low = runningPath;
+            for (char& c : low)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low.find("chromium-nx") != std::string::npos && exists(runningPath)) {
+                if (chain(runningPath)) return 0;
+            }
         }
     }
 

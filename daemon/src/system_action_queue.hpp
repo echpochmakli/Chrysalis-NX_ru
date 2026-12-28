@@ -35,6 +35,7 @@ struct SystemAction {
     std::uint8_t parentalAuthMode = 0; // ParentalAuthMode
     char homebrewPath[0x300]{};
     char homebrewArgv[0x800]{};
+    char webUrl[0x400]{};
     bool homebrewFullRam = false;
     bool homebrew39Bit = false;
 };

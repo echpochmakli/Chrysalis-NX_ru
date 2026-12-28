@@ -58,6 +58,10 @@ inline bool isActive() {
     return g_active && appletHolderActive(&g_holder);
 }
 
+inline bool isFinished() {
+    return g_active && appletHolderCheckFinished(&g_holder);
+}
+
 inline Event* stateChangedEvent() {
     return g_holderCreated ? &g_holder.StateChangedEvent : nullptr;
 }
@@ -127,7 +131,7 @@ inline Result terminate(uint64_t timeoutNs = 15'000'000'000ULL);
 inline Result requestExit() {
     if (!g_holderCreated || !g_active || !appletHolderActive(&g_holder))
         return 0;
-    switchu::FileLog::logCommit("[menu_la] requestExit (no join)");
+    switchu::FileLog::log("[menu_la] requestExit (no join)");
     return appletHolderRequestExit(&g_holder);
 }
 

@@ -58,6 +58,7 @@ public:
             std::lock_guard<std::mutex> queueLock(self.m_queueMutex);
             self.m_stop = false;
             self.m_acceptLogs = true;
+            self.m_writesHalted = false;
             self.m_writerBusy = false;
             self.m_flushWanted = false;
             self.m_droppedLines = 0;
@@ -66,7 +67,22 @@ public:
     }
 
     
+    static void haltWrites() {
+        auto& self = inst();
+        std::lock_guard<std::mutex> queueLock(self.m_queueMutex);
+        self.m_acceptLogs = false;
+        self.m_writesHalted = true;
+        self.m_pendingLines.clear();
+        self.m_queueCv.notify_all();
+    }
+
     static void logCommit(const char* fmt, ...) {
+        auto& self = inst();
+        {
+            std::lock_guard<std::mutex> queueLock(self.m_queueMutex);
+            if (self.m_writesHalted)
+                return;
+        }
         char buf[512];
         va_list args;
         va_start(args, fmt);
@@ -145,9 +161,16 @@ private:
 
                 // Shareable mode: let a short burst of lines accumulate so each
                 // open/append/close cycle writes more than one line.
-                if (self.m_shareable && !self.m_stop && !self.m_flushWanted) {
+                if (self.m_shareable && !self.m_stop && !self.m_flushWanted && !self.m_writesHalted) {
                     self.m_queueCv.wait_for(queueLock, std::chrono::milliseconds(250),
-                        [&self]() { return self.m_stop || self.m_flushWanted; });
+                        [&self]() { return self.m_stop || self.m_flushWanted || self.m_writesHalted; });
+                }
+
+                if (self.m_writesHalted) {
+                    self.m_pendingLines.clear();
+                    self.m_droppedLines = 0;
+                    self.m_drainedCv.notify_all();
+                    continue;
                 }
 
                 self.m_writerBusy = true;
@@ -228,6 +251,17 @@ private:
             return;
         self.m_hasSession = false;
 
+        bool halted = false;
+        {
+            std::lock_guard<std::mutex> queueLock(self.m_queueMutex);
+            halted = self.m_writesHalted;
+        }
+        if (halted) {
+            if (self.m_file.is_open())
+                self.m_file.close();
+            return;
+        }
+
         if (!self.m_file.is_open() && self.m_shareable)
             self.m_file.open(self.m_path, std::ios::out | std::ios::app);
         if (!self.m_file.is_open())
@@ -247,6 +281,7 @@ private:
     std::thread m_writer;
     bool m_stop = true;
     bool m_acceptLogs = false;
+    bool m_writesHalted = false;
     bool m_writerBusy = false;
     bool m_flushWanted = false;
     bool m_shareable = false;

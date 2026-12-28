@@ -1,44 +1,61 @@
 #pragma once
 #include <switchu/smi_protocol.hpp>
 #include <switch.h>
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <vector>
 
 namespace switchu::smi {
 
+inline uint64_t nextRequestId() {
+    static std::atomic<uint64_t> s_nextId{1};
+    return s_nextId.fetch_add(1, std::memory_order_relaxed);
+}
+
 class StorageWriter {
 public:
-    explicit StorageWriter(SystemMessage msg) {
-        m_buf.resize(kStorageSize, 0);
-        CommandHeader hdr{kCommandMagic, static_cast<uint32_t>(msg), 0};
+    explicit StorageWriter(SystemMessage msg, uint64_t requestId = 0) {
+        const uint64_t id = (requestId != 0) ? requestId : nextRequestId();
+        m_buf.reserve(64);
+        m_buf.resize(sizeof(CommandHeader), 0);
+        CommandHeader hdr{kCommandMagic, static_cast<uint32_t>(msg), id};
         std::memcpy(m_buf.data(), &hdr, sizeof(hdr));
         m_pos = sizeof(CommandHeader);
+        m_requestId = id;
     }
 
-    explicit StorageWriter(Result rc) {
-        m_buf.resize(kStorageSize, 0);
-        CommandHeader hdr{kCommandMagic, static_cast<uint32_t>(rc), 0};
+    explicit StorageWriter(Result rc, uint64_t requestId = 0) {
+        m_buf.reserve(64);
+        m_buf.resize(sizeof(CommandHeader), 0);
+        CommandHeader hdr{kCommandMagic, static_cast<uint32_t>(rc), requestId};
         std::memcpy(m_buf.data(), &hdr, sizeof(hdr));
         m_pos = sizeof(CommandHeader);
+        m_requestId = requestId;
     }
+
+    uint64_t requestId() const { return m_requestId; }
 
     template<typename T>
     void push(const T& val) {
-        if (m_pos + sizeof(T) > m_buf.size()) return;
-        std::memcpy(m_buf.data() + m_pos, &val, sizeof(T));
-        m_pos += sizeof(T);
+        pushBytes(&val, sizeof(T));
     }
 
     void pushBytes(const void* data, size_t len) {
-        if (m_pos + len > m_buf.size()) return;
+        if (!data || len == 0) return;
+        if (m_pos + len > kStorageSize) return;
+        m_buf.resize(m_pos + len);
         std::memcpy(m_buf.data() + m_pos, data, len);
         m_pos += len;
     }
 
     Result createStorage(AppletStorage& st) const {
-        Result rc = appletCreateStorage(&st, kStorageSize);
+        const size_t total = m_pos;
+        if (total == 0 || total > kStorageSize)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        Result rc = appletCreateStorage(&st, total);
         if (R_SUCCEEDED(rc)) {
-            rc = appletStorageWrite(&st, 0, m_buf.data(), kStorageSize);
+            rc = appletStorageWrite(&st, 0, m_buf.data(), total);
             if (R_FAILED(rc))
                 appletStorageClose(&st);
         }
@@ -48,18 +65,18 @@ public:
 private:
     std::vector<uint8_t> m_buf;
     size_t m_pos = 0;
+    uint64_t m_requestId = 0;
 };
 
 class StorageReader {
 public:
     explicit StorageReader(AppletStorage& st) {
-        m_buf.resize(kStorageSize);
         s64 sz = 0;
-        appletStorageGetSize(&st, &sz);
-        if (sz > 0) {
-            if ((size_t)sz < kStorageSize)
-                m_buf.resize((size_t)sz);
-            appletStorageRead(&st, 0, m_buf.data(), m_buf.size());
+        if (R_SUCCEEDED(appletStorageGetSize(&st, &sz)) && sz > 0) {
+            const size_t n = std::min<size_t>(static_cast<size_t>(sz), kStorageSize);
+            m_buf.resize(n);
+            if (R_FAILED(appletStorageRead(&st, 0, m_buf.data(), n)))
+                m_buf.clear();
         }
         appletStorageClose(&st);
         m_pos = sizeof(CommandHeader);
@@ -73,8 +90,9 @@ public:
     }
 
     uint32_t messageOrResult() const {
-        CommandHeader hdr;
-        std::memcpy(&hdr, m_buf.data(), sizeof(hdr));
+        CommandHeader hdr{};
+        if (m_buf.size() >= sizeof(hdr))
+            std::memcpy(&hdr, m_buf.data(), sizeof(hdr));
         return hdr.message;
     }
 
@@ -90,12 +108,18 @@ public:
     }
 
     template<typename T>
+    bool tryPop(T& out) {
+        if (m_pos + sizeof(T) > m_buf.size())
+            return false;
+        std::memcpy(&out, m_buf.data() + m_pos, sizeof(T));
+        m_pos += sizeof(T);
+        return true;
+    }
+
+    template<typename T>
     T pop() {
         T val{};
-        if (m_pos + sizeof(T) <= m_buf.size()) {
-            std::memcpy(&val, m_buf.data() + m_pos, sizeof(T));
-            m_pos += sizeof(T);
-        }
+        tryPop(val);
         return val;
     }
 

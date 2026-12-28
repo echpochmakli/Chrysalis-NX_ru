@@ -5,6 +5,9 @@
 #include <stratosphere.hpp>
 #include <stratosphere/fssrv/interface_adapters/fssrv_filesystem_interface_adapter.hpp>
 
+#include <malloc.h>
+#include <reent.h>
+
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -27,18 +30,23 @@ struct EcsServerOptions {
 
 using EcsServerManager = ::ams::sf::hipc::ServerManager<0, EcsServerOptions, 8>;
 
-constexpr size_t kAmsHeapSize = 2 * 1024 * 1024;
+constexpr size_t kAmsHeapPreferredSize = 5 * 1024 * 1024;
+constexpr size_t kAmsHeapFallbackSize  = 4 * 1024 * 1024;
+constexpr size_t kAmsHeapMinimalSize   = 2 * 1024 * 1024;
 constexpr size_t kManagerThreadStackSize = 0x8000;
 constexpr s32 kManagerThreadPriority = 10;
 
-alignas(::ams::os::MemoryPageSize) uint8_t g_amsHeap[kAmsHeapSize] = {};
 alignas(::ams::os::ThreadStackAlignment) uint8_t g_managerThreadStack[kManagerThreadStackSize] = {};
+
+void* g_amsHeapPtr = nullptr;
+size_t g_amsHeapSize = 0;
 
 EcsServerManager g_manager;
 ::ams::os::ThreadType g_managerThread = {};
 std::once_flag g_runtimeOnce;
 std::atomic<bool> g_allocatorReady{false};
 std::atomic<bool> g_runtimeReady{false};
+Result g_runtimeInitRc = 0;
 
 void managerThreadEntry(void*) {
     switchu::FileLog::log("[ecs] stratosphere manager thread started");
@@ -47,25 +55,25 @@ void managerThreadEntry(void*) {
 }
 
 Result initializeRuntime() {
-    Result rc = 0;
-    std::call_once(g_runtimeOnce, [&] {
+    std::call_once(g_runtimeOnce, [] {
         initializeExternalContentAllocator();
 
         auto amsRc = ::ams::os::CreateThread(&g_managerThread, managerThreadEntry, nullptr,
                                              g_managerThreadStack, sizeof(g_managerThreadStack),
                                              kManagerThreadPriority);
-        rc = amsRc.GetValue();
-        if (R_FAILED(rc)) {
-            switchu::FileLog::log("[ecs] stratosphere CreateThread FAIL: 0x%X", rc);
+        g_runtimeInitRc = amsRc.GetValue();
+        if (R_FAILED(g_runtimeInitRc)) {
+            switchu::FileLog::log("[ecs] stratosphere CreateThread FAIL: 0x%X", g_runtimeInitRc);
             return;
         }
 
         ::ams::os::StartThread(&g_managerThread);
-        g_runtimeReady.store(true);
-        switchu::FileLog::log("[ecs] stratosphere runtime ready");
+        g_runtimeReady.store(true, std::memory_order_release);
+        switchu::FileLog::log("[ecs] stratosphere runtime ready (amsHeap=%zu KiB)",
+                              g_amsHeapSize / 1024);
     });
 
-    return g_runtimeReady.load() ? 0 : rc;
+    return g_runtimeReady.load(std::memory_order_acquire) ? 0 : g_runtimeInitRc;
 }
 
 Result ldrAtmosRegisterExternalCode(uint64_t program_id, Handle* out_h) {
@@ -86,10 +94,28 @@ Result ldrAtmosUnregisterExternalCode(uint64_t program_id) {
 void initializeExternalContentAllocator() {
     bool expected = false;
     if (g_allocatorReady.compare_exchange_strong(expected, true)) {
-        ::ams::init::InitializeAllocator(g_amsHeap, sizeof(g_amsHeap));
+        // Carve Stratosphere's allocator from newlib's 10 MiB __nx_heap_size
+        // (leaving 5 MiB for newlib stdio/curl/presence/controlData buffers,
+        // and freeing the old 2 MiB static BSS).
+        for (size_t sz : {kAmsHeapPreferredSize, kAmsHeapFallbackSize, kAmsHeapMinimalSize}) {
+            void* mem = _memalign_r(_REENT, ::ams::os::MemoryPageSize, sz);
+            if (mem) {
+                g_amsHeapPtr = mem;
+                g_amsHeapSize = sz;
+                break;
+            }
+        }
+        if (!g_amsHeapPtr || g_amsHeapSize == 0) {
+            diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_OutOfMemory));
+        }
+        ::ams::init::InitializeAllocator(g_amsHeapPtr, g_amsHeapSize);
         ::ams::os::Initialize();
         ::ams::os::SetThreadNamePointer(::ams::os::GetCurrentThread(), "SwitchU.daemon.Main");
     }
+}
+
+size_t getExternalContentAllocatorSize() {
+    return g_amsHeapSize;
 }
 
 Result registerExternalContent(uint64_t program_id, const char* exefs_path) {

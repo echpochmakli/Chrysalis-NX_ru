@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -269,7 +270,9 @@ inline void normalizeNacpTitles(NacpStruct& nacp) {
 }
 
 inline bool hasTitleName(const NsApplicationControlData& controlData) {
-    auto nacp = std::make_unique<NacpStruct>(controlData.nacp);
+    std::unique_ptr<NacpStruct> nacp(new (std::nothrow) NacpStruct(controlData.nacp));
+    if (!nacp)
+        return false;
     normalizeNacpTitles(*nacp);
     const auto* entries = titleEntries(*nacp);
     for (size_t i = 0; i < kNacpTitleEntryCount; ++i) {
@@ -298,7 +301,9 @@ inline bool fillMetaFromControlData(uint64_t titleId, const NsApplicationControl
                controlData.nacp.display_version,
                sizeof(controlData.nacp.display_version));
 
-    auto nacp = std::make_unique<NacpStruct>(controlData.nacp);
+    std::unique_ptr<NacpStruct> nacp(new (std::nothrow) NacpStruct(controlData.nacp));
+    if (!nacp)
+        return false;
     normalizeNacpTitles(*nacp);
     const auto* entries = titleEntries(*nacp);
 

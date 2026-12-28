@@ -2,7 +2,12 @@
 #include <switch.h>
 #include <switch/services/hiddbg.h>
 #include <switch/applets/friends_la.h>
+#include <switch/applets/pctlauth.h>
+#include <switch/applets/psel.h>
+#include <cmath>
 #include <cstdlib>
+#include <malloc.h>
+#include <reent.h>
 #include <switchu/smi_protocol.hpp>
 #include <switchu/smi_helpers.hpp>
 #include <switchu/control_cache.hpp>
@@ -11,7 +16,6 @@
 #include <switchu/sd_commit.hpp>
 #include <switchu/pctl_honor.hpp>
 #include <switchu/hekate_rtc.hpp>
-#include <switch/applets/pctlauth.h>
 #include "app_manager.hpp"
 #include "ecs.hpp"
 #include "library_applet_runner.hpp"
@@ -52,7 +56,10 @@ extern "C" {
     u32 __nx_applet_type = AppletType_SystemApplet;
     u32 __nx_fs_num_sessions = 3;
 
-    size_t __nx_heap_size = 0x800000;
+    // 10 MiB newlib heap (exact multiple of 2 MiB): ecs.cpp carves 5 MiB for
+    // Stratosphere's allocator (replacing the old 2 MiB static BSS) and leaves
+    // 5 MiB for newlib stdio/curl/presence/controlData buffers.
+    size_t __nx_heap_size = 0xA00000;
     TimeServiceType __nx_time_service_type = TimeServiceType_System;
 }
 
@@ -203,7 +210,8 @@ extern "C" void __appInit(void) {
     // SwitchU is disabled the Manager NRO itself promotes on next launch.)
     {
         // Keep promote logic inlined for the daemon binary (manager sources are
-        // not linked here). Mirror projects/manager/src/ManagerNroPromote.cpp.
+        // not linked here). Swap via .old with rollback on failure so a failed
+        // rename/copy/commit never deletes ChrysalisManager.nro.
         namespace fs = std::filesystem;
         const fs::path live =
             "sdmc:/switch/ChrysalisManager/ChrysalisManager.nro";
@@ -212,35 +220,76 @@ extern "C" void __appInit(void) {
         std::error_code promoteEc;
         if (fs::is_regular_file(pending, promoteEc)) {
             const fs::path backup = live.string() + ".old";
-            fs::remove(backup, promoteEc);
             promoteEc.clear();
-            fs::rename(live, backup, promoteEc);
-            promoteEc.clear();
-            fs::rename(pending, live, promoteEc);
-            if (promoteEc) {
-                switchu::FileLog::log(
-                    "[daemon] Manager NRO promote rename FAIL ec=%d — trying copy",
-                    promoteEc.value());
+            const bool hadLive = fs::is_regular_file(live, promoteEc);
+            bool movedOld = false;
+            bool abortPromote = false;
+            if (hadLive) {
                 promoteEc.clear();
-                if (copyFileBuffered(pending.c_str(), live.c_str()))
-                    fs::remove(pending, promoteEc);
-            } else {
                 fs::remove(backup, promoteEc);
+                promoteEc.clear();
+                fs::rename(live, backup, promoteEc);
+                if (promoteEc) {
+                    switchu::FileLog::log(
+                        "[daemon] Manager NRO promote backup rename FAIL ec=%d — aborting",
+                        promoteEc.value());
+                    abortPromote = true;
+                } else {
+                    movedOld = true;
+                }
             }
-            // Ask Manager to tell the user to relaunch once so its version
-            // string matches the promoted binary (running image is still old
-            // until the next hbmenu open).
-            promoteEc.clear();
-            fs::create_directories("sdmc:/config/ChrysalisNX", promoteEc);
-            {
-                std::ofstream flag("sdmc:/config/ChrysalisNX/manager-relaunch-needed",
-                                   std::ios::trunc);
-                if (flag)
-                    flag << "1\n";
+            bool promoted = false;
+            if (!abortPromote) {
+                promoteEc.clear();
+                fs::rename(pending, live, promoteEc);
+                if (!promoteEc) {
+                    promoted = true;
+                } else {
+                    switchu::FileLog::log(
+                        "[daemon] Manager NRO promote rename FAIL ec=%d — trying copy",
+                        promoteEc.value());
+                    promoteEc.clear();
+                    fs::remove(live, promoteEc);
+                    if (copyFileBuffered(pending.c_str(), live.c_str())) {
+                        promoteEc.clear();
+                        fs::remove(pending, promoteEc);
+                        promoted = true;
+                    } else {
+                        promoteEc.clear();
+                        fs::remove(live, promoteEc);
+                    }
+                }
             }
-            fsdevCommitDevice("sdmc");
-            switchu::FileLog::log("[daemon] Manager NRO promote done live=%s",
-                                  live.string().c_str());
+            if (promoted && !switchu::commitSdCard("manager-promote")) {
+                switchu::FileLog::log("[daemon] Manager NRO promote SD commit FAIL — rolling back");
+                promoted = false;
+                promoteEc.clear();
+                fs::remove(live, promoteEc);
+            }
+            if (promoted) {
+                if (movedOld) {
+                    promoteEc.clear();
+                    fs::remove(backup, promoteEc);
+                }
+                promoteEc.clear();
+                fs::create_directories("sdmc:/config/ChrysalisNX", promoteEc);
+                {
+                    std::ofstream flag("sdmc:/config/ChrysalisNX/manager-relaunch-needed",
+                                       std::ios::trunc);
+                    if (flag)
+                        flag << "1\n";
+                }
+                switchu::commitSdCard("manager-promote-done");
+                switchu::FileLog::log("[daemon] Manager NRO promote done live=%s",
+                                      live.string().c_str());
+            } else if (movedOld) {
+                std::error_code restoreEc;
+                fs::rename(backup, live, restoreEc);
+                switchu::commitSdCard("manager-promote-rollback");
+                switchu::FileLog::log(
+                    "[daemon] Manager NRO promote FAILED — restored .old (ec=%d)",
+                    restoreEc.value());
+            }
         }
     }
     switchu::FileLog::log("[daemon] services time=%d setsys=%d set=%d ns=%d ldr=%d account=%d nssu=%d avm=%d psm=%d lbl=%d hid=%d",
@@ -259,7 +308,10 @@ extern "C" void __appInit(void) {
     svcOutputDebugString("[Chrysalis-daemon] __appInit done", 33);
 }
 
+static void closeMenuAloneApmSession(const char* reason);
+
 extern "C" void __appExit(void) {
+    closeMenuAloneApmSession("app-exit");
     switchu::FileLog::log("[daemon] __appExit");
     switchu::FileLog::close();
 
@@ -288,23 +340,21 @@ extern "C" void __appExit(void) {
 
 static std::atomic<bool> g_running{true};
 static std::atomic<bool> g_powerSequenceStarted{false};
+static std::atomic<bool> g_sdCardRemoved{false};
+static bool g_sdCardEjectedNotified = false;
 static UEvent g_mainWakeEvent{};
 static UEvent g_controlCacheWakeEvent{};
 
-// Defined with the other workers further below.
-static Result startTerminateWorker(uint64_t titleId);
-static bool finishTerminateWorker();
 static bool pushNotification(smi::MenuMessage msg,
                              uint64_t app_id = 0,
                              uint32_t payload = 0);
-static std::atomic<bool> g_terminateWorkerBusy{false};
-static std::atomic<bool> g_terminateWorkerDone{false};
 // Close Software while the menu library applet is still live freezes AM on
 // RequestExit — confirmed for homebrew forwarders (#161) and retail titles.
 // Exit the menu first, terminate once the holder is gone, then AppletReturn
 // (same order as replace-before-launch).
 static bool g_pendingTerminateAfterMenuExit = false;
 static uint64_t g_pendingTerminateAfterMenuExitTitle = 0;
+static uint64_t g_pendingTerminateAfterMenuExitRequestId = 0;
 // Active donor title ID overridden with nx-hbloader for Full-RAM hbmenu.
 static uint64_t g_fullRamHomebrewDonorId = 0;
 
@@ -328,14 +378,7 @@ static Event g_generalChannelEvent{};
 static bool g_generalChannelEventReady = false;
 static std::atomic<bool> g_eventRefreshPending{false};
 static std::atomic<bool> g_eventGcMountFailure{false};
-static std::atomic<bool> g_batteryRefreshPending{true};
-// Extra forced pushes after MenuReady so a notify that races the menu's first
-// AppletStorage drain still lands (undock/redock was the only recovery before).
-static int g_batteryReadyPushesLeft = 0;
-// PSM events fire on plug/unplug, not every 1% drain. A slow heartbeat while
-// HOME is up keeps the pill in sync without a per-frame query.
-static uint64_t g_lastBatteryPollTick = 0;
-static constexpr uint64_t kBatteryHeartbeatNs = 30ULL * 1'000'000'000ULL;
+static std::atomic<bool> g_psmVoltageCheckPending{false};
 static std::atomic<Result> g_eventGcMountRc{0};
 // Main-thread only: set on a GameCardMountFailure event, cleared once a forced
 // catalog re-check has been queued (or after kGcMountRetryGiveUpNs).
@@ -343,33 +386,36 @@ static uint64_t g_gcMountRetryStartTick = 0;
 static constexpr uint64_t kGcMountRetryDelayNs = 3'000'000'000ULL;
 static constexpr uint64_t kGcMountRetryGiveUpNs = 20'000'000'000ULL;
 static bool g_initialEventSkipped = false;
-static int  g_eventPollCountdown  = 0;
+static uint64_t g_nextViewPollTick = 0;
 static int  g_eventPollsRemaining = 0;
 // Polling application views touches enough NS state to stutter the menu. Keep
 // the settling window, but spread a small number of probes over twelve seconds
 // instead of hammering it fifty times in ten seconds.
-static constexpr int kViewPollIntervalTicks = 200;
+static constexpr uint64_t kViewPollInitialDelayNs = 50'000'000ULL;
+static constexpr uint64_t kViewPollIntervalNs = 2'000'000'000ULL;
 static constexpr int kViewPollAttempts = 6;
-static int  g_menuRelaunchCooldown = 0;
+static uint64_t g_menuRelaunchCooldownUntilTick = 0;
 static int  g_menuFastExitCount = 0;
 // MenuReady for the current Album holder session. Used to detect BadGfxInit /
 // early aborts that exit before the menu can talk to the daemon.
 static bool g_menuReadyThisSession = false;
-static bool g_webClockSyncedThisBoot = false;
+static std::atomic<bool> g_webClockSyncedThisBoot{false};
 static int  g_menuGfxRelaunchTries = 0;
-static int  g_menuGfxRelaunchDelay = 0;
+static uint64_t g_menuGfxRelaunchAtTick = 0;
 static bool g_menuGfxRelaunchPending = false;
-// After a gfx relaunch, Album can stay "active" without MenuReady (black zombie).
-// Watchdog tears it down so we do not forward HOME forever into a dead holder.
+// After a boot or gfx relaunch, Album can stay "active" without MenuReady (black zombie).
+// Monotonic wall-clock watchdog tears it down so we do not forward HOME forever into a dead holder.
 static bool g_menuGfxAwaitingReady = false;
-static int  g_menuGfxReadyWatchdog = 0;
+static uint64_t g_menuGfxReadyDeadlineTick = 0;
 // Soft auto-retry is only for early exits WITHOUT a sticky gfx_fail marker.
 // A probe fail (viInitialize 0xF601) means vi is already wounded - auto-relaunch
 // was seen to hang then cascade into vi/omm. Hung MenuReady watchdog also never
 // schedules another open.
 static constexpr int kMenuGfxRelaunchMaxTries = 1;
-static constexpr int kMenuGfxRelaunchDelayTicksTry1 = 300; // ~3000ms before sole retry
-static constexpr int kMenuGfxReadyWatchdogTicks = 350; // ~3.5s awaiting MenuReady
+static constexpr uint64_t kMenuGfxRelaunchDelayNsTry1 = 3'000'000'000ULL; // 3s before sole retry
+static constexpr uint64_t kBootReadyWatchdogNs = 15'000'000'000ULL;       // 15s cold StartupBoot deadline
+static constexpr uint64_t kGfxRelaunchReadyWatchdogNs = 12'000'000'000ULL; // 12s gfx relaunch deadline
+static constexpr uint64_t kMenuRelaunchCooldownNs = 5'000'000'000ULL;      // 5s cooldown
 static constexpr uint64_t kMenuGfxWatchdogTerminateNs = 2'000'000'000ULL;
 // Early-exit window for soft retry when last_gfx_fail.txt is missing.
 static constexpr uint64_t kMenuEarlyExitNs = 10'000'000'000ULL;
@@ -476,7 +522,7 @@ static bool g_bootLockScreenSeen = false;
 // ~650ms (logged push=673ms, first frame 2.0s vs 1.3s). Keep rebuilds off
 // until the menu has had its SetLockScreen answered, capped at 3s.
 static uint64_t g_menuReadyTick = 0;
-static uint64_t g_menuLockScreenTick = 0;
+static bool g_menuLockScreenSeenThisSession = false;
 static constexpr uint64_t kMenuInitSettleMaxNs = 3'000'000'000ULL;
 static uint64_t g_bootCatalogScheduledTick = 0;
 static constexpr uint64_t kBootRebuildMaxWaitNs = 15'000'000'000ULL;
@@ -518,8 +564,13 @@ static constexpr uint64_t kHomeMenuRetryNs = 2'000'000'000ULL;
 static smi::MenuStartMode g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
 // Non-zero when mode is LockScreen (menu startLocked belt).
 static uint8_t g_pendingHomeMenuLockWake = 0;
-static uint8_t g_lastBatteryPercent = 0xFF;
-static PsmChargerType g_lastChargerType = (PsmChargerType)0xFF;
+// True when a running app owned foreground at HOME-arm time: ignore cached
+// g_systemHasForeground (which can be stale from menu teardown) and always
+// issue appletRequestToGetForeground() + wait for a fresh ChangeIntoForeground.
+static bool g_pendingHomeNeedFreshFg = false;
+// Published from the main thread for background workers (e.g. controlCacheThreadFunc)
+// so background threads never read non-atomic main-thread state.
+static std::atomic<bool> g_deferBackgroundWork{false};
 
 static void clearPendingHomeMenuLaunch() {
     g_pendingHomeMenuLaunch = false;
@@ -528,6 +579,7 @@ static void clearPendingHomeMenuLaunch() {
     g_pendingHomeMenuRetryAt = 0;
     g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
     g_pendingHomeMenuLockWake = 0;
+    g_pendingHomeNeedFreshFg = false;
 }
 
 static bool shouldDeferViewPolling() {
@@ -544,20 +596,24 @@ static bool shouldDeferViewPolling() {
            !g_foregroundAppletActive;
 }
 
+static void updateDeferBackgroundWork() {
+    const bool defer = shouldDeferViewPolling();
+    const bool prev = g_deferBackgroundWork.exchange(defer, std::memory_order_acq_rel);
+    if (prev && !defer) {
+        ueventSignal(&g_controlCacheWakeEvent);
+    }
+}
+
 // Catalog rebuild is ~1–2s of SD meta reads. Never overlap it with menu init:
 // the 2s post-launch hold expires before MenuReady, which was starving first
 // frame after #1 deferred the rebuild into the HOME return path.
 static bool shouldDeferCatalogRebuild() {
     if (shouldDeferViewPolling())
         return true;
-    // Close Software / HOME soft-land: never overlap a catalog rebuild with an
-    // active TerminateApplication worker.
-    if (g_terminateWorkerBusy.load(std::memory_order_acquire))
-        return true;
     if (daemon::menu_la::isActive() && !g_menuReadyThisSession)
         return true;
     if (daemon::menu_la::isActive() && g_menuReadyThisSession &&
-        g_menuLockScreenTick < g_menuReadyTick &&
+        !g_menuLockScreenSeenThisSession &&
         armTicksToNs(armGetSystemTick() - g_menuReadyTick) < kMenuInitSettleMaxNs)
         return true;
     return false;
@@ -683,15 +739,23 @@ struct CachedControlMeta {
 static std::mutex g_controlMetaCacheMutex;
 static std::unordered_map<uint64_t, CachedControlMeta> g_controlMetaCache;
 
+static bool lookupControlMetaCachedOnly(uint64_t titleId, CachedControlMeta& out) {
+    std::lock_guard<std::mutex> lock(g_controlMetaCacheMutex);
+    const auto it = g_controlMetaCache.find(titleId);
+    if (it == g_controlMetaCache.end())
+        return false;
+    out = it->second;
+    return true;
+}
+
 static CachedControlMeta lookupControlMeta(uint64_t titleId) {
-    {
-        std::lock_guard<std::mutex> lock(g_controlMetaCacheMutex);
-        const auto it = g_controlMetaCache.find(titleId);
-        if (it != g_controlMetaCache.end())
-            return it->second;
-    }
+    CachedControlMeta cached;
+    if (lookupControlMetaCachedOnly(titleId, cached))
+        return cached;
 
     CachedControlMeta out;
+    if (g_sdCardRemoved.load(std::memory_order_acquire))
+        return out;
     switchu::control_cache::Meta meta{};
     if (!switchu::control_cache::readMeta(titleId, meta))
         return out;
@@ -719,7 +783,10 @@ static void enqueueControlCacheRecords(const std::vector<switchu::ns::ExtApplica
     bool queued = false;
     std::lock_guard<std::mutex> lock(g_controlCacheQueueMutex);
     for (const auto& record : records) {
-        if (record.id == 0 || lookupControlMeta(record.id).present)
+        if (record.id == 0)
+            continue;
+        CachedControlMeta cached;
+        if (lookupControlMetaCachedOnly(record.id, cached) && cached.present)
             continue;
         if (std::find(g_controlCacheQueue.begin(), g_controlCacheQueue.end(), record.id) ==
             g_controlCacheQueue.end()) {
@@ -729,6 +796,11 @@ static void enqueueControlCacheRecords(const std::vector<switchu::ns::ExtApplica
     }
     if (queued)
         ueventSignal(&g_controlCacheWakeEvent);
+}
+
+static bool hasPendingControlCacheTitles() {
+    std::lock_guard<std::mutex> lock(g_controlCacheQueueMutex);
+    return !g_controlCacheQueue.empty();
 }
 
 static bool popControlCacheTitle(uint64_t& outTitleId) {
@@ -771,6 +843,8 @@ static std::string serializeAppCatalog() {
 static bool writeAppCatalogFile(bool* outSkipped = nullptr) {
     if (outSkipped)
         *outSkipped = false;
+    if (g_sdCardRemoved.load(std::memory_order_acquire))
+        return false;
 
     std::error_code fsEc;
     const std::string bytes = serializeAppCatalog();
@@ -804,12 +878,13 @@ static bool writeAppCatalogFile(bool* outSkipped = nullptr) {
     }
 
     // FAT does not guarantee replace-existing rename semantics. Keep the last
-    // complete catalog until the new file is in place so a power loss never
-    // leaves the menu with only a truncated/absent catalog.
+    // complete catalog in applist.bak until the new applist.bin is renamed AND
+    // committed to the SD card so a power loss never leaves a corrupt catalog.
     fsEc.clear();
     std::filesystem::remove(kAppCatalogBackupPath, fsEc);
     fsEc.clear();
-    if (std::filesystem::exists(kAppCatalogPath, fsEc)) {
+    const bool hadMain = std::filesystem::exists(kAppCatalogPath, fsEc);
+    if (hadMain) {
         fsEc.clear();
         std::filesystem::rename(kAppCatalogPath, kAppCatalogBackupPath, fsEc);
         if (fsEc) {
@@ -823,7 +898,7 @@ static bool writeAppCatalogFile(bool* outSkipped = nullptr) {
     std::filesystem::rename(kAppCatalogTmpPath, kAppCatalogPath, fsEc);
     if (fsEc) {
         std::error_code restoreEc;
-        if (std::filesystem::exists(kAppCatalogBackupPath, restoreEc)) {
+        if (hadMain && std::filesystem::exists(kAppCatalogBackupPath, restoreEc)) {
             restoreEc.clear();
             std::filesystem::rename(kAppCatalogBackupPath, kAppCatalogPath, restoreEc);
         }
@@ -831,6 +906,19 @@ static bool writeAppCatalogFile(bool* outSkipped = nullptr) {
         std::filesystem::remove(kAppCatalogTmpPath, fsEc);
         switchu::FileLog::log("[catalog] commit rename FAIL restore=%d",
                               restoreEc ? 0 : 1);
+        return false;
+    }
+
+    if (!switchu::commitSdCard("applist-write")) {
+        std::error_code restoreEc;
+        if (hadMain && std::filesystem::exists(kAppCatalogBackupPath, restoreEc)) {
+            restoreEc.clear();
+            std::filesystem::remove(kAppCatalogPath, restoreEc);
+            restoreEc.clear();
+            std::filesystem::rename(kAppCatalogBackupPath, kAppCatalogPath, restoreEc);
+            switchu::commitSdCard("applist-rollback");
+        }
+        switchu::FileLog::log("[catalog] commitSdCard FAIL");
         return false;
     }
 
@@ -850,14 +938,18 @@ static bool writeAppCatalogFile(bool* outSkipped = nullptr) {
 static std::mutex g_seededViewFlagsMutex;
 static std::unordered_map<uint64_t, uint32_t> g_seededViewFlags;
 
-static bool seedCatalogFromDisk() {
-    std::ifstream f(kAppCatalogPath, std::ios::binary | std::ios::ate);
+// Safely capped well below Stratosphere's allocator capacity (5 MiB) so a
+// corrupt or huge applist.bin can never trigger OOM on startup.
+static constexpr std::streamoff kMaxCatalogSeedFileBytes = 1024 * 1024;
+
+static bool seedCatalogFromFile(const char* path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open())
         return false;
     const std::streamoff size = f.tellg();
     // Header is a u32 count; entries are >= sizeof(AppEntryHeader) each.
     if (size < static_cast<std::streamoff>(sizeof(uint32_t)) ||
-        size > 8 * 1024 * 1024)
+        size > kMaxCatalogSeedFileBytes)
         return false;
     f.seekg(0, std::ios::beg);
     std::string bytes(static_cast<size_t>(size), '\0');
@@ -866,6 +958,7 @@ static bool seedCatalogFromDisk() {
     uint32_t count = 0;
     std::memcpy(&count, bytes.data(), sizeof(count));
     if (count == 0 ||
+        count > static_cast<uint32_t>(kMaxTrackedApplicationRecords) ||
         bytes.size() < sizeof(count) + static_cast<size_t>(count) * sizeof(smi::AppEntryHeader))
         return false;
     // Also seed the in-RAM meta cache from the same file so the deferred
@@ -882,12 +975,13 @@ static bool seedCatalogFromDisk() {
     for (uint32_t i = 0; i < count; ++i) {
         smi::AppEntryHeader eh{};
         if (pos + sizeof(eh) > bytes.size())
-            break;
+            return false; // Reject truncated file
         std::memcpy(&eh, bytes.data() + pos, sizeof(eh));
         pos += sizeof(eh);
+        if (eh.name_len > bytes.size() - pos ||
+            eh.icon_data_len > bytes.size() - pos - eh.name_len)
+            return false; // Reject truncated entry / overflow
         const size_t payload = static_cast<size_t>(eh.name_len) + eh.icon_data_len;
-        if (pos + payload > bytes.size())
-            break;
         if (eh.title_id != 0)
             seededViews[eh.title_id] = eh.view_flags;
         if (eh.title_id != 0 && eh.startup_user_known != 0) {
@@ -906,13 +1000,16 @@ static bool seedCatalogFromDisk() {
         }
         pos += payload;
     }
+    if (pos != bytes.size())
+        return false; // Reject trailing mismatch
+
     if (!seeds.empty() && switchu::control_cache::hasMeta(seeds.front().tid) &&
         switchu::control_cache::hasMeta(seeds.back().tid)) {
         std::lock_guard<std::mutex> lock(g_controlMetaCacheMutex);
         for (auto& s : seeds)
             g_controlMetaCache[s.tid] = std::move(s.meta);
-        switchu::FileLog::log("[catalog] seeded %u meta entries from applist.bin",
-                              static_cast<unsigned>(seeds.size()));
+        switchu::FileLog::log("[catalog] seeded %u meta entries from %s",
+                              static_cast<unsigned>(seeds.size()), path);
     }
 
     {
@@ -923,6 +1020,66 @@ static bool seedCatalogFromDisk() {
     g_lastCatalogBytes = std::move(bytes);
     g_lastCatalogBytesValid = true;
     return true;
+}
+
+static bool seedCatalogFromDisk() {
+    if (seedCatalogFromFile(kAppCatalogPath))
+        return true;
+    // Recover from applist.bak if power was lost mid-rename or applist.bin was truncated.
+    if (seedCatalogFromFile(kAppCatalogBackupPath)) {
+        std::error_code ec;
+        std::filesystem::remove(kAppCatalogPath, ec);
+        ec.clear();
+        std::filesystem::rename(kAppCatalogBackupPath, kAppCatalogPath, ec);
+        if (!ec) {
+            switchu::commitSdCard("applist-bak-recover");
+            switchu::FileLog::log("[catalog] recovered applist.bin from applist.bak");
+        } else {
+            switchu::FileLog::log("[catalog] seeded from applist.bak (promote ec=%d)", ec.value());
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool rewriteAppCatalogFromLastSnapshot() {
+    if (g_sdCardRemoved.load(std::memory_order_acquire))
+        return false;
+    if (!g_lastRecordSnapshotValid || g_lastRecordCount <= 0)
+        return false;
+
+    const s32 count = std::min<s32>(g_lastRecordCount, kMaxTrackedApplicationRecords);
+    g_appCatalog.clear();
+    g_appCatalog.reserve(static_cast<size_t>(count));
+    for (s32 i = 0; i < count; ++i) {
+        const uint64_t tid = g_lastRecordTids[i];
+        DaemonAppCatalogEntry ent;
+        ent.titleId = tid;
+        ent.viewFlags = g_lastViewFlags[i];
+        char fallbackName[17] = {};
+        std::snprintf(fallbackName, sizeof(fallbackName), "%016lX",
+                      static_cast<unsigned long>(tid));
+        ent.name = fallbackName;
+
+        CachedControlMeta meta;
+        if (lookupControlMetaCachedOnly(tid, meta) && meta.present) {
+            if (!meta.name.empty())
+                ent.name = meta.name;
+            ent.startupUserAccount = meta.startupUserAccount;
+            ent.startupUserAccountOption = meta.startupUserAccountOption;
+            ent.startupUserKnown = true;
+        }
+        g_appCatalog.push_back(std::move(ent));
+    }
+
+    bool writeSkipped = false;
+    const bool ok = writeAppCatalogFile(&writeSkipped);
+    switchu::FileLog::log("[catalog] control-cache rewrite apps=%d ok=%d skipped=%d",
+                          static_cast<int>(g_appCatalog.size()),
+                          ok ? 1 : 0, writeSkipped ? 1 : 0);
+    g_appCatalog.clear();
+    g_appCatalog.shrink_to_fit();
+    return ok && !writeSkipped;
 }
 
 static void queryApplicationViewsBootSeeded(
@@ -1106,9 +1263,10 @@ struct CatalogRebuildCtx {
 // Shared catalog bookkeeping that must stay on the main thread (touches
 // g_lastRecordTids / control-cache invalidation used by finishCatalogRebuild).
 static void applyCatalogRebuildBookkeeping(CatalogRebuildCtx& ctx) {
+    const uint64_t bookStart = armGetSystemTick();
     purgeRemovedControlCache(ctx.records);
     enqueueControlCacheRecords(ctx.records);
-    ctx.metaLoadDoneMs = elapsedMsSince(ctx.startedAt);
+    ctx.metaLoadDoneMs = elapsedMsSince(bookStart);
 }
 
 static bool beginCatalogRebuild(const char* reason, CatalogRebuildCtx& ctx) {
@@ -1126,7 +1284,8 @@ static bool beginCatalogRebuild(const char* reason, CatalogRebuildCtx& ctx) {
     return true;
 }
 
-static bool finishCatalogRebuild(CatalogRebuildCtx& ctx, bool* outChanged) {
+static bool finishCatalogRebuild(CatalogRebuildCtx& ctx, bool* outChanged,
+                                 bool allowDiskMetaLookup = false) {
     const char* reason = ctx.reason;
     const uint64_t rebuildStartedAt = ctx.startedAt;
     const unsigned long recordsDoneMs = ctx.recordsDoneMs;
@@ -1139,8 +1298,9 @@ static bool finishCatalogRebuild(CatalogRebuildCtx& ctx, bool* outChanged) {
     g_appCatalog.reserve(count);
 
     // Resolve display name and startup-user policy here, on the daemon, so the
-    // menu can build its grid straight from applist.bin. Otherwise every menu
-    // cold start reopens one .meta file per installed title.
+    // menu can build its grid straight from applist.bin. In the async path
+    // catalogViewsThreadFunc already pre-warmed g_controlMetaCache off the main
+    // thread, so main thread stays RAM-only and never blocks on SD .meta opens.
     for (s32 i = 0; i < count; ++i) {
         const uint64_t tid = records[i].id;
         DaemonAppCatalogEntry ent;
@@ -1151,8 +1311,11 @@ static bool finishCatalogRebuild(CatalogRebuildCtx& ctx, bool* outChanged) {
                       static_cast<unsigned long>(tid));
         ent.name = fallbackName;
 
-        const CachedControlMeta meta = lookupControlMeta(tid);
-        if (meta.present) {
+        CachedControlMeta meta;
+        const bool haveMeta = allowDiskMetaLookup
+            ? ((meta = lookupControlMeta(tid)), meta.present)
+            : (lookupControlMetaCachedOnly(tid, meta) && meta.present);
+        if (haveMeta) {
             if (!meta.name.empty())
                 ent.name = meta.name;
             ent.startupUserAccount = meta.startupUserAccount;
@@ -1244,7 +1407,7 @@ static bool rebuildAppCatalog(const char* reason, bool* outChanged = nullptr) {
     else
         queryApplicationViews(ctx.records, ctx.views, "catalog");
     ctx.viewsDoneMs = elapsedMsSince(ctx.startedAt);
-    return finishCatalogRebuild(ctx, outChanged);
+    return finishCatalogRebuild(ctx, outChanged, /*allowDiskMetaLookup=*/true);
 }
 
 static CatalogRebuildCtx g_asyncCatalog;
@@ -1294,12 +1457,13 @@ static void cancelViewPolling(const char* reason) {
                               hadPendingEvent ? 1 : 0,
                               g_eventPollsRemaining);
     }
-    g_eventPollCountdown = 0;
+    g_nextViewPollTick = 0;
     g_eventPollsRemaining = 0;
 }
 
 static std::atomic<uint8_t> g_nextStatusLockWake{0};
 static std::atomic<bool> g_parentalLockActive{false};
+static bool g_pctlPlayTimerEnabled = false;
 static uint64_t g_lastParentalPollTick = 0;
 static constexpr uint64_t kParentalPollNs = 2'000'000'000ULL;
 
@@ -1309,7 +1473,7 @@ static smi::SystemStatus buildSystemStatus() {
     smi::SystemStatus st{};
     st.suspended_app_id = daemon::app::suspendedTitleId();
     st.app_running = daemon::app::isRunning();
-    st.web_clock_synced = g_webClockSyncedThisBoot ? 1 : 0;
+    st.web_clock_synced = g_webClockSyncedThisBoot.load(std::memory_order_acquire) ? 1 : 0;
     st.lock_wake = g_nextStatusLockWake.exchange(0);
     st.parental_lock = g_parentalLockActive.load() ? 1 : 0;
     st.suspended_is_homebrew = (st.app_running && g_fullRamHomebrewDonorId != 0 &&
@@ -1379,19 +1543,43 @@ static u32 performanceModeForOperationMode() {
     return (appletGetOperationMode() == AppletOperationMode_Console) ? 1u : 0u;
 }
 
-static Result setApmPerformanceConfigurations(u32 handheld, u32 docked) {
-    Service apm{};
-    Result rc = smGetService(&apm, "apm");
-    if (R_FAILED(rc))
-        return rc;
+static Service g_menuAloneApm{};
+static Service g_menuAloneApmSession{};
+static bool g_menuAloneApmActive = false;
 
-    Service session{};
-    rc = serviceDispatch(&apm, 0,
-                         .out_num_objects = 1,
-                         .out_objects = &session);
-    if (R_FAILED(rc)) {
-        serviceClose(&apm);
-        return rc;
+static void closeMenuAloneApmSession(const char* reason) {
+    g_pendingMenuAlonePerfBump.store(false, std::memory_order_release);
+    g_menuAlonePerfBumpNotBefore = 0;
+    if (!g_menuAloneApmActive)
+        return;
+    serviceClose(&g_menuAloneApmSession);
+    serviceClose(&g_menuAloneApm);
+    g_menuAloneApmSession = {};
+    g_menuAloneApm = {};
+    g_menuAloneApmActive = false;
+    switchu::FileLog::log("[perf-config] closed menu-alone apm session (%s)",
+                          reason ? reason : "-");
+}
+
+// Keep the apm ISession open while standalone HOME is alone: closing it
+// immediately caused Horizon's apm sysmodule to drop the requested profile and
+// revert HOME to 0x00020003 (307 MHz GPU). Closed on app launch, sleep, or
+// shutdown so games and power transitions never share a pinned apm session.
+static Result setApmPerformanceConfigurations(u32 handheld, u32 docked) {
+    if (!g_menuAloneApmActive) {
+        Result rc = smGetService(&g_menuAloneApm, "apm");
+        if (R_FAILED(rc))
+            return rc;
+
+        rc = serviceDispatch(&g_menuAloneApm, 0,
+                             .out_num_objects = 1,
+                             .out_objects = &g_menuAloneApmSession);
+        if (R_FAILED(rc)) {
+            serviceClose(&g_menuAloneApm);
+            g_menuAloneApm = {};
+            return rc;
+        }
+        g_menuAloneApmActive = true;
     }
 
     struct {
@@ -1400,14 +1588,15 @@ static Result setApmPerformanceConfigurations(u32 handheld, u32 docked) {
     } in{};
     in.mode = static_cast<u32>(ApmPerformanceMode_Normal);
     in.conf = handheld;
-    const Result rcH = serviceDispatchIn(&session, 0, in);
+    const Result rcH = serviceDispatchIn(&g_menuAloneApmSession, 0, in);
     in.mode = static_cast<u32>(ApmPerformanceMode_Boost);
     in.conf = docked;
-    const Result rcD = serviceDispatchIn(&session, 0, in);
-
-    serviceClose(&session);
-    serviceClose(&apm);
-    return R_FAILED(rcH) ? rcH : rcD;
+    const Result rcD = serviceDispatchIn(&g_menuAloneApmSession, 0, in);
+    const Result rc = R_FAILED(rcH) ? rcH : rcD;
+    if (R_FAILED(rc)) {
+        closeMenuAloneApmSession("apply-fail");
+    }
+    return rc;
 }
 
 /// Re-assert Handheld(0) / Docked(1) from OperationMode without clearing CPU
@@ -1460,8 +1649,7 @@ static void restoreNormalPerformance(const char* source) {
         g_menuAlonePerfBumpNotBefore =
             armGetSystemTick() + armNsToTicks(kMenuAlonePerfBumpDelayNs);
     } else {
-        g_pendingMenuAlonePerfBump.store(false, std::memory_order_release);
-        g_menuAlonePerfBumpNotBefore = 0;
+        closeMenuAloneApmSession("app-running");
     }
 
     u32 after = 0;
@@ -1484,8 +1672,12 @@ static void applyPendingMenuAlonePerformanceBump() {
         return;
     if (!g_pendingMenuAlonePerfBump.exchange(false, std::memory_order_acq_rel))
         return;
-    if (daemon::app::isRunning() || hosversionBefore(7, 0, 0))
+    g_menuAlonePerfBumpNotBefore = 0;
+    if (daemon::app::isRunning() || g_sleepInProgress.load() || g_powerSequenceStarted.load()
+        || hosversionBefore(7, 0, 0)) {
+        closeMenuAloneApmSession("bump-skipped");
         return;
+    }
 
     const Result bumpRc = setApmPerformanceConfigurations(
         kMenuAloneHandheldPerfConfig, kMenuAloneDockedPerfConfig);
@@ -1502,8 +1694,8 @@ static void applyPendingMenuAlonePerformanceBump() {
     }
 
     switchu::FileLog::log(
-        "[perf-config] menu-alone bump=0x%X req=0x%X after=0x%08X(rc=0x%X)",
-        bumpRc, reqRc, after, afterRc);
+        "[perf-config] menu-alone bump=0x%X req=0x%X after=0x%08X(rc=0x%X) sessionHeld=%d",
+        bumpRc, reqRc, after, afterRc, g_menuAloneApmActive ? 1 : 0);
 }
 
 static Result openTimeAdminService(ScopedService& out) {
@@ -1615,14 +1807,17 @@ static bool clockMatchesPosix(u64 targetTimestamp) {
 
 static std::atomic<u64> g_clockApplyPosix{0};
 static std::atomic<bool> g_clockWorkerRunning{false};
+static UEvent g_clockWakeEvent{};
 static Thread g_clockThread{};
 static bool g_clockWorkerStarted = false;
 
 static void requestClockApply(u64 posixUtc) {
     if (posixUtc == 0)
         return;
-    g_clockApplyPosix.store(posixUtc, std::memory_order_relaxed);
-    if (!g_clockWorkerStarted)
+    g_clockApplyPosix.store(posixUtc, std::memory_order_release);
+    if (g_clockWorkerStarted)
+        ueventSignal(&g_clockWakeEvent);
+    else
         setClockFromPosix(posixUtc);
 }
 
@@ -1630,11 +1825,11 @@ static void clockWorkerThreadFunc(void* arg) {
     (void)arg;
     switchu::FileLog::log("[settings-time] clock worker alive");
     int backoffMs = 50;
-    while (g_clockWorkerRunning.load(std::memory_order_relaxed)) {
-        const u64 target = g_clockApplyPosix.load(std::memory_order_relaxed);
+    while (g_clockWorkerRunning.load(std::memory_order_acquire)) {
+        const u64 target = g_clockApplyPosix.load(std::memory_order_acquire);
         if (target == 0) {
-            svcSleepThread(50'000'000ULL);
             backoffMs = 50;
+            waitSingle(waiterForUEvent(&g_clockWakeEvent), UINT64_MAX);
             continue;
         }
 
@@ -1642,8 +1837,8 @@ static void clockWorkerThreadFunc(void* arg) {
         if (R_SUCCEEDED(rc) || clockMatchesPosix(target)) {
             u64 expected = target;
             g_clockApplyPosix.compare_exchange_strong(
-                expected, 0, std::memory_order_relaxed);
-            g_webClockSyncedThisBoot = true;
+                expected, 0, std::memory_order_acq_rel);
+            g_webClockSyncedThisBoot.store(true, std::memory_order_release);
             if (g_setsysReady)
                 setsysSetUserSystemClockAutomaticCorrectionEnabled(false);
             switchu::FileLog::log(
@@ -1656,7 +1851,8 @@ static void clockWorkerThreadFunc(void* arg) {
         switchu::FileLog::log(
             "[settings-time] clock apply retry posix=%llu rc=0x%X backoff=%dms",
             (unsigned long long)target, rc, backoffMs);
-        svcSleepThread(static_cast<u64>(backoffMs) * 1'000'000ULL);
+        waitSingle(waiterForUEvent(&g_clockWakeEvent),
+                   static_cast<u64>(backoffMs) * 1'000'000ULL);
         if (backoffMs < 2000)
             backoffMs *= 2;
     }
@@ -1664,17 +1860,20 @@ static void clockWorkerThreadFunc(void* arg) {
 }
 
 static Result startClockWorker() {
-    g_clockWorkerRunning.store(true);
+    if (g_clockWorkerStarted)
+        return 0;
+    ueventCreate(&g_clockWakeEvent, true);
+    g_clockWorkerRunning.store(true, std::memory_order_release);
     Result rc = threadCreate(&g_clockThread, clockWorkerThreadFunc, nullptr,
                              nullptr, 0x4000, 0x2C, -2);
     if (R_FAILED(rc)) {
-        g_clockWorkerRunning.store(false);
+        g_clockWorkerRunning.store(false, std::memory_order_release);
         switchu::FileLog::log("[settings-time] clock threadCreate FAIL: 0x%X", rc);
         return rc;
     }
     rc = threadStart(&g_clockThread);
     if (R_FAILED(rc)) {
-        g_clockWorkerRunning.store(false);
+        g_clockWorkerRunning.store(false, std::memory_order_release);
         threadClose(&g_clockThread);
         switchu::FileLog::log("[settings-time] clock threadStart FAIL: 0x%X", rc);
         return rc;
@@ -1687,7 +1886,8 @@ static Result startClockWorker() {
 static void stopClockWorker() {
     if (!g_clockWorkerStarted)
         return;
-    g_clockWorkerRunning.store(false);
+    g_clockWorkerRunning.store(false, std::memory_order_release);
+    ueventSignal(&g_clockWakeEvent);
     threadWaitForExit(&g_clockThread);
     threadClose(&g_clockThread);
     g_clockWorkerStarted = false;
@@ -1750,60 +1950,52 @@ static bool pushNotification(smi::MenuMessage msg,
     return false;
 }
 
-static bool queryBatteryStatus(uint8_t& percent, PsmChargerType& chargerType) {
-    if (!g_psmReady)
+static Result startControlCacheWorker();
+static void stopControlCacheWorker();
+static Result startEventManager();
+static void stopEventManager();
+static void stopCatalogViewsWorker();
+static void handleGeneralChannel();
+static void startPowerSequence(const char* source, smi::SystemMessage action);
+
+static bool checkCriticalBatteryShutdown(const char* source) {
+    if (!g_psmReady || g_powerSequenceStarted.load())
         return false;
-
-    u32 charge = 100;
-    Result chargeRc = psmGetBatteryChargePercentage(&charge);
-    if (R_FAILED(chargeRc)) {
-        switchu::FileLog::log("[battery] psmGetBatteryChargePercentage FAIL: 0x%X", chargeRc);
+    PsmBatteryVoltageState vs = PsmBatteryVoltageState_Normal;
+    const Result rc = psmGetBatteryVoltageState(&vs);
+    if (R_FAILED(rc))
         return false;
-    }
-
-    PsmChargerType ct = PsmChargerType_Unconnected;
-    Result chargerRc = psmGetChargerType(&ct);
-    if (R_FAILED(chargerRc)) {
-        switchu::FileLog::log("[battery] psmGetChargerType FAIL: 0x%X", chargerRc);
-        ct = PsmChargerType_Unconnected;
-    }
-
-    if (charge > 100)
-        charge = 100;
-    percent = static_cast<uint8_t>(charge);
-    chargerType = ct;
-    return true;
-}
-
-static bool pushBatteryStatusNotification(bool force) {
-    if (!daemon::menu_la::isActive())
-        return false;
-
-    uint8_t percent = 0;
-    PsmChargerType chargerType = PsmChargerType_Unconnected;
-    if (!queryBatteryStatus(percent, chargerType))
-        return false;
-
-    if (!force && percent == g_lastBatteryPercent && chargerType == g_lastChargerType) {
-        g_lastBatteryPollTick = armGetSystemTick();
+    if (vs == PsmBatteryVoltageState_NeedsShutdown) {
+        switchu::FileLog::logCommit(
+            "[power] critical battery voltage (NeedsShutdown) source=%s — shutting down cleanly",
+            source ? source : "psm");
+        startPowerSequence("low-battery-shutdown", smi::SystemMessage::Shutdown);
         return true;
     }
+    return false;
+}
 
-    const uint32_t payload = smi::makeBatteryPayload(percent, static_cast<uint32_t>(chargerType));
-    switchu::FileLog::log("[battery] notify percent=%u charger=%u force=%d",
-                          (unsigned)percent,
-                          (unsigned)chargerType,
-                          force ? 1 : 0);
-    // Only advance last-sent after InteractiveInData succeeds. Updating first
-    // left HOME stuck when a push failed: later heartbeats saw "unchanged" and
-    // skipped until the next percent tick (QS still looked fine — it polls PSM).
-    if (!pushNotification(smi::MenuMessage::BatteryStatusChanged, 0, payload))
-        return false;
+static void refreshPctlPlayTimerEnabled() {
+    bool enabled = false;
+    const Result rc = switchu::pctl_honor::isPlayTimerEnabled(&enabled);
+    if (R_SUCCEEDED(rc))
+        g_pctlPlayTimerEnabled = enabled;
+}
 
-    g_lastBatteryPercent = percent;
-    g_lastChargerType = chargerType;
-    g_lastBatteryPollTick = armGetSystemTick();
-    return true;
+static void maybeStartPlayTimer(const char* tag) {
+    refreshPctlPlayTimerEnabled();
+    if (!g_pctlPlayTimerEnabled)
+        return;
+    const Result startRc = switchu::pctl_honor::startPlayTimer();
+    switchu::FileLog::log("[%s] pctl StartPlayTimer rc=0x%X", tag ? tag : "pctl", startRc);
+}
+
+static void maybeStopPlayTimer(const char* tag) {
+    if (!g_pctlPlayTimerEnabled && !g_parentalLockActive.load())
+        return;
+    const Result stopRc = switchu::pctl_honor::stopPlayTimer();
+    if (R_FAILED(stopRc))
+        switchu::FileLog::log("[%s] pctl StopPlayTimer rc=0x%X (non-fatal)", tag ? tag : "pctl", stopRc);
 }
 
 static void logHomeState(const char* source, const char* stage) {
@@ -1821,6 +2013,7 @@ static void noteMenuLaunch(const char* source) {
     g_lastMenuLaunchTick = armGetSystemTick();
     g_lastMenuLaunchSuspended = daemon::app::suspendedTitleId();
     g_lastMenuLaunchSource = source ? source : "unknown";
+    g_menuLockScreenSeenThisSession = false;
 }
 
 static void clearLastGfxFailMarker() {
@@ -1864,9 +2057,7 @@ static bool takeForegroundFromRunningApp(const char* source) {
         return false;
 
     daemon::app::onHomeSuspend();
-    const Result stopRc = switchu::pctl_honor::stopPlayTimer();
-    if (R_FAILED(stopRc))
-        switchu::FileLog::log("[%s] pctl StopPlayTimer rc=0x%X (non-fatal)", source, stopRc);
+    maybeStopPlayTimer(source);
     return true;
 }
 
@@ -1890,11 +2081,18 @@ static void requestParentalLock(const char* source) {
     g_pendingHomeMenuRetryAt = 0;
     g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
     g_pendingHomeMenuLockWake = 1;
+    g_pendingHomeNeedFreshFg = true;
     armCatalogHold(kCatalogHoldAfterHomeNs);
 }
 
 static void honorPlayTimerTick() {
     if (g_powerSequenceStarted.load() || g_sleepInProgress.load())
+        return;
+    if (!g_pctlPlayTimerEnabled && !g_parentalLockActive.load())
+        return;
+
+    const bool gameHasFg = daemon::app::isRunning() && daemon::app::hasForeground();
+    if (!gameHasFg && !g_parentalLockActive.load())
         return;
 
     const uint64_t now = armGetSystemTick();
@@ -1903,29 +2101,27 @@ static void honorPlayTimerTick() {
         return;
     g_lastParentalPollTick = now;
 
-    bool temporary = false;
-    const Result tempRc = switchu::pctl_honor::isTemporaryUnlocked(&temporary);
-    if (R_SUCCEEDED(tempRc) && temporary) {
+    // Single short-lived pctl session (eliminates 3x pctlInitialize/Exit per tick).
+    const auto st = switchu::pctl_honor::queryPlayTimerState();
+    if (!st.ok)
+        return;
+    g_pctlPlayTimerEnabled = st.enabled;
+    if (!st.enabled || st.temporaryUnlocked) {
         if (g_parentalLockActive.exchange(false))
-            switchu::FileLog::log("[pctl] temporary unlock cleared parental lock");
+            switchu::FileLog::log("[pctl] play timer cleared parental lock (enabled=%d temp=%d)",
+                                  st.enabled ? 1 : 0, st.temporaryUnlocked ? 1 : 0);
         return;
     }
 
-    if (!switchu::pctl_honor::playCurrentlyBlocked())
+    if (!st.restricted)
         return;
 
     // Only yank FG from a playing title. Idle HOME must stay quiet.
-    if (!(daemon::app::isRunning() && daemon::app::hasForeground()))
+    if (!gameHasFg)
         return;
 
     requestParentalLock("play-timer");
 }
-
-static Result startControlCacheWorker();
-static void stopControlCacheWorker();
-static Result startEventManager();
-static void stopEventManager();
-static void handleGeneralChannel();
 
 static Result launchPendingHomeMenu() {
     if (!g_pendingHomeMenuLaunch || !g_systemHasForeground || g_sleepInProgress.load()
@@ -1933,9 +2129,7 @@ static Result launchPendingHomeMenu() {
         return 0;
 
     daemon::app::onHomeSuspend();
-    const Result stopRc = switchu::pctl_honor::stopPlayTimer();
-    if (R_FAILED(stopRc))
-        switchu::FileLog::log("[home] pctl StopPlayTimer rc=0x%X", stopRc);
+    maybeStopPlayTimer("home");
 
     const char* source = g_pendingHomeMenuSource ? g_pendingHomeMenuSource : "home";
     const uint64_t startedAt = g_pendingHomeMenuStartedAt;
@@ -1963,7 +2157,7 @@ static Result launchPendingHomeMenu() {
     g_menuReadyThisSession = false;
     g_menuGfxRelaunchTries = 0;
     g_menuGfxRelaunchPending = false;
-    g_menuRelaunchCooldown = 0;
+    g_menuRelaunchCooldownUntilTick = 0;
     noteMenuLaunch(source);
     const uint64_t launchStartedAt = armGetSystemTick();
     const Result rc = daemon::menu_la::launch(mode, status);
@@ -2005,6 +2199,7 @@ static void expirePendingHomeHandoff(const char* source) {
                           source, static_cast<unsigned long>(waitedMs),
                           static_cast<unsigned>(g_pendingHomeMenuMode));
     g_systemHasForeground = true;
+    g_pendingHomeNeedFreshFg = false;
     launchPendingHomeMenu();
 }
 
@@ -2029,6 +2224,8 @@ static void requestPowerStateChange(const char* source, bool reboot) {
 }
 
 static void clearBootStrikes() {
+    if (g_sdCardRemoved.load(std::memory_order_acquire))
+        return;
     std::error_code ec;
     if (std::filesystem::exists(kBootStrikesPath, ec)) {
         ec.clear();
@@ -2038,6 +2235,8 @@ static void clearBootStrikes() {
 }
 
 static bool recordBootStrikeAndAutoRecover(const char* reason) {
+    if (g_sdCardRemoved.load(std::memory_order_acquire))
+        return false;
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::create_directories("sdmc:/config/ChrysalisNX", ec);
@@ -2054,11 +2253,15 @@ static bool recordBootStrikeAndAutoRecover(const char* reason) {
     switchu::commitSdCard("chrysalis-boot-strike");
     switchu::FileLog::logCommit("[recovery] boot strike %u/3 reason=%s", strikes, reason ? reason : "unknown");
     if (strikes >= 3) {
+        if (g_powerSequenceStarted.exchange(true))
+            return true;
         switchu::FileLog::logCommit("[recovery] 3 strikes hit — disabling 0100000000001000/exefs.nsp -> stock HOME");
-        g_powerSequenceStarted.store(true);
+        closeMenuAloneApmSession("3-strike-recovery");
         switchu::daemon::presence::stop();
         stopEventManager();
+        stopCatalogViewsWorker();
         stopControlCacheWorker();
+        stopClockWorker();
         fs::remove(kBootStrikesPath, ec);
         {
             std::ofstream rf(kRecoveryFlagPath, std::ios::binary | std::ios::trunc);
@@ -2083,9 +2286,21 @@ static bool recordBootStrikeAndAutoRecover(const char* reason) {
 }
 
 static bool performRebootToHekate() {
-    switchu::commitSdCard("reboot-to-hekate");
+    if (!g_sdCardRemoved.load(std::memory_order_acquire) &&
+        !switchu::commitSdCard("reboot-to-hekate")) {
+        switchu::FileLog::logCommit("[hekate] SD commit FAIL; aborting reboot");
+        return false;
+    }
+
     SetSysProductModel model = SetSysProductModel_Invalid;
-    if (g_setsysReady) setsysGetProductModel(&model);
+    if (g_setsysReady) {
+        if (R_FAILED(setsysGetProductModel(&model)))
+            model = SetSysProductModel_Invalid;
+    }
+    if (model == SetSysProductModel_Invalid) {
+        switchu::FileLog::logCommit("[hekate] product model unknown/invalid; aborting");
+        return false;
+    }
 
     if (model != SetSysProductModel_Nx) {
         // Mariko / OLED / Lite modchip: request Hekate menu via Max77620 RTC
@@ -2109,13 +2324,24 @@ static bool performRebootToHekate() {
         switchu::FileLog::logCommit("[hekate] no payload found on SD");
         return false;
     }
-    alignas(0x1000) static u8 payload[0x24000]{};
-    std::memset(payload, 0, sizeof(payload));
+    constexpr size_t kPayloadSize = 0x24000;
+    u8* payload = static_cast<u8*>(_memalign_r(_REENT, 0x1000, kPayloadSize));
+    if (!payload) {
+        switchu::FileLog::logCommit("[hekate] payload alloc FAIL");
+        return false;
+    }
+    struct PayloadGuard {
+        u8* p;
+        ~PayloadGuard() { if (p) _free_r(_REENT, p); }
+    } payloadGuard{payload};
+
+    std::memset(payload, 0, kPayloadSize);
     FILE* f = std::fopen(payloadPath, "rb");
     if (!f) return false;
-    const size_t got = std::fread(payload, 1, sizeof(payload), f);
+    const size_t got = std::fread(payload, 1, kPayloadSize, f);
+    const bool readErr = std::ferror(f) != 0;
     std::fclose(f);
-    if (got == 0) return false;
+    if (readErr || got == 0) return false;
     // Patch Hekate boot storage so it opens the menu instead of autobooting CFW
     if (got > 0x98 && !payload[0x94] && !payload[0x95] && !payload[0x96] && !payload[0x97]) {
         payload[0x94] = 0x01;
@@ -2128,7 +2354,7 @@ static bool performRebootToHekate() {
         serviceCreate(&bpcAms, port);
         rc = serviceDispatch(&bpcAms, 65001,
             .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias },
-            .buffers = { { payload, sizeof(payload) } });
+            .buffers = { { payload, kPayloadSize } });
         serviceClose(&bpcAms);
     }
     switchu::FileLog::logCommit("[hekate] Erista bpc:ams payload=%s bytes=%zu rc=0x%X", payloadPath, got, rc);
@@ -2138,6 +2364,8 @@ static bool performRebootToHekate() {
 }
 
 static void restoreChainloaderState(const char* reason) {
+    if (g_sdCardRemoved.load(std::memory_order_acquire))
+        return;
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path hbmenu = "sdmc:/hbmenu.nro";
@@ -2190,7 +2418,33 @@ static uint64_t pickLaunchableDonorFromArrays(const uint64_t* tids, const uint32
     auto isRetail = [](uint64_t tid) {
         return tid != 0 && ((tid >> 48) == 0x0100ULL);
     };
-    // Pass 1: installed SD/NAND retail title (CanLaunch, not GameCard, not Downloading)
+    auto isClean = [](uint32_t fl) {
+        return !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_NeedsUpdate) &&
+               !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_NeedsVerify);
+    };
+    // Pass 1: clean installed SD/NAND retail title (CanLaunch, not GameCard/Downloading/NeedsUpdate/NeedsVerify)
+    for (s32 i = 0; i < count; ++i) {
+        const uint64_t tid = tids[i];
+        const uint32_t fl  = flags[i];
+        if (!isRetail(tid) || !isClean(fl)) continue;
+        if (switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
+            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCard) &&
+            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading)) {
+            return tid;
+        }
+    }
+    // Pass 2: clean inserted GameCard retail title
+    for (s32 i = 0; i < count; ++i) {
+        const uint64_t tid = tids[i];
+        const uint32_t fl  = flags[i];
+        if (!isRetail(tid) || !isClean(fl)) continue;
+        if (switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
+            switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCardInserted) &&
+            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading)) {
+            return tid;
+        }
+    }
+    // Pass 3: fallback allowing NeedsUpdate/NeedsVerify if no clean donor exists
     for (s32 i = 0; i < count; ++i) {
         const uint64_t tid = tids[i];
         const uint32_t fl  = flags[i];
@@ -2201,7 +2455,6 @@ static uint64_t pickLaunchableDonorFromArrays(const uint64_t* tids, const uint32
             return tid;
         }
     }
-    // Pass 2: inserted GameCard retail title
     for (s32 i = 0; i < count; ++i) {
         const uint64_t tid = tids[i];
         const uint32_t fl  = flags[i];
@@ -2219,6 +2472,30 @@ static uint64_t findFullRamDonorTitleId() {
     if (g_lastRecordSnapshotValid && g_lastRecordCount > 0) {
         if (uint64_t tid = pickLaunchableDonorFromArrays(g_lastRecordTids, g_lastViewFlags, g_lastRecordCount)) {
             return tid;
+        }
+    }
+    // Warm-boot fast path: reuse view_flags seeded from applist.bin before
+    // boot-deferred finishes so we never stall the main thread querying ns on 64 titles.
+    {
+        std::vector<uint64_t> seededTids;
+        std::vector<uint32_t> seededFlags;
+        {
+            std::lock_guard<std::mutex> lock(g_seededViewFlagsMutex);
+            if (!g_seededViewFlags.empty()) {
+                seededTids.reserve(g_seededViewFlags.size());
+                seededFlags.reserve(g_seededViewFlags.size());
+                for (const auto& kv : g_seededViewFlags) {
+                    seededTids.push_back(kv.first);
+                    seededFlags.push_back(kv.second);
+                }
+            }
+        }
+        if (!seededTids.empty()) {
+            if (uint64_t tid = pickLaunchableDonorFromArrays(
+                    seededTids.data(), seededFlags.data(),
+                    static_cast<s32>(seededTids.size()))) {
+                return tid;
+            }
         }
     }
     // Fallback: query ns records + real ExtApplicationView flags directly (never blindly take recs[0]!)
@@ -2320,13 +2597,29 @@ static std::atomic<bool> g_lockScreenEnabled{false};
 // 0=Sleep, 1=Lock only, 2=Lock then Sleep (when Lock Screen is enabled)
 static std::atomic<uint8_t> g_powerButtonAction{0};
 
-static void startSleepSequence(const char* source) {
+static void startSleepSequence(const char* source, bool lowBattery = false) {
     if (g_sleepInProgress.exchange(true))
         return;
 
+    closeMenuAloneApmSession("sleep");
+
+    // Clear queued navigation actions and pending Close Software handoff so
+    // pre-sleep actions can never execute on wake past the Lock Screen.
+    if (!g_actionQueue.empty()) {
+        switchu::FileLog::log("[power] clearing %zu queued action(s) before sleep",
+                              g_actionQueue.size());
+        g_actionQueue.clear();
+    }
+    if (g_pendingTerminateAfterMenuExit) {
+        switchu::FileLog::log("[power] clearing pending terminate-after-menu-exit before sleep");
+        g_pendingTerminateAfterMenuExit = false;
+        g_pendingTerminateAfterMenuExitTitle = 0;
+        g_pendingTerminateAfterMenuExitRequestId = 0;
+    }
+
     switchu::FileLog::logCommit(
-        "[power] sleep requested source=%s menuActive=%d pending=%d mode=%u",
-        source, daemon::menu_la::isActive() ? 1 : 0,
+        "[power] sleep requested source=%s lowBat=%d menuActive=%d pending=%d mode=%u",
+        source, lowBattery ? 1 : 0, daemon::menu_la::isActive() ? 1 : 0,
         g_pendingHomeMenuLaunch ? 1 : 0,
         static_cast<unsigned>(g_pendingHomeMenuMode));
 
@@ -2336,7 +2629,8 @@ static void startSleepSequence(const char* source) {
     }
 
     // Preserve final SD state before Horizon suspends the SoC.
-    switchu::commitSdCard("sleep");
+    if (!g_sdCardRemoved.load(std::memory_order_acquire))
+        switchu::commitSdCard("sleep");
 
     // Exact CardsNX sleep sequence:
     // - If HOME menu is currently active, notify SleepSequence and give a short
@@ -2356,6 +2650,10 @@ static void startSleepSequence(const char* source) {
     switchu::FileLog::log("[power] StartSleepSequence rc=0x%X", rc);
     if (R_FAILED(rc)) {
         g_sleepInProgress.store(false);
+        if (lowBattery) {
+            if (checkCriticalBatteryShutdown("low-battery-sleep-failed"))
+                return;
+        }
         if (daemon::menu_la::isActive()) {
             pushNotification(smi::MenuMessage::WakeUp);
         }
@@ -2373,23 +2671,33 @@ static void startPowerSequence(const char* source, smi::SystemMessage action) {
         return;
     }
 
+    if (g_sleepInProgress.load())
+        return;
+    if (g_powerSequenceStarted.exchange(true))
+        return;
+
+    closeMenuAloneApmSession(source);
     takeForegroundFromRunningApp(source);
-    g_powerSequenceStarted.store(true);
 
     // The menu committed its writers before sending this command. The daemon
-    // can still write cache/catalog/log data in the small IPC gap, so join all
-    // of its background writers and commit once more from this process.
+    // can still write cache/catalog/presence/log data in the small IPC gap, so
+    // join all background writers and commit once more from this process.
     // The views worker only queries ns (no SD writes), so it is not joined here:
     // an in-flight query must not delay a power request.
+    switchu::daemon::presence::stop();
     stopEventManager();
     stopControlCacheWorker();
-    if (!switchu::commitSdCard("daemon power handoff")) {
+    stopClockWorker();
+    if (!g_sdCardRemoved.load(std::memory_order_acquire) &&
+        !switchu::commitSdCard("daemon power handoff")) {
         constexpr const char* failure =
             "[SwitchU-daemon] SD commit failed; power cancelled";
         svcOutputDebugString(failure, std::strlen(failure));
         g_powerSequenceStarted.store(false);
         startControlCacheWorker();
         startEventManager();
+        startClockWorker();
+        switchu::daemon::presence::startIfEnabled();
         return;
     }
 
@@ -2432,16 +2740,18 @@ static void openMenuFromHome(const char* source) {
     if (!daemon::menu_la::hasHolder() && !g_foregroundAppletActive) {
         g_menuGfxRelaunchTries = 0;
         g_menuGfxRelaunchPending = false;
-        g_menuRelaunchCooldown = 0;
+        g_menuRelaunchCooldownUntilTick = 0;
         g_pendingHomeMenuLaunch = true;
         g_pendingHomeMenuSource = source;
         g_pendingHomeMenuStartedAt = homeStartedAt;
         g_pendingHomeMenuRetryAt = 0;
         g_pendingHomeMenuMode = smi::MenuStartMode::MainMenu;
         g_pendingHomeMenuLockWake = 0;
+        g_pendingHomeNeedFreshFg = daemon::app::isRunning() && daemon::app::hasForeground();
         armCatalogHold(kCatalogHoldAfterHomeNs);
-        switchu::FileLog::log("[%s] HOME queued foreground handoff (sysFg=%d)",
-                              source, g_systemHasForeground ? 1 : 0);
+        switchu::FileLog::log("[%s] HOME queued foreground handoff (sysFg=%d needFreshFg=%d)",
+                              source, g_systemHasForeground ? 1 : 0,
+                              g_pendingHomeNeedFreshFg ? 1 : 0);
         return;
     }
 
@@ -2589,8 +2899,13 @@ static bool recordEventNeedsCatalogRebuild() {
         if (it == prevMap.end())
             return true;
         const PrevEntry& prev = it->second;
+        const bool isDownloading =
+            switchu::ns::viewHasFlag(prev.flags, switchu::ns::AppViewFlag_IsDownloading);
+        const bool isGameCard =
+            switchu::ns::viewHasFlag(prev.flags, switchu::ns::AppViewFlag_IsGameCard);
         if (records[i].last_updated != prev.updated ||
-            packRecordMeta(records[i]) != prev.meta) {
+            packRecordMeta(records[i]) != prev.meta ||
+            isDownloading || isGameCard) {
             deltaRecords.push_back(records[i]);
             deltaOldFlags.push_back(prev.flags);
         }
@@ -2662,12 +2977,15 @@ static void handleGeneralChannel() {
 
 static void finishSleepSequence() {
     g_sleepInProgress.exchange(false);
-    switchu::FileLog::log("[power] wake (menuActive=%d appRunning=%d fgApplet=%d lock=%d)",
+    const bool menuLive = daemon::menu_la::isActive() && !daemon::menu_la::isFinished();
+    switchu::FileLog::log("[power] wake (menuActive=%d menuLive=%d appRunning=%d fgApplet=%d lock=%d)",
                           daemon::menu_la::isActive() ? 1 : 0,
+                          menuLive ? 1 : 0,
                           daemon::app::isRunning() ? 1 : 0,
                           g_foregroundAppletActive ? 1 : 0,
                           (g_lockScreenEnabled.load() || g_parentalLockActive.load()) ? 1 : 0);
-    g_batteryRefreshPending.store(true);
+    refreshPctlPlayTimerEnabled();
+    switchu::daemon::presence::notifyStateChanged(false);
 
     const bool lockEnabled = g_lockScreenEnabled.load() || g_parentalLockActive.load();
     if (g_foregroundAppletActive && !lockEnabled)
@@ -2677,12 +2995,17 @@ static void finishSleepSequence() {
         appletInvalidateTransitionLayer();
 
     // Exact CardsNX wakeTarget routing:
-    // 1. Existing active menu -> push WakeUp + OperationModeChanged + keep FG.
-    if (daemon::menu_la::isActive()) {
+    // 1. Existing live (non-finished) menu -> push WakeUp + OperationModeChanged + keep FG.
+    if (menuLive) {
         pushNotification(smi::MenuMessage::WakeUp);
         const auto mode = static_cast<uint32_t>(appletGetOperationMode());
         pushNotification(smi::MenuMessage::OperationModeChanged, 0, mode);
         appletRequestToGetForeground();
+        if (!daemon::app::isRunning()) {
+            g_pendingMenuAlonePerfBump.store(true, std::memory_order_release);
+            g_menuAlonePerfBumpNotBefore =
+                armGetSystemTick() + armNsToTicks(kMenuAlonePerfBumpDelayNs);
+        }
         return;
     }
 
@@ -2695,6 +3018,7 @@ static void finishSleepSequence() {
         g_pendingHomeMenuSource = "wake-lock";
         g_pendingHomeMenuStartedAt = armGetSystemTick();
         g_pendingHomeMenuRetryAt = 0;
+        g_pendingHomeNeedFreshFg = daemon::app::isRunning() && daemon::app::hasForeground();
         armCatalogHold(kCatalogHoldAfterHomeNs);
         if (g_foregroundAppletActive) {
             g_pendingForegroundAppletHome = true;
@@ -2763,9 +3087,42 @@ static bool handleAppletMessages() {
             openMenuFromHome("ae");
         break;
 
-        case 22:
-        case 27: // thermal sleep request
+        case 22: { // DetectShortPressingPowerButton
+            const uint8_t pb = g_lockScreenEnabled.load() ? g_powerButtonAction.load() : 0;
+            if (pb == 1 && !g_sleepInProgress.load()) {
+                // Lock only (stay awake)
+                switchu::FileLog::log("[ae] -> Power button Lock-only");
+                if (daemon::menu_la::isActive() && !daemon::menu_la::isFinished()) {
+                    pushNotification(smi::MenuMessage::ShowLock);
+                } else {
+                    g_pendingHomeMenuLaunch = true;
+                    g_pendingHomeMenuMode = smi::MenuStartMode::LockScreen;
+                    g_pendingHomeMenuLockWake = 1;
+                    g_pendingHomeMenuSource = "power-lock";
+                    g_pendingHomeMenuStartedAt = armGetSystemTick();
+                    g_pendingHomeMenuRetryAt = 0;
+                    g_pendingHomeNeedFreshFg = daemon::app::isRunning() && daemon::app::hasForeground();
+                    armCatalogHold(kCatalogHoldAfterHomeNs);
+                    if (g_foregroundAppletActive)
+                        g_pendingForegroundAppletHome = true;
+                }
+                break;
+            }
+            if (pb == 2 && !g_sleepInProgress.load() &&
+                daemon::menu_la::isActive() && !daemon::menu_la::isFinished()) {
+                pushNotification(smi::MenuMessage::ShowLock);
+            }
+            switchu::FileLog::log("[ae] -> Sleep (msg=22 pb=%u)", static_cast<unsigned>(pb));
+            startSleepSequence("applet-sleep");
+            break;
+        }
+
         case 28: // low battery sleep request
+        switchu::FileLog::log("[ae] -> LowBatterySleep (msg=28)");
+        startSleepSequence("applet-low-battery-sleep", /*lowBattery=*/true);
+        break;
+
+        case 27: // thermal sleep request
         case 29:
         case 32:
         switchu::FileLog::log("[ae] -> Sleep (msg=%u)", msg);
@@ -2775,6 +3132,18 @@ static bool handleAppletMessages() {
         case 26:
         finishSleepSequence();
         break;
+
+        case 33: { // AppletMessage_SdCardRemoved
+            g_sdCardRemoved.store(true, std::memory_order_release);
+            switchu::daemon::presence::onSdCardRemoved();
+            constexpr const char* kSdMsg = "[Chrysalis-daemon] SdCardRemoved (msg=33) — halting SD writes";
+            svcOutputDebugString(kSdMsg, std::strlen(kSdMsg));
+            switchu::FileLog::haltWrites();
+            if (daemon::menu_la::isActive()) {
+                g_sdCardEjectedNotified = pushNotification(smi::MenuMessage::SdCardEjected);
+            }
+            break;
+        }
 
         case AppletMessage_OperationModeChanged: {
             // Live dock/undock: tell the menu so it can resize its VI layer.
@@ -3181,43 +3550,61 @@ static void pushCommandResult(uint64_t requestId, Result result, const char* com
         "[smi] %s response create FAIL: 0x%X", command, rc);
 }
 
-static void handleMenuCommand() {
-    if (!daemon::menu_la::isActive()) return;
+static bool handleMenuCommand() {
+    if (!daemon::menu_la::isActive()) return false;
 
     AppletStorage st;
-    if (R_FAILED(daemon::menu_la::popStorage(&st))) return;
+    if (R_FAILED(daemon::menu_la::popStorage(&st))) return false;
 
     smi::StorageReader reader(st);
-    if (!reader.valid()) return;
+    if (!reader.valid()) return true;
 
     auto msg = reader.systemMessage();
     const uint64_t requestId = reader.requestId();
     const uint32_t rawMsg = static_cast<uint32_t>(msg);
+    constexpr Result kBadInputRc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
     switchu::FileLog::log("[smi] command=%u", rawMsg);
 
     if (rawMsg == kChrysalisCmdRebootToHekate) {
         switchu::FileLog::logCommit("[smi] RebootToHekate requested");
-        g_powerSequenceStarted.store(true);
+        if (g_sleepInProgress.load() || g_powerSequenceStarted.exchange(true)) {
+            pushNotification(smi::MenuMessage::OperationFailed, 0,
+                             MAKERESULT(Module_Libnx, 0x1FD));
+            return true;
+        }
+        cancelViewPolling("reboot-to-hekate");
+        closeMenuAloneApmSession("reboot-to-hekate");
+        takeForegroundFromRunningApp("reboot-to-hekate");
         switchu::daemon::presence::stop();
         stopEventManager();
         stopControlCacheWorker();
+        stopClockWorker();
         if (!performRebootToHekate()) {
             g_powerSequenceStarted.store(false);
             pushNotification(smi::MenuMessage::OperationFailed, 0,
                              MAKERESULT(Module_Libnx, LibnxError_NotFound));
             startControlCacheWorker();
             startEventManager();
-            switchu::daemon::presence::start();
+            startClockWorker();
+            switchu::daemon::presence::startIfEnabled();
         }
-        return;
+        return true;
     }
     if (rawMsg == kChrysalisCmdLaunchHomebrewWithArgs) {
-        auto args = reader.pop<ChrysalisHomebrewWithArgsPayload>();
+        ChrysalisHomebrewWithArgsPayload args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, smi::SystemMessage::LaunchHomebrewNro, kBadInputRc);
+            return true;
+        }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::LaunchHomebrewWithArgs;
         action.requestId = requestId;
-        std::snprintf(action.homebrewPath, sizeof(action.homebrewPath), "%s", args.path);
-        std::snprintf(action.homebrewArgv, sizeof(action.homebrewArgv), "%s", args.argv);
+        const size_t pathLen = strnlen(args.path, sizeof(args.path));
+        const size_t argvLen = strnlen(args.argv, sizeof(args.argv));
+        std::snprintf(action.homebrewPath, sizeof(action.homebrewPath), "%.*s",
+                      static_cast<int>(pathLen), args.path);
+        std::snprintf(action.homebrewArgv, sizeof(action.homebrewArgv), "%.*s",
+                      static_cast<int>(argvLen), args.argv);
         action.homebrewFullRam = (args.full_ram != 0);
         action.homebrew39Bit = (args.full_ram == 2) ||
                                (action.homebrewFullRam && pathNeeds39BitAddressSpace(action.homebrewPath));
@@ -3225,11 +3612,15 @@ static void handleMenuCommand() {
         recordOperationResult(requestId, smi::SystemMessage::LaunchHomebrewNro, qrc);
         switchu::FileLog::log("[smi] queued Chrysalis homebrew path=%s fullRam=%d bit39=%d",
                               action.homebrewPath, action.homebrewFullRam ? 1 : 0, action.homebrew39Bit ? 1 : 0);
-        return;
+        return true;
     }
 
     if (rawMsg == kChrysalisCmdLaunchShop) {
-        auto args = reader.pop<smi::UserArgs>();
+        smi::UserArgs args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchShop), kBadInputRc);
+            return true;
+        }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::OpenShop;
         action.requestId = requestId;
@@ -3237,36 +3628,47 @@ static void handleMenuCommand() {
         Result qrc = g_actionQueue.enqueue(action);
         recordOperationResult(requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchShop), qrc);
         switchu::FileLog::log("[smi] queued Chrysalis Nintendo eShop");
-        return;
+        return true;
     }
 
     if (rawMsg == kChrysalisCmdLaunchWebBrowser) {
-        auto args = reader.pop<ChrysalisWebBrowserPayload>();
+        ChrysalisWebBrowserPayload args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchWebBrowser), kBadInputRc);
+            return true;
+        }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::OpenWebBrowser;
         action.requestId = requestId;
-        std::snprintf(action.homebrewPath, sizeof(action.homebrewPath), "%s",
-                      args.url[0] ? args.url : "https://www.google.com");
+        const size_t urlLen = strnlen(args.url, sizeof(args.url));
+        if (urlLen > 0) {
+            std::snprintf(action.webUrl, sizeof(action.webUrl), "%.*s",
+                          static_cast<int>(urlLen), args.url);
+        } else {
+            std::snprintf(action.webUrl, sizeof(action.webUrl), "%s", "https://www.google.com");
+        }
         Result qrc = g_actionQueue.enqueue(action);
         recordOperationResult(requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchWebBrowser), qrc);
-        switchu::FileLog::log("[smi] queued Chrysalis WebBrowser url=%s", action.homebrewPath);
-        return;
+        switchu::FileLog::log("[smi] queued Chrysalis WebBrowser url=%s", action.webUrl);
+        return true;
     }
 
     Result result = 0;
 
     switch (msg) {
     case smi::SystemMessage::LaunchApplication: {
-        auto args = reader.pop<smi::LaunchAppArgs>();
+        smi::LaunchAppArgs args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, msg, kBadInputRc);
+            return true;
+        }
         if (switchu::pctl_honor::shouldBlockApplicationStart()) {
             switchu::FileLog::log(
                 "[smi] launch blocked by pctl play timer tid=0x%016lX", args.title_id);
             g_parentalLockActive.store(true);
-            recordOperationResult(requestId, msg,
-                                  MAKERESULT(Module_Libnx, LibnxError_BadInput),
-                                  args.title_id);
+            recordOperationResult(requestId, msg, kBadInputRc, args.title_id);
             pushNotification(smi::MenuMessage::ParentalLock, args.title_id, 1);
-            return;
+            return true;
         }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::LaunchApplication;
@@ -3284,11 +3686,10 @@ static void handleMenuCommand() {
             if (switchu::pctl_honor::shouldBlockApplicationStart()) {
                 switchu::FileLog::log("[smi] resume blocked by pctl play timer");
                 g_parentalLockActive.store(true);
-                recordOperationResult(requestId, msg,
-                                      MAKERESULT(Module_Libnx, LibnxError_BadInput),
+                recordOperationResult(requestId, msg, kBadInputRc,
                                       daemon::app::suspendedTitleId());
                 pushNotification(smi::MenuMessage::ParentalLock, 0, 1);
-                return;
+                return true;
             }
             daemon::SystemAction action{};
             action.type = daemon::SystemActionType::ResumeApplication;
@@ -3297,11 +3698,15 @@ static void handleMenuCommand() {
             recordOperationResult(requestId, msg, result,
                                   daemon::app::suspendedTitleId());
         }
-        switchu::FileLog::logCommit("[smi] queued resume (actions=%zu)", g_actionQueue.size());
+        switchu::FileLog::log("[smi] queued resume (actions=%zu)", g_actionQueue.size());
         break;
 
     case smi::SystemMessage::ParentalAuthenticate: {
-        auto args = reader.pop<smi::ParentalAuthArgs>();
+        smi::ParentalAuthArgs args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, msg, kBadInputRc);
+            return true;
+        }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::ParentalAuthenticate;
         action.requestId = requestId;
@@ -3329,58 +3734,45 @@ static void handleMenuCommand() {
         // Default: RequestExit under a live menu can freeze AM (forwarders and
         // retail). Kick the menu out first; menu-exit handler terminates then
         // soft-returns HOME. Optional fast close keeps HOME resident and uses
-        // 1.5-style caller-thread RequestExit — not the 1.6 worker, which
-        // hard-froze AM while the menu library applet was still live.
+        // 1.5-style caller-thread RequestExit.
         const uint64_t terminatingTitleId = daemon::app::suspendedTitleId();
         bool fastClose = false;
-        if (reader.remaining() >= sizeof(smi::TerminateApplicationArgs)) {
-            const auto args = reader.pop<smi::TerminateApplicationArgs>();
-            fastClose = args.fast_close != 0;
+        smi::TerminateApplicationArgs termArgs{};
+        if (reader.tryPop(termArgs)) {
+            fastClose = termArgs.fast_close != 0;
         }
-        if (!fastClose && daemon::menu_la::isActive()) {
-            switchu::FileLog::logCommit(
+        if (!fastClose) {
+            switchu::FileLog::log(
                 "[smi] terminate via menu-exit handoff title=0x%016lX",
                 terminatingTitleId);
+            g_actionQueue.clear();
             g_pendingTerminateAfterMenuExit = true;
             g_pendingTerminateAfterMenuExitTitle = terminatingTitleId;
+            g_pendingTerminateAfterMenuExitRequestId = requestId;
             result = daemon::menu_la::requestExit();
             recordOperationResult(requestId, msg, result, terminatingTitleId);
             if (R_FAILED(result)) {
                 g_pendingTerminateAfterMenuExit = false;
                 g_pendingTerminateAfterMenuExitTitle = 0;
+                g_pendingTerminateAfterMenuExitRequestId = 0;
                 pushNotification(smi::MenuMessage::OperationFailed,
                                  terminatingTitleId,
                                  static_cast<uint32_t>(result));
             }
             break;
         }
-        if (fastClose && daemon::menu_la::isActive()) {
-            switchu::FileLog::logCommit(
-                "[smi] terminate in place title=0x%016lX fast=1 menu=1 caller-thread",
-                terminatingTitleId);
-            g_terminateWorkerBusy.store(true, std::memory_order_release);
-            result = daemon::app::terminateInPlace();
-            g_terminateWorkerBusy.store(false, std::memory_order_release);
-            clearFullRamHomebrewEcs("fast-close");
-            restoreNormalPerformance("fast-close");
-            recordOperationResult(requestId, msg, result, terminatingTitleId);
-            if (R_SUCCEEDED(result)) {
-                armCatalogHold(kCatalogHoldAfterAppExitNs);
-                pushNotification(smi::MenuMessage::ApplicationExited);
-            } else {
-                pushNotification(smi::MenuMessage::OperationFailed,
-                                 terminatingTitleId,
-                                 static_cast<uint32_t>(result));
-            }
-            break;
-        }
-        switchu::FileLog::logCommit(
-            "[smi] terminate in place title=0x%016lX fast=%d menu=%d",
-            terminatingTitleId, fastClose ? 1 : 0,
-            daemon::menu_la::isActive() ? 1 : 0);
-        result = startTerminateWorker(terminatingTitleId);
+        switchu::FileLog::log(
+            "[smi] terminate in place title=0x%016lX fast=1 menu=1 caller-thread",
+            terminatingTitleId);
+        result = daemon::app::terminateInPlace();
+        clearFullRamHomebrewEcs("fast-close");
+        restoreNormalPerformance("fast-close");
+        switchu::daemon::presence::notifyStateChanged(false);
         recordOperationResult(requestId, msg, result, terminatingTitleId);
-        if (R_FAILED(result)) {
+        if (R_SUCCEEDED(result)) {
+            armCatalogHold(kCatalogHoldAfterAppExitNs);
+            pushNotification(smi::MenuMessage::ApplicationExited);
+        } else {
             pushNotification(smi::MenuMessage::OperationFailed,
                              terminatingTitleId,
                              static_cast<uint32_t>(result));
@@ -3433,7 +3825,11 @@ static void handleMenuCommand() {
         break;
 
     case smi::SystemMessage::LaunchUserPage: {
-        auto args = reader.pop<smi::UserArgs>();
+        smi::UserArgs args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, msg, kBadInputRc);
+            return true;
+        }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::OpenUserPage;
         action.requestId = requestId;
@@ -3480,12 +3876,17 @@ static void handleMenuCommand() {
         break;
 
     case smi::SystemMessage::LaunchHomebrewNro: {
-        auto args = reader.pop<smi::LaunchHomebrewArgs>();
+        smi::LaunchHomebrewArgs args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, msg, kBadInputRc);
+            return true;
+        }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::LaunchHomebrewNro;
         action.requestId = requestId;
-        std::snprintf(action.homebrewPath, sizeof(action.homebrewPath), "%s",
-                      args.path);
+        const size_t pathLen = strnlen(args.path, sizeof(args.path));
+        std::snprintf(action.homebrewPath, sizeof(action.homebrewPath), "%.*s",
+                      static_cast<int>(pathLen), args.path);
         result = g_actionQueue.enqueue(action);
         recordOperationResult(requestId, msg, result);
         switchu::FileLog::log("[smi] queued homebrew NRO path=%s (actions=%zu)",
@@ -3494,7 +3895,11 @@ static void handleMenuCommand() {
     }
 
     case smi::SystemMessage::LaunchHomebrewFullRam: {
-        auto args = reader.pop<smi::LaunchAppArgs>();
+        smi::LaunchAppArgs args{};
+        if (!reader.tryPop(args)) {
+            recordOperationResult(requestId, msg, kBadInputRc);
+            return true;
+        }
         daemon::SystemAction action{};
         action.type = daemon::SystemActionType::LaunchHomebrewFullRam;
         action.requestId = requestId;
@@ -3529,7 +3934,7 @@ static void handleMenuCommand() {
 
     case smi::SystemMessage::GetSystemStatus: {
         auto status = buildSystemStatus();
-        smi::StorageWriter writer((Result)0);
+        smi::StorageWriter writer((Result)0, requestId);
         writer.push(status);
         AppletStorage respSt;
         Result respRc = writer.createStorage(respSt);
@@ -3537,31 +3942,43 @@ static void handleMenuCommand() {
             daemon::menu_la::pushStorage(&respSt);
         else
             switchu::FileLog::log("[smi] GetSystemStatus response create FAIL: 0x%X", respRc);
-        return;
+        return true;
     }
 
     case smi::SystemMessage::SetManualDateTime: {
-        auto args = reader.pop<smi::ManualDateTimeArgs>();
+        smi::ManualDateTimeArgs args{};
+        if (!reader.tryPop(args)) {
+            pushCommandResult(requestId, kBadInputRc, "SetManualDateTime");
+            return true;
+        }
         result = setManualDateTime(args);
         pushCommandResult(requestId, result, "SetManualDateTime");
-        return;
+        return true;
     }
 
     case smi::SystemMessage::SetPosixNetworkTime: {
-        auto args = reader.pop<smi::PosixTimeArgs>();
+        smi::PosixTimeArgs args{};
+        if (!reader.tryPop(args)) {
+            pushCommandResult(requestId, kBadInputRc, "SetPosixNetworkTime");
+            return true;
+        }
         switchu::FileLog::log(
             "[settings-time] daemon SetPosixNetworkTime queued posix=%llu",
             (unsigned long long)args.posix_utc);
         requestClockApply(args.posix_utc);
         pushCommandResult(requestId, 0, "SetPosixNetworkTime");
-        return;
+        return true;
     }
 
     case smi::SystemMessage::SetInternetTimeSync: {
-        auto args = reader.pop<smi::InternetTimeSyncArgs>();
+        smi::InternetTimeSyncArgs args{};
+        if (!reader.tryPop(args)) {
+            pushCommandResult(requestId, kBadInputRc, "SetInternetTimeSync");
+            return true;
+        }
         result = setInternetTimeSync(args.enabled != 0);
         pushCommandResult(requestId, result, "SetInternetTimeSync");
-        return;
+        return true;
     }
 
     case smi::SystemMessage::StartAudioDiscovery:
@@ -3572,11 +3989,15 @@ static void handleMenuCommand() {
                               start ? "start" : "stop", result);
         pushCommandResult(requestId, result,
                           start ? "StartAudioDiscovery" : "StopAudioDiscovery");
-        return;
+        return true;
     }
 
     case smi::SystemMessage::SetLockScreen: {
-        auto args = reader.pop<smi::LockScreenArgs>();
+        smi::LockScreenArgs args{};
+        if (!reader.tryPop(args)) {
+            pushCommandResult(requestId, kBadInputRc, "SetLockScreen");
+            return true;
+        }
         g_lockScreenEnabled.store(args.enabled != 0);
         const uint8_t pb = args.power_button > 2 ? 0 : args.power_button;
         g_powerButtonAction.store(pb);
@@ -3585,12 +4006,24 @@ static void handleMenuCommand() {
                               (unsigned)pb);
         pushCommandResult(requestId, 0, "SetLockScreen");
         g_bootLockScreenSeen = true;
-        g_menuLockScreenTick = armGetSystemTick();
-        return;
+        g_menuLockScreenSeenThisSession = true;
+        return true;
     }
 
     case smi::SystemMessage::SetBrightness: {
-        auto args = reader.pop<smi::BrightnessArgs>();
+        smi::BrightnessArgs args{};
+        if (!reader.tryPop(args)) {
+            pushCommandResult(requestId, kBadInputRc, "SetBrightness");
+            return true;
+        }
+        // Check IEEE-754 exponent bits directly so -ffast-math (-ffinite-math-only)
+        // cannot elide the NaN/Inf guard.
+        uint32_t brightBits = 0;
+        std::memcpy(&brightBits, &args.brightness, sizeof(brightBits));
+        if ((brightBits & 0x7F800000u) == 0x7F800000u) {
+            pushCommandResult(requestId, kBadInputRc, "SetBrightness");
+            return true;
+        }
         Result rc = lblInitialize();
         const bool lblOk = R_SUCCEEDED(rc);
         if (lblOk) {
@@ -3607,7 +4040,7 @@ static void handleMenuCommand() {
         switchu::FileLog::log("[smi] SetBrightness %.3f lbl=%d rc=0x%X",
                               args.brightness, lblOk ? 1 : 0, rc);
         pushCommandResult(requestId, rc, "SetBrightness");
-        return;
+        return true;
     }
 
     case smi::SystemMessage::MenuReady:
@@ -3616,16 +4049,19 @@ static void handleMenuCommand() {
         g_menuReadyThisSession = true;
         g_menuReadyTick = armGetSystemTick();
         g_menuGfxRelaunchTries = 0;
-        g_menuGfxRelaunchDelay = 0;
+        g_menuGfxRelaunchAtTick = 0;
         g_menuGfxRelaunchPending = false;
         g_menuGfxAwaitingReady = false;
-        g_menuGfxReadyWatchdog = 0;
+        g_menuGfxReadyDeadlineTick = 0;
         clearLastGfxFailMarker();
         g_lastOperationFailure = {};
-        g_batteryRefreshPending.store(true);
-        g_batteryReadyPushesLeft = 3;
+        if (g_sdCardRemoved.load(std::memory_order_acquire) && !g_sdCardEjectedNotified) {
+            g_sdCardEjectedNotified = pushNotification(smi::MenuMessage::SdCardEjected);
+        }
+        refreshPctlPlayTimerEnabled();
         shortenCatalogHold(kCatalogHoldAfterMenuReadyNs);
         restoreNormalPerformance("menu-ready");
+        switchu::daemon::presence::notifyStateChanged(true);
         break;
 
     case smi::SystemMessage::MenuClosing:
@@ -3633,18 +4069,152 @@ static void handleMenuCommand() {
         break;
 
     }
+    return true;
+}
 
+static Result launchMenuWithRetry(smi::MenuStartMode mode,
+                                  const char* source,
+                                  uint64_t catalogHoldNs = 0,
+                                  uint8_t lockWakeKind = 0) {
+    if (mode == smi::MenuStartMode::LockScreen)
+        g_nextStatusLockWake.store(lockWakeKind != 0 ? lockWakeKind : 1);
+    const auto status = buildSystemStatus();
+    if (catalogHoldNs > 0)
+        armCatalogHold(catalogHoldNs);
+    g_menuReadyThisSession = false;
+    noteMenuLaunch(source);
+    const Result rc = daemon::menu_la::launch(mode, status);
+    if (R_FAILED(rc)) {
+        switchu::FileLog::log(
+            "[menu] %s launch mode=%u FAIL: 0x%X — arming retry",
+            source ? source : "?", static_cast<unsigned>(mode), rc);
+        g_pendingHomeMenuLaunch = true;
+        g_pendingHomeMenuMode = mode;
+        g_pendingHomeMenuSource = source ? source : "menu-retry";
+        g_pendingHomeMenuStartedAt = armGetSystemTick();
+        g_pendingHomeMenuRetryAt = armGetSystemTick() + armNsToTicks(kHomeMenuRetryNs);
+        g_pendingHomeMenuLockWake = lockWakeKind;
+        g_pendingHomeNeedFreshFg = false;
+    }
+    return rc;
 }
 
 static Result relaunchMenuAfterApplet(const char* appletName) {
-    const auto status = buildSystemStatus();
-    armCatalogHold(kCatalogHoldAfterMenuLaunchNs);
-    noteMenuLaunch(appletName ? appletName : "applet-return");
-    const Result rc = daemon::menu_la::launch(smi::MenuStartMode::AppletReturn, status);
+    // If sleep/wake (e.g. Lock Screen) armed a pending HOME launch while the
+    // library applet was open, preserve that mode & lock_wake instead of
+    // clobbering it with an unlocked AppletReturn menu.
+    if (g_pendingHomeMenuLaunch) {
+        g_pendingHomeMenuStartedAt = armGetSystemTick();
+        g_pendingHomeMenuRetryAt = 0;
+        switchu::FileLog::log(
+            "[action] %s deferring menu restore to pending HOME launch (mode=%u lock_wake=%u)",
+            appletName ? appletName : "applet-return",
+            static_cast<unsigned>(g_pendingHomeMenuMode),
+            static_cast<unsigned>(g_pendingHomeMenuLockWake));
+        ueventSignal(&g_mainWakeEvent);
+        return 0;
+    }
+    const Result rc = launchMenuWithRetry(
+        smi::MenuStartMode::AppletReturn,
+        appletName ? appletName : "applet-return",
+        kCatalogHoldAfterMenuLaunchNs);
     switchu::FileLog::log(
         "[action] %s menu restore rc=0x%X module=%u desc=%u running=%d suspended=0x%016lX",
-        appletName, rc, R_MODULE(rc), R_DESCRIPTION(rc), status.app_running ? 1 : 0,
-        status.suspended_app_id);
+        appletName ? appletName : "applet-return", rc, R_MODULE(rc), R_DESCRIPTION(rc),
+        daemon::app::isRunning() ? 1 : 0, daemon::app::suspendedTitleId());
+    return rc;
+}
+
+static Result runPctlAuthApplet(bool validateOnly) {
+    PctlAuthArg arg{};
+    arg.unk_x0 = 0;
+    arg.type = PctlAuthType_Show;
+    arg.arg0 = validateOnly ? 1 : 0;
+    const u32 version = hosversionAtLeast(4, 0, 0) ? 0x2 : 0x1;
+    constexpr Result kAppletCanceled = 0x690;
+    Result authReply = kAppletCanceled;
+    std::size_t transferSize = 0;
+
+    const Result fgPreRc = appletRequestToGetForeground();
+    switchu::FileLog::log(
+        "[action] parental auth RequestToGetForeground (pre) rc=0x%X", fgPreRc);
+
+    g_foregroundAppletActive = true;
+    g_pendingForegroundAppletHome = false;
+    const daemon::LibraryAppletInput input{&arg, sizeof(arg)};
+    const daemon::LibraryAppletRequest request{
+        .id = AppletId_LibraryAppletAuth,
+        .name = "ParentalAuth",
+        .version = version,
+        .pushCommonArgs = true,
+        .playStartupSound = false,
+        .inputs = &input,
+        .inputCount = 1,
+        .output = &authReply,
+        .outputSize = sizeof(authReply),
+        .outputTransferSize = &transferSize,
+    };
+    // pctlauth needs the privileged session free — no held pctl handle here.
+    Result rc = daemon::runLibraryApplet(
+        request, pumpForegroundAppletMessages,
+        consumeForegroundAppletHomeRequest);
+    g_foregroundAppletActive = false;
+    while (handleAppletMessages()) {}
+
+    if (R_SUCCEEDED(rc)) {
+        rc = (transferSize == sizeof(authReply)) ? authReply : kAppletCanceled;
+    }
+    return rc;
+}
+
+static Result runUserCreatorApplet() {
+    // pselShowUserCreator() first calls accountIsUserRegistrationRequestPermitted(),
+    // which acc denies us and turns into 0x6159; drive LibraryAppletPlayerSelect
+    // directly through our non-blocking runner so sleep/power/HOME stay responsive.
+    PselUiSettings ui{};
+    Result rc = pselUiCreate(&ui, PselUiMode_UserCreator);
+    if (R_FAILED(rc))
+        return rc;
+
+    u32 version = 0x1;
+    std::size_t inSize = sizeof(PselUiSettingsV1);
+    if (hosversionAtLeast(6, 0, 0)) {
+        version = 0x20000;
+        inSize = sizeof(PselUiSettings);
+    } else if (hosversionAtLeast(2, 0, 0)) {
+        version = 0x10000;
+        inSize = sizeof(PselUiSettings);
+    }
+
+    PselUiReturnArg retArg{};
+    std::size_t transferSize = 0;
+
+    appletRequestToGetForeground();
+    g_foregroundAppletActive = true;
+    g_pendingForegroundAppletHome = false;
+    const daemon::LibraryAppletInput input{&ui, inSize};
+    const daemon::LibraryAppletRequest request{
+        .id = AppletId_LibraryAppletPlayerSelect,
+        .name = "UserCreator",
+        .version = version,
+        .pushCommonArgs = true,
+        .playStartupSound = false,
+        .inputs = &input,
+        .inputCount = 1,
+        .output = &retArg,
+        .outputSize = sizeof(retArg),
+        .outputTransferSize = &transferSize,
+    };
+    rc = daemon::runLibraryApplet(
+        request, pumpForegroundAppletMessages,
+        consumeForegroundAppletHomeRequest);
+    g_foregroundAppletActive = false;
+    while (handleAppletMessages()) {}
+
+    if (R_SUCCEEDED(rc) && transferSize >= sizeof(retArg.res))
+        rc = retArg.res;
+    if (rc == MAKERESULT(124, 1)) // nn::account::ResultCancelledByUser
+        rc = 0;
     return rc;
 }
 
@@ -3655,7 +4225,6 @@ static bool handleAction(daemon::SystemAction& action) {
     switchu::FileLog::log("[action] handling type=%u", (u32)action.type);
     switch (action.type) {
         case daemon::SystemActionType::LaunchApplication: {
-            clearFullRamHomebrewEcs("launch-app");
             if (switchu::pctl_honor::shouldBlockApplicationStart()) {
                 switchu::FileLog::log(
                     "[action] launch blocked by pctl tid=0x%016lX", action.titleId);
@@ -3663,20 +4232,33 @@ static bool handleAction(daemon::SystemAction& action) {
                 recordOperationResult(action.requestId, smi::SystemMessage::LaunchApplication,
                                       MAKERESULT(Module_Libnx, LibnxError_BadInput),
                                       action.titleId);
-                daemon::menu_la::launch(smi::MenuStartMode::LockScreen, buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::LockScreen, "pctl-launch-block", 0, 1);
                 return true;
             }
+            closeMenuAloneApmSession("launch-app");
+            // Terminate any existing running app BEFORE clearing Full-RAM chainloader
+            // state so a suspended Full-RAM homebrew sees hbl_chained.txt and exits cleanly.
+            if (daemon::app::isRunning()) {
+                const Result termRc = daemon::app::terminate();
+                if (R_FAILED(termRc)) {
+                    switchu::FileLog::log("[action] pre-launch terminate FAIL: 0x%X", termRc);
+                    recordOperationResult(action.requestId, smi::SystemMessage::LaunchApplication,
+                                          termRc, action.titleId);
+                    launchMenuWithRetry(smi::MenuStartMode::MainMenu, "launch-term-fail");
+                    return true;
+                }
+            }
+            clearFullRamHomebrewEcs("launch-app");
             Result rc = daemon::app::launch(action.titleId, action.uid);
             recordOperationResult(action.requestId, smi::SystemMessage::LaunchApplication,
                                   rc, action.titleId);
             if (R_FAILED(rc)) {
                 switchu::FileLog::log("[action] launch 0x%016lX FAIL: 0x%X", action.titleId, rc);
-                daemon::menu_la::launch(smi::MenuStartMode::MainMenu,
-                                        buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::MainMenu, "launch-fail");
             } else {
                 g_systemHasForeground = false;
-                const Result startRc = switchu::pctl_honor::startPlayTimer();
-                switchu::FileLog::log("[action] pctl StartPlayTimer rc=0x%X", startRc);
+                maybeStartPlayTimer("action");
+                switchu::daemon::presence::notifyStateChanged(true);
             }
             return true;
         }
@@ -3688,22 +4270,22 @@ static bool handleAction(daemon::SystemAction& action) {
                 recordOperationResult(action.requestId, smi::SystemMessage::ResumeApplication,
                                       MAKERESULT(Module_Libnx, LibnxError_BadInput),
                                       daemon::app::suspendedTitleId());
-                daemon::menu_la::launch(smi::MenuStartMode::LockScreen, buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::LockScreen, "pctl-resume-block", 0, 1);
                 return true;
             }
-            switchu::FileLog::logCommit("[action] resume: calling app::resume()");
+            closeMenuAloneApmSession("resume-app");
+            switchu::FileLog::log("[action] resume: calling app::resume()");
             Result rc = daemon::app::resume();
-            switchu::FileLog::logCommit("[action] resume: app::resume() -> 0x%X", rc);
+            switchu::FileLog::log("[action] resume: app::resume() -> 0x%X", rc);
             recordOperationResult(action.requestId, smi::SystemMessage::ResumeApplication,
                                   rc, daemon::app::suspendedTitleId());
             if (R_FAILED(rc)) {
                 switchu::FileLog::log("[action] resume FAIL: 0x%X", rc);
-                daemon::menu_la::launch(smi::MenuStartMode::MainMenu,
-                                        buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::MainMenu, "resume-fail");
             } else {
                 g_systemHasForeground = false;
-                const Result startRc = switchu::pctl_honor::startPlayTimer();
-                switchu::FileLog::log("[action] pctl StartPlayTimer rc=0x%X", startRc);
+                maybeStartPlayTimer("action");
+                switchu::daemon::presence::notifyStateChanged(true);
             }
             return true;
         }
@@ -3712,26 +4294,15 @@ static bool handleAction(daemon::SystemAction& action) {
             const auto mode = static_cast<smi::ParentalAuthMode>(action.parentalAuthMode);
             switchu::FileLog::log("[action] parental auth (pctlauth) mode=%u tid=0x%016lX",
                                   (unsigned)action.parentalAuthMode, action.titleId);
-            // Same foreground dance as launchLibraryApplet: PIN owns the display,
-            // then we must reclaim FG before launch/resume or the title can start
-            // invisible (black screen until HOME / relaunch).
-            {
-                const Result fgRc = appletRequestToGetForeground();
-                switchu::FileLog::log(
-                    "[action] parental auth RequestToGetForeground (pre) rc=0x%X", fgRc);
-            }
-            g_foregroundAppletActive = true;
-            g_pendingForegroundAppletHome = false;
-            // pctlauth needs the privileged session free — no held pctl handle here.
-            Result rc = pctlauthShow(false);
-            g_foregroundAppletActive = false;
-            {
-                const Result fgRc = appletRequestToGetForeground();
-                switchu::FileLog::log(
-                    "[action] parental auth RequestToGetForeground (post) rc=0x%X", fgRc);
-            }
-            handleAppletMessages();
+            const Result rc = runPctlAuthApplet(false);
             switchu::FileLog::log("[action] pctlauthShow rc=0x%X", rc);
+            // If wake-lock armed a pending HOME launch while PIN screen was up, defer to it.
+            if (g_pendingHomeMenuLaunch) {
+                g_pendingHomeMenuStartedAt = armGetSystemTick();
+                g_pendingHomeMenuRetryAt = 0;
+                ueventSignal(&g_mainWakeEvent);
+                return true;
+            }
             // 0x690 = library applet canceled (user backed out of PIN). Not a hard failure.
             constexpr Result kAppletCanceled = 0x690;
             if (rc == kAppletCanceled) {
@@ -3740,26 +4311,26 @@ static bool handleAction(daemon::SystemAction& action) {
                 recordOperationResult(action.requestId, smi::SystemMessage::ParentalAuthenticate, 0);
                 g_lastOperationFailure = {};
                 g_parentalLockActive.store(true);
-                daemon::menu_la::launch(smi::MenuStartMode::MainMenu, buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::MainMenu, "pctl-canceled");
                 return true;
             }
             recordOperationResult(action.requestId, smi::SystemMessage::ParentalAuthenticate, rc);
 
-            bool temporary = false;
-            const Result tempRc = switchu::pctl_honor::isTemporaryUnlocked(&temporary);
+            const auto pctlState = switchu::pctl_honor::queryPlayTimerState();
+            if (pctlState.ok)
+                g_pctlPlayTimerEnabled = pctlState.enabled;
             const bool unlocked = R_SUCCEEDED(rc)
-                && (R_FAILED(tempRc) || temporary
-                    || !switchu::pctl_honor::playCurrentlyBlocked());
+                && (!pctlState.ok || pctlState.temporaryUnlocked || !pctlState.restricted);
 
             if (!unlocked) {
                 g_parentalLockActive.store(true);
-                g_nextStatusLockWake.store(1);
-                daemon::menu_la::launch(smi::MenuStartMode::LockScreen, buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::LockScreen, "pctl-still-locked", 0, 1);
                 return true;
             }
 
             g_parentalLockActive.store(false);
             if (mode == smi::ParentalAuthMode::Launch && action.titleId != 0) {
+                closeMenuAloneApmSession("pctl-launch");
                 // Intended title (e.g. PlayGuard) — not whatever was suspended.
                 if (daemon::app::isRunning()
                     && daemon::app::suspendedTitleId() != action.titleId) {
@@ -3767,24 +4338,28 @@ static bool handleAction(daemon::SystemAction& action) {
                     switchu::FileLog::log(
                         "[action] parental auth terminate other before launch rc=0x%X", termRc);
                 }
+                clearFullRamHomebrewEcs("pctl-launch");
                 Result launchRc = daemon::app::launch(action.titleId, action.uid);
                 switchu::FileLog::log("[action] parental auth → launch 0x%016lX rc=0x%X",
                                       action.titleId, launchRc);
                 if (R_SUCCEEDED(launchRc)) {
                     g_systemHasForeground = false;
-                    switchu::pctl_honor::startPlayTimer();
+                    maybeStartPlayTimer("pctl-launch");
+                    switchu::daemon::presence::notifyStateChanged(true);
                     return true;
                 }
             } else if (mode == smi::ParentalAuthMode::Resume && daemon::app::isRunning()) {
+                closeMenuAloneApmSession("pctl-resume");
                 Result resumeRc = daemon::app::resume();
                 switchu::FileLog::log("[action] parental auth → resume rc=0x%X", resumeRc);
                 if (R_SUCCEEDED(resumeRc)) {
                     g_systemHasForeground = false;
-                    switchu::pctl_honor::startPlayTimer();
+                    maybeStartPlayTimer("pctl-resume");
+                    switchu::daemon::presence::notifyStateChanged(true);
                     return true;
                 }
             }
-            daemon::menu_la::launch(smi::MenuStartMode::MainMenu, buildSystemStatus());
+            launchMenuWithRetry(smi::MenuStartMode::MainMenu, "pctl-done");
             return true;
         }
 
@@ -3828,16 +4403,38 @@ static bool handleAction(daemon::SystemAction& action) {
         }
 
         case daemon::SystemActionType::LaunchHomebrewFullRam: {
-            clearFullRamHomebrewEcs("re-launch");
+            if (switchu::pctl_honor::shouldBlockApplicationStart()) {
+                switchu::FileLog::log("[homebrew-fullram] launch blocked by pctl");
+                g_parentalLockActive.store(true);
+                recordOperationResult(action.requestId,
+                                      smi::SystemMessage::LaunchHomebrewFullRam,
+                                      MAKERESULT(Module_Libnx, LibnxError_BadInput), 0);
+                launchMenuWithRetry(smi::MenuStartMode::LockScreen, "pctl-fullram-block", 0, 1);
+                return true;
+            }
             const uint64_t donor = action.titleId ? action.titleId : findFullRamDonorTitleId();
             if (donor == 0) {
                 recordOperationResult(action.requestId,
                                       smi::SystemMessage::LaunchHomebrewFullRam,
                                       MAKERESULT(Module_Libnx, LibnxError_BadInput), 0);
-                daemon::menu_la::launch(smi::MenuStartMode::AppletReturn,
-                                        buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::AppletReturn, "fullram-no-donor");
                 return true;
             }
+            closeMenuAloneApmSession("homebrew-fullram");
+            // Terminate any existing running app FIRST while old hbl_chained.txt is
+            // still intact so exiting Full-RAM homebrew exits cleanly instead of
+            // falling through chainloader step 3.
+            if (daemon::app::isRunning()) {
+                const Result termRc = daemon::app::terminate();
+                if (R_FAILED(termRc)) {
+                    switchu::FileLog::log("[homebrew-fullram] pre-launch terminate FAIL: 0x%X", termRc);
+                    recordOperationResult(action.requestId,
+                                          smi::SystemMessage::LaunchHomebrewFullRam, termRc, donor);
+                    launchMenuWithRetry(smi::MenuStartMode::AppletReturn, "fullram-term-fail");
+                    return true;
+                }
+            }
+            clearFullRamHomebrewEcs("re-launch");
             Result rc = daemon::unregisterExternalContent(donor);
             switchu::FileLog::log("[homebrew-fullram] clear prior ECS donor=0x%016lX rc=0x%X",
                                   donor, rc);
@@ -3847,8 +4444,7 @@ static bool handleAction(daemon::SystemAction& action) {
                                       donor, rc);
                 recordOperationResult(action.requestId,
                                       smi::SystemMessage::LaunchHomebrewFullRam, rc, donor);
-                daemon::menu_la::launch(smi::MenuStartMode::AppletReturn,
-                                        buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::AppletReturn, "fullram-ecs-fail");
                 return true;
             }
             g_fullRamHomebrewDonorId = donor;
@@ -3860,10 +4456,11 @@ static bool handleAction(daemon::SystemAction& action) {
                 switchu::FileLog::log("[homebrew-fullram] launch FAIL donor=0x%016lX rc=0x%X",
                                       donor, rc);
                 clearFullRamHomebrewEcs("launch-fail");
-                daemon::menu_la::launch(smi::MenuStartMode::AppletReturn,
-                                        buildSystemStatus());
+                launchMenuWithRetry(smi::MenuStartMode::AppletReturn, "fullram-launch-fail");
             } else {
                 g_systemHasForeground = false;
+                maybeStartPlayTimer("homebrew-fullram");
+                switchu::daemon::presence::notifyStateChanged(true);
             }
             return true;
         }
@@ -3875,12 +4472,41 @@ static bool handleAction(daemon::SystemAction& action) {
                                   nroPath, action.homebrewFullRam ? 1 : 0);
 
             if (action.homebrewFullRam) {
+                if (switchu::pctl_honor::shouldBlockApplicationStart()) {
+                    switchu::FileLog::log("[action] Full-RAM homebrewWithArgs blocked by pctl");
+                    g_parentalLockActive.store(true);
+                    recordOperationResult(action.requestId,
+                                          smi::SystemMessage::LaunchHomebrewFullRam,
+                                          MAKERESULT(Module_Libnx, LibnxError_BadInput), 0);
+                    launchMenuWithRetry(smi::MenuStartMode::LockScreen, "pctl-fullram-args-block", 0, 1);
+                    return true;
+                }
                 const uint64_t donor = findFullRamDonorTitleId();
                 const bool isDirectHbmenu =
                     (std::strcmp(nroPath, "sdmc:/hbmenu.nro") == 0 ||
                      std::strcmp(nroPath, "/hbmenu.nro") == 0 ||
                      std::strcmp(nroPath, "hbmenu") == 0);
                 if (donor != 0) {
+                    closeMenuAloneApmSession("chrysalis-hb-args");
+                    // Terminate existing running app BEFORE clearing hbl_chained.txt or
+                    // staging new hbl_next.txt so the exiting Full-RAM app cannot consume
+                    // and delete the new hbl_next.txt in its dying PID!
+                    bool preTermOk = true;
+                    if (daemon::app::isRunning()) {
+                        const Result termRc = daemon::app::terminate();
+                        if (R_FAILED(termRc)) {
+                            switchu::FileLog::log(
+                                "[action] Full-RAM pre-launch terminate FAIL: 0x%X", termRc);
+                            recordOperationResult(action.requestId,
+                                                  smi::SystemMessage::LaunchHomebrewFullRam,
+                                                  termRc, donor);
+                            preTermOk = false;
+                        }
+                    }
+                    if (!preTermOk) {
+                        relaunchMenuAfterApplet("HomebrewTermFail");
+                        return true;
+                    }
                     clearFullRamHomebrewEcs("chrysalis-hb-args");
                     bool staged = true;
                     if (!isDirectHbmenu) {
@@ -3901,11 +4527,14 @@ static bool handleAction(daemon::SystemAction& action) {
                                 g_systemHasForeground = false;
                                 recordOperationResult(action.requestId,
                                                       smi::SystemMessage::LaunchHomebrewFullRam, rc, donor);
+                                maybeStartPlayTimer("chrysalis-hb-args");
+                                switchu::daemon::presence::notifyStateChanged(true);
                                 return true;
                             }
                             clearFullRamHomebrewEcs("chrysalis-hb-args-fail");
-                        } else if (!isDirectHbmenu) {
-                            restoreChainloaderState("ecs-reg-fail");
+                        } else {
+                            // Also removes stale active_fullram.txt and restores chainloader state.
+                            clearFullRamHomebrewEcs("ecs-reg-fail");
                         }
                         switchu::FileLog::log("[action] Full-RAM donor launch failed (donor=0x%016lX rc=0x%X)",
                                               donor, rc);
@@ -4042,7 +4671,7 @@ static bool handleAction(daemon::SystemAction& action) {
         }
 
         case daemon::SystemActionType::OpenWebBrowser: {
-            Result rc = launchWebBrowser(action.homebrewPath);
+            Result rc = launchWebBrowser(action.webUrl);
             recordOperationResult(action.requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchWebBrowser), rc);
             if (R_FAILED(rc))
                 switchu::FileLog::log("[action] WebBrowser FAIL: 0x%X", rc);
@@ -4052,18 +4681,7 @@ static bool handleAction(daemon::SystemAction& action) {
 
         case daemon::SystemActionType::OpenUserCreator: {
             switchu::FileLog::log("[applet] launching system user creator");
-            appletRequestToGetForeground();
-            g_foregroundAppletActive = true;
-            g_pendingForegroundAppletHome = false;
-            // pselShowUserCreator() first calls accountIsUserRegistrationRequestPermitted(),
-            // which acc denies us and turns into 0x6159; drive the applet directly instead.
-            PselUiSettings ui{};
-            Result rc = pselUiCreate(&ui, PselUiMode_UserCreator);
-            if (R_SUCCEEDED(rc))
-                rc = pselUiShow(&ui, nullptr);
-            if (rc == MAKERESULT(124, 1)) // nn::account::ResultCancelledByUser
-                rc = 0;
-            g_foregroundAppletActive = false;
+            const Result rc = runUserCreatorApplet();
             recordOperationResult(action.requestId,
                                   smi::SystemMessage::LaunchUserCreator, rc);
             if (R_FAILED(rc))
@@ -4090,19 +4708,36 @@ static bool consumeOneAction() {
 static void mainLoop() {
     handleGeneralChannel();
     while (handleAppletMessages()) {}
-    handleMenuCommand();
+    for (int cmdCount = 0; cmdCount < 16; ++cmdCount) {
+        if (g_powerSequenceStarted.load() || g_sleepInProgress.load())
+            break;
+        if (!handleMenuCommand())
+            break;
+    }
 
     // SPSM terminates the process asynchronously; during sleep stay completely
     // quiet until Wakeup (msg=26) or HOME wake (msg=20) clears g_sleepInProgress.
-    if (g_powerSequenceStarted.load() || g_sleepInProgress.load())
+    if (g_powerSequenceStarted.load() || g_sleepInProgress.load()) {
+        updateDeferBackgroundWork();
         return;
+    }
+
+    // Always check critical 0% battery voltage on PSM state changes, even
+    // during gameplay when the menu is not active.
+    if (g_psmVoltageCheckPending.exchange(false, std::memory_order_acq_rel)) {
+        if (checkCriticalBatteryShutdown("psm-event")) {
+            updateDeferBackgroundWork();
+            return;
+        }
+    }
 
     honorPlayTimerTick();
 
     bool didWork = false;
+    const uint64_t nowTick = armGetSystemTick();
 
     if (g_eventRefreshPending.load() && shouldDeferViewPolling()) {
-        g_eventPollCountdown = kViewPollIntervalTicks;
+        g_nextViewPollTick = nowTick + armNsToTicks(kViewPollIntervalNs);
         g_eventPollsRemaining = 1;
     } else if (g_eventRefreshPending.exchange(false)) {
         if (!g_initialEventSkipped) {
@@ -4114,7 +4749,7 @@ static void mainLoop() {
             switchu::FileLog::log("[views] app record event — starting poll");
             // First poll runs almost immediately (~50ms) so gamecard
             // insert/eject reflects on HOME right away (#252).
-            g_eventPollCountdown  = 5;
+            g_nextViewPollTick = nowTick + armNsToTicks(kViewPollInitialDelayNs);
             g_eventPollsRemaining = kViewPollAttempts;
         }
     }
@@ -4126,7 +4761,7 @@ static void mainLoop() {
         bool ok = false;
         if (!failed) {
             applyCatalogRebuildBookkeeping(g_asyncCatalog);
-            ok = finishCatalogRebuild(g_asyncCatalog, &catalogChanged);
+            ok = finishCatalogRebuild(g_asyncCatalog, &catalogChanged, /*allowDiskMetaLookup=*/false);
         }
         g_asyncCatalog = CatalogRebuildCtx{};
         g_asyncCatalogDone.store(false);
@@ -4183,8 +4818,12 @@ static void mainLoop() {
         }
     }
     if (g_controlCacheRefreshPending.load() && !controlCacheHoldActive() &&
+        !shouldDeferViewPolling() && !g_asyncCatalogInFlight.load() &&
         g_controlCacheRefreshPending.exchange(false)) {
         g_controlCacheHoldStartTick.store(0);
+        // Re-serialize applist.bin with newly cached real names & startup-user
+        // policy so Stage 1A instant boot never flashes hex TitleIDs.
+        rewriteAppCatalogFromLastSnapshot();
         if (daemon::menu_la::isActive())
             pushNotification(smi::MenuMessage::AppRecordsChanged);
         else
@@ -4192,8 +4831,8 @@ static void mainLoop() {
         didWork = true;
     }
     if (g_eventPollsRemaining > 0 && shouldDeferViewPolling()) {
-        g_eventPollCountdown = kViewPollIntervalTicks;
-    } else if (g_eventPollsRemaining > 0 && --g_eventPollCountdown == 0) {
+        g_nextViewPollTick = armGetSystemTick() + armNsToTicks(kViewPollIntervalNs);
+    } else if (g_eventPollsRemaining > 0 && armGetSystemTick() >= g_nextViewPollTick) {
         bool stopPolling = false;
         bool needFullReload = sendViewFlagsUpdates(&stopPolling);
         if (needFullReload) {
@@ -4202,12 +4841,16 @@ static void mainLoop() {
             // notifying the menu (pushing AppRecordsChanged here makes the menu
             // reload the stale catalog — #252).
             g_eventPollsRemaining = 0;
+            g_nextViewPollTick = 0;
         } else if (stopPolling) {
             g_eventPollsRemaining = 0;
+            g_nextViewPollTick = 0;
         } else {
             --g_eventPollsRemaining;
             if (g_eventPollsRemaining > 0)
-                g_eventPollCountdown = kViewPollIntervalTicks;
+                g_nextViewPollTick = armGetSystemTick() + armNsToTicks(kViewPollIntervalNs);
+            else
+                g_nextViewPollTick = 0;
         }
     }
     if (g_eventGcMountFailure.exchange(false)) {
@@ -4233,27 +4876,6 @@ static void mainLoop() {
             }
         }
     }
-    // Keep the request until a menu is actually there AND PSM answers. Clearing
-    // the flag on a failed query left HOME stuck at the widget's unknown→0%
-    // render until the next dock/undock PSM event.
-    if ((g_batteryRefreshPending.load() || g_batteryReadyPushesLeft > 0)
-        && daemon::menu_la::isActive()) {
-        if (pushBatteryStatusNotification(true)) {
-            g_batteryRefreshPending.store(false);
-            if (g_batteryReadyPushesLeft > 0)
-                --g_batteryReadyPushesLeft;
-        }
-    } else if (daemon::menu_la::isActive()) {
-        const uint64_t now = armGetSystemTick();
-        if (g_lastBatteryPollTick == 0
-            || armTicksToNs(now - g_lastBatteryPollTick) >= kBatteryHeartbeatNs) {
-            // Force every ~2 min so a missed InteractiveInData still reconciles
-            // even when PSM reports the same percent as the last successful push.
-            static uint8_t s_batteryHeartbeatGen = 0;
-            const bool forceReconcile = (++s_batteryHeartbeatGen % 4u) == 0u;
-            pushBatteryStatusNotification(forceReconcile);
-        }
-    }
 
     if (g_catalogChangedWhileMenuAway.load() && daemon::menu_la::isActive()) {
         g_catalogChangedWhileMenuAway.store(false);
@@ -4263,17 +4885,15 @@ static void mainLoop() {
         didWork = true;
     }
 
-    if (g_menuRelaunchCooldown > 0)
-        --g_menuRelaunchCooldown;
-    if (g_menuGfxRelaunchDelay > 0)
-        --g_menuGfxRelaunchDelay;
-    if (g_menuGfxAwaitingReady && g_menuGfxReadyWatchdog > 0)
-        --g_menuGfxReadyWatchdog;
+    const uint64_t checkTick = armGetSystemTick();
+    if (g_menuRelaunchCooldownUntilTick != 0 && checkTick >= g_menuRelaunchCooldownUntilTick)
+        g_menuRelaunchCooldownUntilTick = 0;
 
-    // Gfx-relaunch zombie: holder alive, never reached MenuReady. Tear down and
-    // stop auto-opening Album - another launch here was seen to cascade into vi.
+    // Boot / gfx-relaunch zombie watchdog (monotonic wall-clock deadline):
+    // holder alive, never reached MenuReady. Tear down and record boot strike.
     if (g_menuGfxAwaitingReady
-        && g_menuGfxReadyWatchdog == 0
+        && g_menuGfxReadyDeadlineTick != 0
+        && checkTick >= g_menuGfxReadyDeadlineTick
         && daemon::menu_la::hasHolder()
         && !g_menuReadyThisSession
         && !g_menuGfxRelaunchPending) {
@@ -4282,24 +4902,27 @@ static void mainLoop() {
             "[main] gfx ready watchdog; terminating hung menu try=%d/%d suspended=0x%016lX",
             g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries, suspended);
         g_menuGfxAwaitingReady = false;
+        g_menuGfxReadyDeadlineTick = 0;
         const Result termRc = daemon::menu_la::terminate(kMenuGfxWatchdogTerminateNs);
         switchu::FileLog::logCommit("[main] gfx ready watchdog terminate rc=0x%X", termRc);
         g_menuReadyThisSession = false;
         g_menuGfxRelaunchPending = false;
         if (g_menuGfxRelaunchTries < kMenuGfxRelaunchMaxTries)
             g_menuGfxRelaunchTries = kMenuGfxRelaunchMaxTries;
-        if (g_menuRelaunchCooldown < 500)
-            g_menuRelaunchCooldown = 500;
+        g_menuRelaunchCooldownUntilTick = armGetSystemTick() + armNsToTicks(kMenuRelaunchCooldownNs);
         switchu::FileLog::logCommit(
             "[main] gfx ready watchdog; NOT relaunching after hang (tries=%d/%d) "
             "press HOME again suspended=0x%016lX",
             g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries, suspended);
+        if (suspended == 0) {
+            recordBootStrikeAndAutoRecover("boot-ready-timeout");
+        }
         didWork = true;
     }
 
     if (daemon::menu_la::checkFinished()) {
         g_menuGfxAwaitingReady = false;
-        g_menuGfxReadyWatchdog = 0;
+        g_menuGfxReadyDeadlineTick = 0;
         const uint64_t runtimeNs = daemon::menu_la::lastRuntimeNs();
         const bool sawReady = g_menuReadyThisSession;
         g_menuReadyThisSession = false;
@@ -4311,18 +4934,28 @@ static void mainLoop() {
         char failStep[64] = {};
         Result failRc = 0;
         const bool haveGfxFail = !sawReady && readLastGfxFailMarker(failStep, sizeof(failStep), &failRc);
-        switchu::FileLog::logCommit(
-            "[main] menu exited (reason=%d runtime=%lums ready=%d suspended=0x%016lX "
-            "since_launch=%lums source=%s gfx_fail=%d step=%s rc=0x%X)",
-            (int)daemon::menu_la::exitReason(),
-            static_cast<unsigned long>(runtimeNs / 1'000'000ULL),
-            sawReady ? 1 : 0,
-            suspended,
-            sinceLaunchMs,
-            g_lastMenuLaunchSource ? g_lastMenuLaunchSource : "unknown",
-            haveGfxFail ? 1 : 0,
-            haveGfxFail ? failStep : "-",
-            haveGfxFail ? failRc : 0);
+        if (sawReady) {
+            switchu::FileLog::log(
+                "[main] menu exited (reason=%d runtime=%lums ready=1 suspended=0x%016lX "
+                "since_launch=%lums source=%s)",
+                (int)daemon::menu_la::exitReason(),
+                static_cast<unsigned long>(runtimeNs / 1'000'000ULL),
+                suspended,
+                sinceLaunchMs,
+                g_lastMenuLaunchSource ? g_lastMenuLaunchSource : "unknown");
+        } else {
+            switchu::FileLog::logCommit(
+                "[main] menu exited (reason=%d runtime=%lums ready=0 suspended=0x%016lX "
+                "since_launch=%lums source=%s gfx_fail=%d step=%s rc=0x%X)",
+                (int)daemon::menu_la::exitReason(),
+                static_cast<unsigned long>(runtimeNs / 1'000'000ULL),
+                suspended,
+                sinceLaunchMs,
+                g_lastMenuLaunchSource ? g_lastMenuLaunchSource : "unknown",
+                haveGfxFail ? 1 : 0,
+                haveGfxFail ? failStep : "-",
+                haveGfxFail ? failRc : 0);
+        }
 
         // Close Software handoff: menu is gone — same safe order as
         // replace-before-launch. Terminate then soft-return HOME.
@@ -4330,20 +4963,24 @@ static void mainLoop() {
             const uint64_t closingId = g_pendingTerminateAfterMenuExitTitle != 0
                 ? g_pendingTerminateAfterMenuExitTitle
                 : suspended;
+            const uint64_t closingReqId = g_pendingTerminateAfterMenuExitRequestId;
             g_pendingTerminateAfterMenuExit = false;
             g_pendingTerminateAfterMenuExitTitle = 0;
-            switchu::FileLog::logCommit(
+            g_pendingTerminateAfterMenuExitRequestId = 0;
+            g_actionQueue.clear();
+            switchu::FileLog::log(
                 "[main] terminate after menu exit title=0x%016lX", closingId);
             const Result termRc = daemon::app::terminate();
             clearFullRamHomebrewEcs("close-software");
-            switchu::FileLog::logCommit(
+            recordOperationResult(closingReqId, smi::SystemMessage::TerminateApplication,
+                                  termRc, closingId);
+            switchu::FileLog::log(
                 "[main] terminate-after-menu-exit rc=0x%X — AppletReturn", termRc);
             restoreNormalPerformance("close-software");
-            armCatalogHold(kCatalogHoldAfterAppExitNs);
-            noteMenuLaunch("close-software");
-            daemon::menu_la::launch(smi::MenuStartMode::AppletReturn,
-                                    buildSystemStatus());
-            didWork = true;
+            switchu::daemon::presence::notifyStateChanged(false);
+            launchMenuWithRetry(smi::MenuStartMode::AppletReturn,
+                                "close-software", kCatalogHoldAfterAppExitNs);
+            updateDeferBackgroundWork();
             // Skip gfx-relaunch / fast-exit handling for this intentional exit.
             return;
         }
@@ -4352,9 +4989,9 @@ static void mainLoop() {
         else
             g_menuFastExitCount = 0;
         if (g_menuFastExitCount >= 3) {
-            g_menuRelaunchCooldown = 500;
-            switchu::FileLog::log("[main] menu fast-exit guard active count=%d cooldown=%d",
-                                  g_menuFastExitCount, g_menuRelaunchCooldown);
+            g_menuRelaunchCooldownUntilTick = armGetSystemTick() + armNsToTicks(kMenuRelaunchCooldownNs);
+            switchu::FileLog::log("[main] menu fast-exit guard active count=%d cooldown_ms=5000",
+                                  g_menuFastExitCount);
             g_menuFastExitCount = 0;
         }
         // Exit before MenuReady:
@@ -4365,20 +5002,21 @@ static void mainLoop() {
             && runtimeNs < kMenuEarlyExitNs;
         const bool stickyGfxFailStop = !sawReady && haveGfxFail;
         if (softRetryCandidate
-            && g_menuRelaunchCooldown <= 0
+            && g_menuRelaunchCooldownUntilTick == 0
             && g_actionQueue.empty()
             && !g_pendingHomeMenuLaunch
             && !g_foregroundAppletActive
             && !g_menuGfxRelaunchPending
             && g_menuGfxRelaunchTries < kMenuGfxRelaunchMaxTries) {
             ++g_menuGfxRelaunchTries;
-            g_menuGfxRelaunchDelay = kMenuGfxRelaunchDelayTicksTry1;
+            g_menuGfxRelaunchAtTick = armGetSystemTick() + armNsToTicks(kMenuGfxRelaunchDelayNsTry1);
             g_menuGfxRelaunchPending = true;
             switchu::FileLog::logCommit(
                 "[main] menu died before ready; scheduling gfx relaunch try=%d/%d "
-                "delay_ticks=%d (~%dms) suspended=0x%016lX gfx_fail=0 runtime=%lums",
-                g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries, g_menuGfxRelaunchDelay,
-                g_menuGfxRelaunchDelay * 10, suspended,
+                "delay_ms=%lu suspended=0x%016lX gfx_fail=0 runtime=%lums",
+                g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries,
+                static_cast<unsigned long>(kMenuGfxRelaunchDelayNsTry1 / 1'000'000ULL),
+                suspended,
                 static_cast<unsigned long>(runtimeNs / 1'000'000ULL));
         } else if (sawReady) {
             g_menuGfxRelaunchTries = 0;
@@ -4386,15 +5024,14 @@ static void mainLoop() {
         } else if (stickyGfxFailStop || softRetryCandidate) {
             if (g_menuGfxRelaunchTries < kMenuGfxRelaunchMaxTries)
                 g_menuGfxRelaunchTries = kMenuGfxRelaunchMaxTries;
-            if (g_menuRelaunchCooldown < 500)
-                g_menuRelaunchCooldown = 500;
+            g_menuRelaunchCooldownUntilTick = armGetSystemTick() + armNsToTicks(kMenuRelaunchCooldownNs);
             switchu::FileLog::logCommit(
                 "[main] menu died before ready; NOT relaunching "
-                "(sticky_gfx_fail=%d tries=%d/%d cooldown=%d pending_home=%d "
+                "(sticky_gfx_fail=%d tries=%d/%d pending_home=%d "
                 "fg_applet=%d actions=%zu step=%s rc=0x%X) press HOME again "
                 "suspended=0x%016lX",
                 stickyGfxFailStop ? 1 : 0,
-                g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries, g_menuRelaunchCooldown,
+                g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries,
                 g_pendingHomeMenuLaunch ? 1 : 0, g_foregroundAppletActive ? 1 : 0,
                 g_actionQueue.size(),
                 haveGfxFail ? failStep : "-",
@@ -4404,8 +5041,7 @@ static void mainLoop() {
                 recordBootStrikeAndAutoRecover(stickyGfxFailStop ? "sticky-gfx-fail" : "menu-early-crash");
             }
         } else if (!sawReady) {
-            if (g_menuRelaunchCooldown < 500)
-                g_menuRelaunchCooldown = 500;
+            g_menuRelaunchCooldownUntilTick = armGetSystemTick() + armNsToTicks(kMenuRelaunchCooldownNs);
             switchu::FileLog::logCommit(
                 "[main] menu exited without ready; no gfx recovery "
                 "(runtime=%lums gfx_fail=0) suspended=0x%016lX",
@@ -4418,13 +5054,14 @@ static void mainLoop() {
     }
 
     if (g_menuGfxRelaunchPending
-        && g_menuGfxRelaunchDelay == 0
+        && armGetSystemTick() >= g_menuGfxRelaunchAtTick
         && !daemon::menu_la::hasHolder()
         && !g_pendingHomeMenuLaunch
         && !g_foregroundAppletActive
         && g_actionQueue.empty()
-        && g_menuRelaunchCooldown <= 0) {
+        && g_menuRelaunchCooldownUntilTick == 0) {
         g_menuGfxRelaunchPending = false;
+        g_menuGfxRelaunchAtTick = 0;
         switchu::FileLog::logCommit(
             "[main] gfx relaunch firing try=%d/%d suspended=0x%016lX settle_ms=%lu",
             g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries,
@@ -4432,7 +5069,7 @@ static void mainLoop() {
             static_cast<unsigned long>(kHomeMenuGfxFailSettleNs / 1'000'000ULL));
         g_menuReadyThisSession = false;
         g_menuGfxAwaitingReady = false;
-        g_menuGfxReadyWatchdog = 0;
+        g_menuGfxReadyDeadlineTick = 0;
         svcSleepThread(kHomeMenuGfxFailSettleNs);
         noteMenuLaunch("gfx-relaunch");
         const Result rc = daemon::menu_la::launch(smi::MenuStartMode::MainMenu,
@@ -4440,26 +5077,28 @@ static void mainLoop() {
         switchu::FileLog::logCommit("[main] gfx relaunch rc=0x%X", rc);
         if (R_SUCCEEDED(rc)) {
             g_menuGfxAwaitingReady = true;
-            g_menuGfxReadyWatchdog = kMenuGfxReadyWatchdogTicks;
+            g_menuGfxReadyDeadlineTick = armGetSystemTick() + armNsToTicks(kGfxRelaunchReadyWatchdogNs);
         } else {
             switchu::FileLog::logCommit(
                 "[main] gfx relaunch failed; NOT retrying automatically "
                 "(tries=%d/%d) press HOME again",
                 g_menuGfxRelaunchTries, kMenuGfxRelaunchMaxTries);
+            if (daemon::app::suspendedTitleId() == 0) {
+                recordBootStrikeAndAutoRecover("gfx-relaunch-failed");
+            }
         }
         didWork = true;
     }
 
     const bool consumedAction = consumeOneAction();
     didWork |= consumedAction;
-    didWork |= finishTerminateWorker();
 
-    // Skip while Close Software owns the Join (avoids racing the terminate worker).
-    if (!g_terminateWorkerBusy.load(std::memory_order_acquire)
-        && daemon::app::checkFinished()) {
+    if (daemon::app::checkFinished()) {
         switchu::FileLog::log("[main] app exited");
+        g_pendingHomeNeedFreshFg = false;
         clearFullRamHomebrewEcs("app-exit");
         restoreNormalPerformance("app-exit");
+        switchu::daemon::presence::notifyStateChanged(false);
         if (g_pendingHomeMenuLaunch) {
             switchu::FileLog::log("[main] app exited during foreground handoff");
         }
@@ -4470,19 +5109,28 @@ static void mainLoop() {
             pushNotification(smi::MenuMessage::ApplicationExited);
         } else if (!g_pendingHomeMenuLaunch) {
             // AppletReturn: leave splash + lean init + no cold-boot Lock.
-            armCatalogHold(kCatalogHoldAfterAppExitNs);
-            noteMenuLaunch("app-exit");
-            daemon::menu_la::launch(smi::MenuStartMode::AppletReturn, buildSystemStatus());
+            launchMenuWithRetry(smi::MenuStartMode::AppletReturn,
+                                "app-exit", kCatalogHoldAfterAppExitNs);
         }
         didWork = true;
     }
 
     // Exact CardsNX foreground handoff driver: wait for ChangeIntoForeground
     // (AE msg=1) before launching an AllForeground menu applet.
+    // When a running app had foreground at HOME-arm time (g_pendingHomeNeedFreshFg),
+    // ignore any stale cached g_systemHasForeground from menu teardown and always
+    // request foreground so AM cleanly suspends the app before launching HOME.
     if (!consumedAction && g_pendingHomeMenuLaunch && !g_sleepInProgress.load()
         && !daemon::menu_la::hasHolder() && !g_foregroundAppletActive
         && armGetSystemTick() >= g_pendingHomeMenuRetryAt) {
-        if (g_systemHasForeground) {
+        if (g_pendingHomeNeedFreshFg) {
+            g_pendingHomeNeedFreshFg = false;
+            g_systemHasForeground = false;
+            const Result fgRc = appletRequestToGetForeground();
+            g_pendingHomeMenuRetryAt = armGetSystemTick() + armNsToTicks(kHomeMenuRetryNs);
+            switchu::FileLog::log("[%s] HOME foreground request (fresh-fg) rc=0x%X",
+                                  g_pendingHomeMenuSource ? g_pendingHomeMenuSource : "home", fgRc);
+        } else if (g_systemHasForeground) {
             launchPendingHomeMenu();
         } else {
             const Result fgRc = appletRequestToGetForeground();
@@ -4501,7 +5149,7 @@ static void mainLoop() {
     }
 
     if (!didWork && !g_pendingHomeMenuLaunch && !g_sleepInProgress.load()
-        && g_menuRelaunchCooldown <= 0 && g_actionQueue.empty() &&
+        && g_menuRelaunchCooldownUntilTick == 0 && g_actionQueue.empty() &&
         !daemon::app::isRunning() && !daemon::menu_la::hasHolder() &&
         !g_foregroundAppletActive
         && !g_menuGfxRelaunchPending
@@ -4512,33 +5160,136 @@ static void mainLoop() {
         // do not treat it like StartupBoot (Lock + cold laggy init).
         switchu::FileLog::log("[main] no app/menu active; soft-relaunching menu (AppletReturn)");
         armCatalogHold(kCatalogHoldAfterAppExitNs);
+        g_menuReadyThisSession = false;
         noteMenuLaunch("soft-relaunch");
-        daemon::menu_la::launch(smi::MenuStartMode::AppletReturn, buildSystemStatus());
+        const Result relaunchRc = daemon::menu_la::launch(
+            smi::MenuStartMode::AppletReturn, buildSystemStatus());
+        if (R_FAILED(relaunchRc)) {
+            switchu::FileLog::logCommit("[main] soft-relaunch menu failed: 0x%X", relaunchRc);
+            g_menuRelaunchCooldownUntilTick =
+                armGetSystemTick() + armNsToTicks(kMenuRelaunchCooldownNs);
+            recordBootStrikeAndAutoRecover("soft-relaunch-menu-failed");
+        } else {
+            g_menuGfxAwaitingReady = true;
+            g_menuGfxReadyDeadlineTick =
+                armGetSystemTick() + armNsToTicks(kGfxRelaunchReadyWatchdogNs);
+        }
     }
 
     applyPendingMenuAlonePerformanceBump();
+    updateDeferBackgroundWork();
 }
 
-static bool mainLoopNeedsFastTick() {
+// Compute the exact minimum remaining timeout across all active monotonic
+// deadlines. Returns UINT64_MAX when idle or during gameplay with default
+// settings (pure event-driven wait, 0 Hz wakeups).
+static u64 computeMainWaitTimeoutNs() {
     if (g_powerSequenceStarted.load() || g_sleepInProgress.load())
-        return false;
-    if (g_pendingHomeMenuLaunch)
-        return true;
-    if (shouldDeferViewPolling()) {
-        return g_menuRelaunchCooldown > 0 || g_menuGfxRelaunchDelay > 0
-            || g_menuGfxRelaunchPending || g_menuGfxAwaitingReady
-            || !g_actionQueue.empty();
+        return UINT64_MAX;
+
+    u64 timeoutNs = UINT64_MAX;
+    const uint64_t now = armGetSystemTick();
+    auto clampDeadline = [&](uint64_t deadlineTick) {
+        if (deadlineTick == 0)
+            return;
+        if (deadlineTick <= now) {
+            timeoutNs = 0;
+            return;
+        }
+        const u64 remNs = armTicksToNs(deadlineTick - now);
+        if (remNs < timeoutNs)
+            timeoutNs = remNs;
+    };
+
+    if (g_asyncCatalogDone.load() || g_psmVoltageCheckPending.load())
+        timeoutNs = 0;
+
+    if (!g_actionQueue.empty() && !daemon::menu_la::hasHolder() && !g_foregroundAppletActive)
+        timeoutNs = 0;
+
+    if (g_pendingHomeMenuLaunch) {
+        if (!daemon::menu_la::hasHolder() && !g_foregroundAppletActive) {
+            if (g_pendingHomeMenuRetryAt == 0 || g_pendingHomeMenuRetryAt <= now)
+                timeoutNs = 0;
+            else
+                clampDeadline(g_pendingHomeMenuRetryAt);
+        }
+        if (g_pendingHomeMenuStartedAt != 0)
+            clampDeadline(g_pendingHomeMenuStartedAt + armNsToTicks(kHomeForegroundHandoffDeadlineNs));
     }
-    return g_eventPollsRemaining > 0
-        || (g_bootCatalogRebuildPending && !g_asyncCatalogInFlight.load())
-        || (g_appCatalogRefreshPending.load() && !g_asyncCatalogInFlight.load())
-        || g_asyncCatalogDone.load()
-        || g_controlCacheRefreshPending.load()
-        || g_menuRelaunchCooldown > 0
-        || g_menuGfxRelaunchDelay > 0
-        || g_menuGfxRelaunchPending
-        || g_menuGfxAwaitingReady
-        || !g_actionQueue.empty();
+
+    if ((g_pctlPlayTimerEnabled || g_parentalLockActive.load()) &&
+        ((daemon::app::isRunning() && daemon::app::hasForeground()) || g_parentalLockActive.load())) {
+        if (g_lastParentalPollTick == 0)
+            timeoutNs = 0;
+        else
+            clampDeadline(g_lastParentalPollTick + armNsToTicks(kParentalPollNs));
+    }
+
+    if (g_pendingMenuAlonePerfBump.load(std::memory_order_acquire) && !daemon::app::isRunning()) {
+        if (g_menuAlonePerfBumpNotBefore == 0)
+            timeoutNs = 0;
+        else
+            clampDeadline(g_menuAlonePerfBumpNotBefore);
+    }
+
+    if (g_menuGfxAwaitingReady && g_menuGfxReadyDeadlineTick != 0)
+        clampDeadline(g_menuGfxReadyDeadlineTick);
+
+    if (g_menuGfxRelaunchPending && g_menuGfxRelaunchAtTick != 0)
+        clampDeadline(g_menuGfxRelaunchAtTick);
+
+    if (g_menuRelaunchCooldownUntilTick != 0 &&
+        !daemon::app::isRunning() && !daemon::menu_la::hasHolder()) {
+        clampDeadline(g_menuRelaunchCooldownUntilTick);
+    }
+
+    if (g_gcMountRetryStartTick != 0 && daemon::menu_la::isActive())
+        clampDeadline(g_gcMountRetryStartTick + armNsToTicks(kGcMountRetryDelayNs));
+
+    if (!shouldDeferViewPolling()) {
+        if (g_eventPollsRemaining > 0 && g_nextViewPollTick != 0)
+            clampDeadline(g_nextViewPollTick);
+
+        if (g_controlCacheRefreshPending.load() && !g_asyncCatalogInFlight.load()) {
+            const uint64_t holdStart = g_controlCacheHoldStartTick.load();
+            if (holdStart != 0)
+                clampDeadline(holdStart + armNsToTicks(kControlCacheCoalesceNs));
+            else
+                timeoutNs = 0;
+        }
+
+        const bool wantCatalog =
+            (g_bootCatalogRebuildPending || g_appCatalogRefreshPending.load()) &&
+            !g_asyncCatalogInFlight.load();
+        if (wantCatalog) {
+            if (shouldDeferCatalogRebuild()) {
+                // Waiting on SetLockScreen (wakes immediately on commandEvent);
+                // cap wait at kMenuInitSettleMaxNs instead of spinning at 100 Hz.
+                if (daemon::menu_la::isActive() && g_menuReadyThisSession &&
+                    !g_menuLockScreenSeenThisSession && g_menuReadyTick != 0) {
+                    clampDeadline(g_menuReadyTick + armNsToTicks(kMenuInitSettleMaxNs));
+                }
+            } else if (catalogHoldRemainingNs() > 0) {
+                clampDeadline(g_catalogHoldStartTick + armNsToTicks(g_catalogHoldNs));
+            } else if (g_bootCatalogRebuildPending && !g_bootLockScreenSeen &&
+                       !g_appCatalogRefreshPending.load()) {
+                clampDeadline(g_bootCatalogScheduledTick + armNsToTicks(kBootRebuildMaxWaitNs));
+            } else {
+                timeoutNs = 0;
+            }
+        }
+    }
+
+    // Fallback poll if the active menu has no command event handle.
+    if (daemon::menu_la::isActive() && daemon::menu_la::commandEvent() == nullptr) {
+        if (timeoutNs > 50'000'000ULL)
+            timeoutNs = 50'000'000ULL;
+    }
+
+    if (timeoutNs == 0)
+        return 10'000'000ULL; // 10ms floor prevents any accidental 0-ns busy spin
+    return timeoutNs;
 }
 
 static void waitForMainWork() {
@@ -4556,10 +5307,8 @@ static void waitForMainWork() {
         waiters[waiterCount++] = waiterForEvent(commandEvent);
     if (Event* menuStateEvent = daemon::menu_la::stateChangedEvent())
         waiters[waiterCount++] = waiterForEvent(menuStateEvent);
-    if (!g_terminateWorkerBusy.load(std::memory_order_acquire)) {
-        if (Event* appStateEvent = daemon::app::stateChangedEvent())
-            waiters[waiterCount++] = waiterForEvent(appStateEvent);
-    }
+    if (Event* appStateEvent = daemon::app::stateChangedEvent())
+        waiters[waiterCount++] = waiterForEvent(appStateEvent);
 
     if (waiterCount == 0) {
         svcSleepThread(1'000'000'000ULL);
@@ -4567,9 +5316,7 @@ static void waitForMainWork() {
     }
 
     s32 signalledIndex = -1;
-    const u64 timeout = mainLoopNeedsFastTick()
-        ? 10'000'000ULL
-        : 1'000'000'000ULL;
+    const u64 timeout = computeMainWaitTimeoutNs();
     static Result s_lastWaitFailure = 0;
     static uint32_t s_waitFailureRepeatCount = 0;
     const Result rc = waitObjects(&signalledIndex, waiters, waiterCount, timeout);
@@ -4599,6 +5346,7 @@ static void waitForMainWork() {
 
 
 static Thread g_eventThread = {};
+static UEvent g_eventStopEvent = {};
 static std::atomic<bool> g_eventRunning{false};
 
 static void eventManagerThreadFunc(void* arg) {
@@ -4641,38 +5389,41 @@ static void eventManagerThreadFunc(void* arg) {
         switchu::FileLog::log("[event] PSM unavailable; battery events disabled");
     }
 
-    while (g_eventRunning.load()) {
+    Waiter waiters[4]{};
+    s32 waiterCount = 0;
+    const s32 stopIdx = waiterCount;
+    waiters[waiterCount++] = waiterForUEvent(&g_eventStopEvent);
+    const s32 recordIdx = waiterCount;
+    waiters[waiterCount++] = waiterForEvent(&recordEvent);
+    s32 gcIdx = -1;
+    if (hasGcEvent) {
+        gcIdx = waiterCount;
+        waiters[waiterCount++] = waiterForEvent(&gcMountFailEvent);
+    }
+    s32 psmIdx = -1;
+    if (hasPsmEvent) {
+        psmIdx = waiterCount;
+        waiters[waiterCount++] = waiterForEvent(&psmSession.StateChangeEvent);
+    }
+
+    while (g_eventRunning.load(std::memory_order_acquire)) {
         s32 evIdx = -1;
-        Result waitRc;
-        if (hasGcEvent && hasPsmEvent) {
-            waitRc = waitMulti(&evIdx, 1'000'000'000ULL,
-                waiterForEvent(&recordEvent),
-                waiterForEvent(&gcMountFailEvent),
-                waiterForEvent(&psmSession.StateChangeEvent));
-        } else if (hasGcEvent) {
-            waitRc = waitMulti(&evIdx, 1'000'000'000ULL,
-                waiterForEvent(&recordEvent),
-                waiterForEvent(&gcMountFailEvent));
-        } else if (hasPsmEvent) {
-            waitRc = waitMulti(&evIdx, 1'000'000'000ULL,
-                waiterForEvent(&recordEvent),
-                waiterForEvent(&psmSession.StateChangeEvent));
-        } else {
-            waitRc = waitMulti(&evIdx, 1'000'000'000ULL,
-                waiterForEvent(&recordEvent));
+        const Result waitRc = waitObjects(&evIdx, waiters, waiterCount, UINT64_MAX);
+        if (R_FAILED(waitRc)) {
+            svcSleepThread(50'000'000ULL);
+            continue;
         }
+        if (evIdx == stopIdx || !g_eventRunning.load(std::memory_order_acquire))
+            break;
 
-        if (waitRc == KERNELRESULT(TimedOut)) continue;
-        if (R_FAILED(waitRc)) continue;
-
-        if (evIdx == 0) {
+        if (evIdx == recordIdx) {
             eventClear(&recordEvent);
             switchu::FileLog::log("[event] ApplicationRecordUpdateSystemEvent fired");
 
             g_appCatalogRefreshPending.store(true);
             g_eventRefreshPending.store(true);
             ueventSignal(&g_mainWakeEvent);
-        } else if (evIdx == 1 && hasGcEvent) {
+        } else if (evIdx == gcIdx) {
             eventClear(&gcMountFailEvent);
 
             Result failRc = switchu::ns::getLastGameCardMountFailure();
@@ -4681,11 +5432,10 @@ static void eventManagerThreadFunc(void* arg) {
             g_eventGcMountRc.store(failRc);
             g_eventGcMountFailure.store(true);
             ueventSignal(&g_mainWakeEvent);
-        } else if ((hasGcEvent && hasPsmEvent && evIdx == 2) ||
-                   (!hasGcEvent && hasPsmEvent && evIdx == 1)) {
+        } else if (evIdx == psmIdx) {
             eventClear(&psmSession.StateChangeEvent);
             switchu::FileLog::log("[event] PSM state change fired");
-            g_batteryRefreshPending.store(true);
+            g_psmVoltageCheckPending.store(true, std::memory_order_release);
             ueventSignal(&g_mainWakeEvent);
         }
 
@@ -4702,17 +5452,18 @@ static bool g_eventStarted = false;
 
 static Result startEventManager() {
     if (g_eventStarted) return 0;
-    g_eventRunning.store(true);
+    ueventCreate(&g_eventStopEvent, true);
+    g_eventRunning.store(true, std::memory_order_release);
     Result rc = threadCreate(&g_eventThread, eventManagerThreadFunc, nullptr,
                              nullptr, 0x4000, 0x2C, -2);
     if (R_FAILED(rc)) {
-        g_eventRunning.store(false);
+        g_eventRunning.store(false, std::memory_order_release);
         switchu::FileLog::log("[event] threadCreate FAIL: 0x%X", rc);
         return rc;
     }
     rc = threadStart(&g_eventThread);
     if (R_FAILED(rc)) {
-        g_eventRunning.store(false);
+        g_eventRunning.store(false, std::memory_order_release);
         switchu::FileLog::log("[event] threadStart FAIL: 0x%X", rc);
         threadClose(&g_eventThread);
         return rc;
@@ -4724,7 +5475,8 @@ static Result startEventManager() {
 
 static void stopEventManager() {
     if (!g_eventStarted) return;
-    g_eventRunning.store(false);
+    g_eventRunning.store(false, std::memory_order_release);
+    ueventSignal(&g_eventStopEvent);
     threadWaitForExit(&g_eventThread);
     threadClose(&g_eventThread);
     g_eventStarted = false;
@@ -4740,27 +5492,38 @@ static void controlCacheThreadFunc(void* arg) {
     switchu::FileLog::log("[control-cache] thread alive");
     switchu::control_cache::ensureDirectory();
 
-    while (g_controlCacheRunning.load()) {
-        // Control-data reads also write icon/meta files. Defer them while a
-        // game owns the foreground so they cannot contend with LayeredFS I/O.
-        if (shouldDeferViewPolling()) {
-            svcSleepThread(500'000'000ULL);
-            continue;
-        }
-
-        uint64_t titleId = 0;
-        if (!popControlCacheTitle(titleId)) {
+    while (g_controlCacheRunning.load(std::memory_order_acquire)) {
+        // Check queue emptiness and published deferral flag BEFORE waking —
+        // park at 0 Hz when idle, while a game has foreground, or if SD was ejected.
+        if (!hasPendingControlCacheTitles() ||
+            g_deferBackgroundWork.load(std::memory_order_acquire) ||
+            g_sdCardRemoved.load(std::memory_order_acquire)) {
             waitSingle(waiterForUEvent(&g_controlCacheWakeEvent), UINT64_MAX);
             continue;
         }
 
-        if (titleId == 0 || switchu::control_cache::hasMeta(titleId))
+        uint64_t titleId = 0;
+        if (!popControlCacheTitle(titleId))
             continue;
 
-        auto* controlData = new NsApplicationControlData();
+        if (titleId == 0)
+            continue;
+
+        // Load existing SD .meta into RAM cache on this background thread (off main).
+        if (lookupControlMeta(titleId).present) {
+            if (!g_controlCacheRefreshPending.exchange(true))
+                g_controlCacheHoldStartTick.store(armGetSystemTick());
+            ueventSignal(&g_mainWakeEvent);
+            continue;
+        }
+
+        // Allocate the 147 KiB control buffers from newlib's heap via _calloc_r
+        // (keeps them off Stratosphere's allocator and prevents GCC null-check elision).
+        auto* controlData = static_cast<NsApplicationControlData*>(
+            _calloc_r(_REENT, 1, sizeof(NsApplicationControlData)));
         if (!controlData) {
             switchu::FileLog::log("[control-cache] alloc FAIL title=0x%016lX", titleId);
-            svcSleepThread(250'000'000ULL);
+            waitSingle(waiterForUEvent(&g_controlCacheWakeEvent), 250'000'000ULL);
             continue;
         }
 
@@ -4776,7 +5539,8 @@ static void controlCacheThreadFunc(void* arg) {
         // ControlData2. Keep the legacy data if no slot has a name either.
         if (R_FAILED(rc) || controlSize < sizeof(NacpStruct)
             || !switchu::control_cache::hasTitleName(*controlData)) {
-            auto* alternate = new NsApplicationControlData();
+            auto* alternate = static_cast<NsApplicationControlData*>(
+                _calloc_r(_REENT, 1, sizeof(NsApplicationControlData)));
             for (u8 acdIndex = 1; alternate && acdIndex <= 3; ++acdIndex) {
                 u64 alternateSize = 0;
                 u32 unk = 0;
@@ -4798,10 +5562,12 @@ static void controlCacheThreadFunc(void* arg) {
                     break;
                 }
             }
-            delete alternate;
+            if (alternate)
+                _free_r(_REENT, alternate);
         }
         const uint64_t elapsedMs = armTicksToNs(armGetSystemTick() - startTick) / 1'000'000ULL;
-        if (R_SUCCEEDED(rc) && controlSize >= sizeof(NacpStruct)) {
+        if (R_SUCCEEDED(rc) && controlSize >= sizeof(NacpStruct) &&
+            !g_sdCardRemoved.load(std::memory_order_acquire)) {
             const bool ok = switchu::control_cache::writeFromControlData(
                 titleId,
                 *controlData,
@@ -4813,6 +5579,9 @@ static void controlCacheThreadFunc(void* arg) {
                                   ok ? 1 : 0);
             if (ok) {
                 invalidateControlMeta(titleId);
+                // Populate RAM meta cache immediately on this background thread so
+                // rewriteAppCatalogFromLastSnapshot() on main writes the real name.
+                lookupControlMeta(titleId);
                 if (!g_controlCacheRefreshPending.exchange(true))
                     g_controlCacheHoldStartTick.store(armGetSystemTick());
                 ueventSignal(&g_mainWakeEvent);
@@ -4825,7 +5594,7 @@ static void controlCacheThreadFunc(void* arg) {
                                   static_cast<unsigned long>(elapsedMs));
         }
 
-        delete controlData;
+        _free_r(_REENT, controlData);
         svcSleepThread(10'000'000ULL);
     }
 
@@ -4833,16 +5602,20 @@ static void controlCacheThreadFunc(void* arg) {
 }
 
 static Result startControlCacheWorker() {
-    g_controlCacheRunning.store(true);
+    if (g_controlCacheStarted)
+        return 0;
+    g_controlCacheRunning.store(true, std::memory_order_release);
     Result rc = threadCreate(&g_controlCacheThread, controlCacheThreadFunc, nullptr,
                              nullptr, 0x10000, 0x2D, -2);
     if (R_FAILED(rc)) {
+        g_controlCacheRunning.store(false, std::memory_order_release);
         switchu::FileLog::log("[control-cache] threadCreate FAIL: 0x%X", rc);
         return rc;
     }
 
     rc = threadStart(&g_controlCacheThread);
     if (R_FAILED(rc)) {
+        g_controlCacheRunning.store(false, std::memory_order_release);
         switchu::FileLog::log("[control-cache] threadStart FAIL: 0x%X", rc);
         threadClose(&g_controlCacheThread);
         return rc;
@@ -4856,7 +5629,7 @@ static Result startControlCacheWorker() {
 static void stopControlCacheWorker() {
     if (!g_controlCacheStarted)
         return;
-    g_controlCacheRunning.store(false);
+    g_controlCacheRunning.store(false, std::memory_order_release);
     ueventSignal(&g_controlCacheWakeEvent);
     threadWaitForExit(&g_controlCacheThread);
     threadClose(&g_controlCacheThread);
@@ -4866,103 +5639,8 @@ static void stopControlCacheWorker() {
 
 static Thread g_catalogViewsThread = {};
 
-// Close Software worker — keeps SMI/main responsive while RequestExit/Join run.
-static Thread g_terminateThread = {};
-static Result g_terminateWorkerResult = 0;
-static uint64_t g_terminateWorkerTitleId = 0;
-
-static void terminateThreadFunc(void* arg) {
-    (void)arg;
-    g_terminateWorkerResult = daemon::app::terminate();
-    g_terminateWorkerDone.store(true, std::memory_order_release);
-    ueventSignal(&g_mainWakeEvent);
-}
-
-static Result startTerminateWorker(uint64_t titleId) {
-    if (g_terminateWorkerBusy.load(std::memory_order_acquire)) {
-        switchu::FileLog::log("[app] terminate already in flight title=0x%016lX",
-                              g_terminateWorkerTitleId);
-        return MAKERESULT(Module_Libnx, 0x1FD);
-    }
-    if (titleId == 0 && !daemon::app::isRunning()) {
-        switchu::FileLog::log("[app] terminate ignored — nothing running");
-        return 0;
-    }
-
-    g_terminateWorkerBusy.store(true, std::memory_order_release);
-    g_terminateWorkerDone.store(false, std::memory_order_release);
-    g_terminateWorkerResult = 0;
-    g_terminateWorkerTitleId = titleId;
-    switchu::FileLog::log("[app] terminate worker start title=0x%016lX", titleId);
-
-    Result rc = threadCreate(&g_terminateThread, terminateThreadFunc, nullptr,
-                             nullptr, 0x10000, 0x2D, -2);
-    if (R_SUCCEEDED(rc))
-        rc = threadStart(&g_terminateThread);
-    if (R_FAILED(rc)) {
-        g_terminateWorkerBusy.store(false, std::memory_order_release);
-        switchu::FileLog::log("[app] terminate worker FAIL: 0x%X — sync fallback", rc);
-        const Result termRc = daemon::app::terminate();
-        restoreNormalPerformance("terminate-sync");
-        if (R_SUCCEEDED(termRc)) {
-            armCatalogHold(kCatalogHoldAfterAppExitNs);
-            if (daemon::menu_la::isActive())
-                pushNotification(smi::MenuMessage::ApplicationExited);
-            else {
-                noteMenuLaunch("terminate-sync-return");
-                daemon::menu_la::launch(smi::MenuStartMode::AppletReturn,
-                                        buildSystemStatus());
-            }
-        }
-        return termRc;
-    }
-    return 0;
-}
-
-static bool finishTerminateWorker() {
-    if (!g_terminateWorkerDone.load(std::memory_order_acquire))
-        return false;
-    g_terminateWorkerDone.store(false, std::memory_order_release);
-    threadWaitForExit(&g_terminateThread);
-    threadClose(&g_terminateThread);
-    g_terminateThread = {};
-
-    const Result rc = g_terminateWorkerResult;
-    const uint64_t titleId = g_terminateWorkerTitleId;
-    g_terminateWorkerBusy.store(false, std::memory_order_release);
-    clearFullRamHomebrewEcs("terminate-worker");
-    switchu::FileLog::log("[app] terminate worker done title=0x%016lX rc=0x%X menu_active=%d",
-                          titleId, rc, daemon::menu_la::isActive() ? 1 : 0);
-    // Critical: when the menu stays resident through Close Software we never
-    // hit checkFinished()'s app-exit path or a fresh MenuReady. FastLoad boost
-    // then outlives the title and HOME crawls (~10fps) until a later relaunch.
-    restoreNormalPerformance("terminate-done");
-
-    if (R_SUCCEEDED(rc)) {
-        armCatalogHold(kCatalogHoldAfterAppExitNs);
-        if (daemon::menu_la::isActive()) {
-            // Ideal Close Software path: menu stayed up — just clear suspended.
-            pushNotification(smi::MenuMessage::ApplicationExited);
-        } else {
-            // Menu died during terminate (or Close raced a holder exit). Soft
-            // return like HOME / applet handoff — leave splash, no Lock.
-            noteMenuLaunch("terminate-return");
-            daemon::menu_la::launch(smi::MenuStartMode::AppletReturn,
-                                    buildSystemStatus());
-        }
-    } else if (daemon::menu_la::isActive()) {
-        pushNotification(smi::MenuMessage::OperationFailed, titleId,
-                         static_cast<uint32_t>(rc));
-    } else {
-        armCatalogHold(kCatalogHoldAfterAppExitNs);
-        noteMenuLaunch("terminate-fail-return");
-        daemon::menu_la::launch(smi::MenuStartMode::AppletReturn, buildSystemStatus());
-    }
-    return true;
-}
-
-// Runs ns list + application-view query for a posted rebuild; bookkeeping and
-// applist publish stay on the main thread.
+// Runs ns list + application-view query + SD .meta pre-warm for a posted rebuild;
+// bookkeeping and applist publish stay on the main thread (pure RAM lookup).
 static void catalogViewsThreadFunc(void* arg) {
     (void)arg;
     while (g_catalogViewsRunning.load()) {
@@ -4989,6 +5667,14 @@ static void catalogViewsThreadFunc(void* arg) {
                                        g_asyncCatalog.knownViews);
         }
         g_asyncCatalog.viewsDoneMs = elapsedMsSince(g_asyncCatalog.startedAt);
+        // Pre-warm RAM meta cache off the main thread so finishCatalogRebuild
+        // and enqueueControlCacheRecords never open SD .meta files on main.
+        for (const auto& rec : g_asyncCatalog.records) {
+            if (!g_catalogViewsRunning.load())
+                break;
+            if (rec.id != 0)
+                lookupControlMeta(rec.id);
+        }
         g_asyncCatalogDone.store(true);
         ueventSignal(&g_mainWakeEvent);
     }
@@ -5034,6 +5720,7 @@ int main(int argc, char* argv[]) {
 
     loadHomeSettleOverride();
     restoreChainloaderState("daemon-boot");
+    refreshPctlPlayTimerEnabled();
 
     // Cold boot used to block here for 3-6s (per-title ns + SD reads) before the
     // menu was even launched. If last session's applist.bin is usable, launch
@@ -5062,17 +5749,19 @@ int main(int argc, char* argv[]) {
     if (R_FAILED(rc))
         switchu::FileLog::log("[daemon] clock worker failed: 0x%X (non-fatal)", rc);
 
-    switchu::daemon::presence::start();
+    switchu::daemon::presence::startIfEnabled();
 
     // Pre-increment boot strikes BEFORE launching menu so even a silent GPU hang/panic
     // that never returns to mainLoop counts toward 3-strike auto-recovery. Cleared on MenuReady!
     if (!recordBootStrikeAndAutoRecover("startup-boot-begin")) {
         switchu::FileLog::log("[daemon] launching Chrysalis menu...");
+        g_menuReadyThisSession = false;
         noteMenuLaunch("startup-boot");
         rc = daemon::menu_la::launch(smi::MenuStartMode::StartupBoot, buildSystemStatus());
         if (R_SUCCEEDED(rc)) {
             g_menuGfxAwaitingReady = true;
-            g_menuGfxReadyWatchdog = kMenuGfxReadyWatchdogTicks;
+            g_menuGfxReadyDeadlineTick =
+                armGetSystemTick() + armNsToTicks(kBootReadyWatchdogNs);
         } else {
             switchu::FileLog::logCommit("[daemon] menu launch failed: 0x%X", rc);
             recordBootStrikeAndAutoRecover("startup-menu-launch-failed");
@@ -5084,6 +5773,7 @@ int main(int argc, char* argv[]) {
         waitForMainWork();
     }
 
+    closeMenuAloneApmSession("daemon-shutdown");
     switchu::daemon::presence::stop();
     stopEventManager();
     stopCatalogViewsWorker();

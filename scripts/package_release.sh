@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.0.0}"
+VERSION="${1:-2.2.0}"
 OUT_DIR="${ROOT}/dist"
 STAGE="${OUT_DIR}/sd_stage"
 ZIP_PATH="${OUT_DIR}/Chrysalis-NX-v${VERSION}.zip"
@@ -58,6 +58,9 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
     for root, dirs, files in os.walk("."):
         dirs.sort()
         files.sort()
+        if not dirs and not files and root != ".":
+            arc = os.path.relpath(root, ".") + "/"
+            zf.writestr(arc, b"")
         for f in files:
             p = os.path.join(root, f)
             arc = os.path.relpath(p, ".")

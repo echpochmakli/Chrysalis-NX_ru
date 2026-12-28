@@ -23,8 +23,9 @@
 
 namespace nxui::image {
 
+constexpr int       kMaxSide   = 16384;
 constexpr long long kMaxPixels = 3840LL * 2160;
-constexpr long long kBigPixels = 2LL * 1024 * 1024;
+constexpr long long kBigPixels = 1024LL * 1024; // serialize 1920x620, 1080p, 4K decodes
 
 // Held around a decode of w x h: waits while another big one runs.
 class BigDecode {
@@ -47,15 +48,16 @@ public:
     BigDecode& operator=(const BigDecode&) = delete;
 
 private:
-    static std::mutex& mutex() { static std::mutex m; return m; }
-    static std::condition_variable& cv() { static std::condition_variable c; return c; }
+    // Immortal singletons so lingering background threads never UAF on static destruction.
+    static std::mutex& mutex() { static auto* m = new std::mutex(); return *m; }
+    static std::condition_variable& cv() { static auto* c = new std::condition_variable(); return *c; }
     static bool& running() { static bool r = false; return r; }
     bool m_big;
 };
 
 // False (with a log line) for a size that can't or shouldn't be decoded.
 inline bool sizeAllowed(int w, int h, const char* what) {
-    if (w <= 0 || h <= 0) {
+    if (w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide) {
         std::printf("[image] refused %dx%d: %s\n", w, h, what ? what : "?");
         return false;
     }

@@ -1,12 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <memory>
 
 #ifdef NXUI_BACKEND_DEKO3D
 #include <deko3d.hpp>
+#include <malloc.h>
 #include <switch.h>
 #else
 // SDL2 backend — forward declare what we need
@@ -23,21 +25,71 @@ inline constexpr uint32_t kGpuAlign = DK_MEMBLOCK_ALIGNMENT;   // 0x1000
 
 struct GpuPool {
     dk::UniqueMemBlock block;
+    void*    ownedStorage = nullptr;
     uint32_t size  = 0;
     uint32_t used  = 0;
     void*    cpuBase = nullptr;
     DkGpuAddr gpuBase = 0;
 
+    GpuPool() = default;
+    ~GpuPool() { reset(); }
+    GpuPool(const GpuPool&) = delete;
+    GpuPool& operator=(const GpuPool&) = delete;
+    GpuPool(GpuPool&& o) noexcept
+        : block(std::move(o.block))
+        , ownedStorage(o.ownedStorage)
+        , size(o.size), used(o.used)
+        , cpuBase(o.cpuBase), gpuBase(o.gpuBase) {
+        o.ownedStorage = nullptr;
+        o.size = o.used = 0;
+        o.cpuBase = nullptr;
+        o.gpuBase = 0;
+    }
+    GpuPool& operator=(GpuPool&& o) noexcept {
+        if (this != &o) {
+            reset();
+            block = std::move(o.block);
+            ownedStorage = o.ownedStorage;
+            size = o.size;
+            used = o.used;
+            cpuBase = o.cpuBase;
+            gpuBase = o.gpuBase;
+            o.ownedStorage = nullptr;
+            o.size = o.used = 0;
+            o.cpuBase = nullptr;
+            o.gpuBase = 0;
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        // Destroy dk::MemBlock (nvAddressSpaceUnmap + nvMapClose) BEFORE freeing backing RAM!
+        block = {};
+        if (ownedStorage) {
+            std::free(ownedStorage);
+            ownedStorage = nullptr;
+        }
+        size = 0;
+        used = 0;
+        cpuBase = nullptr;
+        gpuBase = 0;
+    }
+
     bool create(dk::Device dev, uint32_t sz, uint32_t flags) {
-        size = (sz + kGpuAlign - 1) & ~(kGpuAlign - 1);
-        block = dk::MemBlockMaker{dev, size}.setFlags(flags).create();
+        reset();
+        if (sz == 0 || sz > UINT32_MAX - (kGpuAlign - 1)) return false;
+        const uint32_t aligned = (sz + kGpuAlign - 1) & ~(kGpuAlign - 1);
+        // Allocate backing RAM ourselves via memalign and hand it to setStorage()
+        // so OOM returns false cleanly instead of deko3d's svcBreak(2359-0003)!
+        void* mem = ::memalign(kGpuAlign, aligned);
+        if (!mem) return false;
+        block = dk::MemBlockMaker{dev, aligned}.setFlags(flags).setStorage(mem).create();
         if (!block) {
-            size = 0;
-            used = 0;
-            cpuBase = nullptr;
-            gpuBase = 0;
+            std::free(mem);
             return false;
         }
+        ownedStorage = mem;
+        size = aligned;
         if (flags & DkMemBlockFlags_CpuUncached)
             cpuBase = block.getCpuAddr();
         gpuBase = block.getGpuAddr();
@@ -79,6 +131,8 @@ public:
 
     int  beginFrame();
     void endFrame();
+    void abortFrame();
+    bool isFrameActive() const { return m_frameActive; }
     void waitIdle();
 
     /// Present every `interval` vblanks (1 = 60 Hz, 2 = a steady 30 Hz for an
@@ -131,6 +185,11 @@ public:
     void*     idxCpuAddr(int frame)   const { return m_dataPool.cpuAddr(m_idxOff[frame]); }
     DkGpuAddr vsUboGpuAddr(int frame) const { return m_dataPool.gpuAddr(m_vsUboOff[frame]); }
     void*     vsUboCpuAddr(int frame) const { return m_dataPool.cpuAddr(m_vsUboOff[frame]); }
+    DkGpuAddr offscreenVsUboGpuAddr() const { return m_dataPool.gpuAddr(m_offVsUboOff); }
+    void*     offscreenVsUboCpuAddr() const { return m_dataPool.cpuAddr(m_offVsUboOff); }
+    DkGpuAddr basicFsUboGpuAddr(bool textured) const {
+        return m_dataPool.gpuAddr(m_basicFsUboOff[textured ? 1 : 0]);
+    }
     DkGpuAddr fsUboGpuAddr(int frame) const { return m_dataPool.gpuAddr(m_fsUboOff[frame]); }
     void*     fsUboCpuAddr(int frame) const { return m_dataPool.cpuAddr(m_fsUboOff[frame]); }
     DkGpuAddr nextFsUboGpuAddr(int frame) {
@@ -139,6 +198,45 @@ public:
         return m_dataPool.gpuAddr(m_fsUboOff[frame] + index * FS_UBO_SIZE);
     }
     void resetFsUboRing(int frame) { m_fsUboRingPos[frame] = 0; }
+
+    struct OwnedMemBlock {
+        dk::UniqueMemBlock block;
+        void* storage = nullptr;
+
+        OwnedMemBlock() = default;
+        OwnedMemBlock(dk::UniqueMemBlock&& b, void* s = nullptr) noexcept
+            : block(std::move(b)), storage(s) {}
+        ~OwnedMemBlock() { reset(); }
+        OwnedMemBlock(const OwnedMemBlock&) = delete;
+        OwnedMemBlock& operator=(const OwnedMemBlock&) = delete;
+        OwnedMemBlock(OwnedMemBlock&& o) noexcept
+            : block(std::move(o.block)), storage(o.storage) {
+            o.storage = nullptr;
+        }
+        OwnedMemBlock& operator=(OwnedMemBlock&& o) noexcept {
+            if (this != &o) {
+                reset();
+                block = std::move(o.block);
+                storage = o.storage;
+                o.storage = nullptr;
+            }
+            return *this;
+        }
+        OwnedMemBlock& operator=(std::nullptr_t) noexcept {
+            reset();
+            return *this;
+        }
+        void reset() noexcept {
+            block = {};
+            if (storage) {
+                std::free(storage);
+                storage = nullptr;
+            }
+        }
+        explicit operator bool() const noexcept { return (bool)block; }
+        operator DkMemBlock() const noexcept { return static_cast<DkMemBlock>(block); }
+        operator dk::MemBlock() const noexcept { return block; }
+    };
 
     struct ImageAlloc {
         dk::MemBlock block;
@@ -149,10 +247,12 @@ public:
     ImageAlloc allocImageFromPool(uint32_t size, uint32_t alignment = 0);
     void resetImagePool();
     dk::UniqueMemBlock allocImageMemory(uint32_t size);
+    OwnedMemBlock      allocImageMemoryOwned(uint32_t size);
     void freeImageMemory(uint32_t size);
     // Defer destruction of a texture's dk::MemBlock by 4 frames so evictions
     // and Hero/Logo swaps NEVER stall the UI thread with gpu.waitIdle().
     void deferFreeImageMemory(dk::UniqueMemBlock&& block, uint32_t size);
+    void deferFreeImageMemory(OwnedMemBlock&& mem, uint32_t size);
     void pumpRetiredImageMemory(bool forceAll = false);
     uint64_t retiredImageMemoryBytes() const { return m_retiredMemBytes; }
     static size_t freeHeapBytes();
@@ -208,7 +308,17 @@ public:
     bool uploadTexture(dk::Image& dst, const void* pixels, uint32_t size, uint32_t width, uint32_t height);
     void beginTextureUploadBatch();
     void endTextureUploadBatch();
+    void abortTextureUploadBatch();
     void waitForTextureUploads();
+
+    struct TextureUploadBatchGuard {
+        GpuDevice& gpu;
+        bool active = true;
+        explicit TextureUploadBatchGuard(GpuDevice& g) : gpu(g) { gpu.beginTextureUploadBatch(); }
+        ~TextureUploadBatchGuard() { if (active) gpu.endTextureUploadBatch(); }
+        TextureUploadBatchGuard(const TextureUploadBatchGuard&) = delete;
+        TextureUploadBatchGuard& operator=(const TextureUploadBatchGuard&) = delete;
+    };
 
     static constexpr int NUM_OFFSCREEN = 3;
     dk::Image&       offscreenImage(int i)       { return m_offImages[i]; }
@@ -243,6 +353,10 @@ public:
     void setAllocationHeadroom(uint64_t) {}
     uint64_t frameCount() const { return 0; }
     bool captureLastApplicationRgba(std::vector<uint8_t>&, int&, int&) { return false; }
+    void beginTextureUploadBatch() {}
+    void endTextureUploadBatch() {}
+    void abortTextureUploadBatch() {}
+    void waitForTextureUploads() {}
 #endif
 
 private:
@@ -263,9 +377,11 @@ private:
     bool createFramebuffers();
     bool createDepthStencil();
     bool createOffscreenTargets();
-    bool hasSafeProcessHeadroom(uint32_t bytes) const;
+    bool hasSafeProcessHeadroom(uint32_t bytes, bool probeMemalign = true) const;
     void waitForUploadSlot(int idx);
     void flushUploadSlot(int idx);
+    void flushPendingUploadBatch();
+    void deferFreeImageMemoryImpl(dk::UniqueMemBlock&& block, void* storage, uint32_t size) noexcept;
 
     dk::UniqueDevice    m_dev;
     dk::UniqueQueue     m_queue;
@@ -291,13 +407,16 @@ private:
     // Per-slot fences: signalled in endFrame, waited in beginFrame, so that
     // the CPU never overwrites command/vertex memory the GPU is still reading.
     dk::Fence  m_frameFences[NUM_FB];
-    bool       m_uploadBatchActive = false;
+    uint32_t   m_uploadBatchDepth = 0;
+    bool       m_uploadSlotPrepared = false;
     unsigned   m_uploadBatchCount = 0;
     uint64_t   m_frameCount = 0;
 
     uint32_t m_vtxOff[NUM_FB] {};
     uint32_t m_idxOff[NUM_FB] {};
     uint32_t m_vsUboOff[NUM_FB] {};
+    uint32_t m_offVsUboOff = 0;
+    uint32_t m_basicFsUboOff[2] {};
     uint32_t m_fsUboOff[NUM_FB] {};
     uint32_t m_fsUboRingPos[NUM_FB] {};
     uint32_t m_imgDescOff = 0;
@@ -313,14 +432,14 @@ private:
 
     static constexpr uint32_t kImageChunkSize = 2u * 1024u * 1024u;
     struct ImagePoolChunk {
-        dk::UniqueMemBlock block;
+        OwnedMemBlock mem;
         uint32_t size = 0;
         uint32_t used = 0;
     };
     std::vector<ImagePoolChunk> m_imageChunks;
 
     struct RetiredMemBlock {
-        dk::UniqueMemBlock block;
+        OwnedMemBlock mem;
         uint32_t size = 0;
         uint64_t readyFrame = 0;
     };
@@ -329,6 +448,7 @@ private:
     SDL_Window*   m_sdlWindow   = nullptr;
     SDL_Renderer* m_sdlRenderer = nullptr;
 #endif
+    bool m_frameActive = false;
     int m_slot = -1;
 };
 

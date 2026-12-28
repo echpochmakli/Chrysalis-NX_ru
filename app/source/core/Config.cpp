@@ -3,6 +3,7 @@
 #include <switchu/sd_commit.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
@@ -74,42 +75,67 @@ struct AsyncConfigWriter {
     bool hasPending = false;
     bool writing = false;
     bool stop = false;
+    bool permanentlyStopped = false;
     uint64_t lastSize = 0;
     uint64_t lastHash = 0;
     bool hasWrittenSig = false;
 
+    ~AsyncConfigWriter() {
+        shutdown();
+    }
+
     static bool writeAtomicDisk(const std::string& serialized, uint64_t& outSz, uint64_t& outHash) {
         const std::string tmpPath = std::string(Config::kConfigPath) + ".tmp";
         const std::string bakPath = std::string(Config::kConfigPath) + ".bak";
-        std::ofstream out(tmpPath, std::ios::trunc);
-        if (!out.is_open()) return false;
-        out << serialized << '\n';
-        out.flush();
-        const bool good = out.good();
-        out.close();
         std::error_code ec;
-        if (!good) {
-            fs::remove(tmpPath, ec);
-            return false;
+        {
+            std::ofstream out(tmpPath, std::ios::trunc);
+            if (!out.is_open()) return false;
+            out << serialized << '\n';
+            out.flush();
+            out.close();
+            if (out.fail()) {
+                fs::remove(tmpPath, ec);
+                return false;
+            }
         }
-        if (fs::exists(Config::kConfigPath, ec)) {
+        bool movedToBak = false;
+        const bool hadExisting = fs::exists(Config::kConfigPath, ec) && !ec;
+        if (hadExisting) {
+            ec.clear();
             fs::remove(bakPath, ec);
             ec.clear();
             fs::rename(Config::kConfigPath, bakPath, ec);
+            if (ec) {
+                ec.clear();
+                fs::remove(tmpPath, ec);
+                return false;
+            }
+            movedToBak = true;
         }
         ec.clear();
         fs::rename(tmpPath, Config::kConfigPath, ec);
-        if (!ec) {
-            switchu::commitSdCard("chrysalis_config");
-            fs::remove(bakPath, ec);
-            computeFileSig(Config::kConfigPath, outSz, outHash);
-            return true;
+        if (ec) {
+            // Roll back .bak -> live and remove .tmp so config is never lost!
+            if (movedToBak) {
+                ec.clear();
+                fs::rename(bakPath, Config::kConfigPath, ec);
+            }
+            ec.clear();
+            fs::remove(tmpPath, ec);
+            return false;
         }
-        return false;
+        const bool committed = switchu::commitSdCard("chrysalis_config");
+        if (committed && movedToBak) {
+            ec.clear();
+            fs::remove(bakPath, ec);
+        }
+        computeBufferSig(serialized, true, outSz, outHash);
+        return true;
     }
 
     void ensureStartedLocked() {
-        if (worker.joinable()) return;
+        if (worker.joinable() || permanentlyStopped) return;
         stop = false;
         worker = std::thread([this]() {
             moveToWorkerCores();
@@ -150,29 +176,48 @@ struct AsyncConfigWriter {
     }
 
     void enqueue(std::string serialized) {
-        std::lock_guard<std::mutex> lk(mu);
+        std::unique_lock<std::mutex> lk(mu);
+        if (permanentlyStopped) {
+            // Never respawn a worker thread after permanent shutdown; persist synchronously.
+            uint64_t sz = 0, h = 0;
+            lk.unlock();
+            const bool ok = writeAtomicDisk(serialized, sz, h);
+            if (ok) {
+                std::lock_guard<std::mutex> lk2(mu);
+                lastSize = sz;
+                lastHash = h;
+                hasWrittenSig = true;
+            }
+            return;
+        }
         ensureStartedLocked();
         pendingJson = std::move(serialized);
         hasPending = true;
+        lk.unlock();
         cv.notify_one();
     }
 
     void flush(uint64_t& outSz, uint64_t& outHash, bool& outHasSig) {
         std::unique_lock<std::mutex> lk(mu);
-        doneCv.wait(lk, [this]() { return !hasPending && !writing; });
+        doneCv.wait(lk, [this]() { return !worker.joinable() || (!hasPending && !writing); });
         outSz = lastSize;
         outHash = lastHash;
         outHasSig = hasWrittenSig;
     }
 
     void shutdown() {
+        std::thread toJoin;
         {
             std::unique_lock<std::mutex> lk(mu);
-            doneCv.wait(lk, [this]() { return !hasPending && !writing; });
+            doneCv.wait(lk, [this]() { return !worker.joinable() || (!hasPending && !writing); });
             stop = true;
+            permanentlyStopped = true;
+            if (worker.joinable()) {
+                toJoin = std::move(worker);
+            }
         }
         cv.notify_all();
-        if (worker.joinable()) worker.join();
+        if (toJoin.joinable()) toJoin.join();
     }
 };
 
@@ -199,12 +244,39 @@ void Config::rebuildLookupSets() {
 void Config::load() {
     ensureDirsOnce();
 
-    sgdbApiKey.clear();
-    raUsername.clear();
-    raApiKey.clear();
-    customLockWallpaper.clear();
+    // Flush any in-flight async save first so load() never races writeAtomicDisk().
+    {
+        uint64_t wSz = 0, wHash = 0;
+        bool wHas = false;
+        cfgWriter().flush(wSz, wHash, wHas);
+    }
 
-    auto tryParseFile = [&](const std::string& path) -> bool {
+    auto readInt = [](const nlohmann::json& obj, const char* key, int defVal) -> int {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_number_integer()) return it->get<int>();
+        return defVal;
+    };
+    auto readBool = [](const nlohmann::json& obj, const char* key, bool defVal) -> bool {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_boolean()) return it->get<bool>();
+        return defVal;
+    };
+    auto readFloat = [](const nlohmann::json& obj, const char* key, float defVal) -> float {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_number()) {
+            const float v = it->get<float>();
+            if (std::isfinite(v)) return v;
+        }
+        return defVal;
+    };
+    auto readString = [](const nlohmann::json& obj, const char* key, const std::string& defVal = {}) -> std::string {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_string()) return it->get<std::string>();
+        return defVal;
+    };
+
+    // Parse into an isolated Config tmp so type/parse errors can NEVER leave *this half-mutated!
+    auto tryParseFile = [&](const std::string& path, Config& out) -> bool {
         std::ifstream in(path);
         if (!in.is_open()) return false;
         try {
@@ -212,208 +284,154 @@ void Config::load() {
             in >> j;
             if (!j.is_object()) return false;
 
-            if (j.contains("visual_mode") && j["visual_mode"].is_number_integer()) {
-                int m = std::clamp(j["visual_mode"].get<int>(), 0, 2);
-                visualMode = static_cast<VisualMode>(m);
-            }
-            if (j.contains("layout_mode") && j["layout_mode"].is_number_integer()) {
-                int l = std::clamp(j["layout_mode"].get<int>(), 0, 3);
-                layoutMode = static_cast<HomeLayoutMode>(l);
-            }
-            if (j.contains("sort_mode") && j["sort_mode"].is_number_integer()) {
-                int sm = std::clamp(j["sort_mode"].get<int>(), 0, 4);
-                sortMode = static_cast<SortMode>(sm);
-            }
-            if (j.contains("preferred_browser") && j["preferred_browser"].is_number_integer()) {
-                int bc = std::clamp(j["preferred_browser"].get<int>(), 0, 5);
-                preferredBrowser = static_cast<BrowserChoice>(bc);
-            }
-            if (j.contains("shelf_rows") && j["shelf_rows"].is_number_integer()) {
-                shelfRows = std::clamp(j["shelf_rows"].get<int>(), 1, 2);
-            }
-            if (j.contains("clock_24h") && j["clock_24h"].is_boolean())
-                use24HourClock = j["clock_24h"].get<bool>();
-            if (j.contains("show_homebrew_folder") && j["show_homebrew_folder"].is_boolean())
-                showHomebrewFolder = j["show_homebrew_folder"].get<bool>();
-            if (j.contains("show_ports_retro_on_home") && j["show_ports_retro_on_home"].is_boolean())
-                showPortsRetroOnHome = j["show_ports_retro_on_home"].get<bool>();
-            const int cfgVer = j.value("config_version", 1);
-            if (cfgVer >= 2 && j.contains("auto_fetch_sgdb") && j["auto_fetch_sgdb"].is_boolean())
-                autoFetchSgdb = j["auto_fetch_sgdb"].get<bool>();
-            else
-                autoFetchSgdb = false;
-            if (j.contains("auto_check_updates") && j["auto_check_updates"].is_boolean())
-                autoCheckUpdates = j["auto_check_updates"].get<bool>();
-            if (j.contains("auto_day_night_theme") && j["auto_day_night_theme"].is_boolean())
-                autoDayNightTheme = j["auto_day_night_theme"].get<bool>();
-            if (j.contains("lock_screen_enabled") && j["lock_screen_enabled"].is_boolean())
-                lockScreenEnabled = j["lock_screen_enabled"].get<bool>();
-            if (j.contains("show_soc_temp_pill") && j["show_soc_temp_pill"].is_boolean())
-                showSocTempPill = j["show_soc_temp_pill"].get<bool>();
-            if (j.contains("hero_high_quality") && j["hero_high_quality"].is_boolean())
-                heroHighQuality = j["hero_high_quality"].get<bool>();
-            if (j.contains("gift_wrap_new_installs") && j["gift_wrap_new_installs"].is_boolean())
-                giftWrapNewInstalls = j["gift_wrap_new_installs"].get<bool>();
-            if (j.contains("enable_sfx") && j["enable_sfx"].is_boolean())
-                enableSfx = j["enable_sfx"].get<bool>();
-            if (j.contains("enable_bgm") && j["enable_bgm"].is_boolean())
-                enableBgm = j["enable_bgm"].get<bool>();
-            if (j.contains("sfx_volume") && j["sfx_volume"].is_number())
-                sfxVolume = std::clamp(j["sfx_volume"].get<float>(), 0.f, 1.f);
-            if (j.contains("bgm_volume") && j["bgm_volume"].is_number())
-                bgmVolume = std::clamp(j["bgm_volume"].get<float>(), 0.f, 1.f);
+            out = Config{};
+
+            out.visualMode       = static_cast<VisualMode>(std::clamp(readInt(j, "visual_mode", static_cast<int>(out.visualMode)), 0, 2));
+            out.layoutMode       = static_cast<HomeLayoutMode>(std::clamp(readInt(j, "layout_mode", static_cast<int>(out.layoutMode)), 0, 3));
+            out.sortMode         = static_cast<SortMode>(std::clamp(readInt(j, "sort_mode", static_cast<int>(out.sortMode)), 0, 4));
+            out.preferredBrowser = static_cast<BrowserChoice>(std::clamp(readInt(j, "preferred_browser", static_cast<int>(out.preferredBrowser)), 0, 5));
+            out.shelfRows        = std::clamp(readInt(j, "shelf_rows", out.shelfRows), 1, 2);
+
+            out.use24HourClock       = readBool(j, "clock_24h", out.use24HourClock);
+            out.showHomebrewFolder   = readBool(j, "show_homebrew_folder", out.showHomebrewFolder);
+            out.showPortsRetroOnHome = readBool(j, "show_ports_retro_on_home", out.showPortsRetroOnHome);
+            const int cfgVer         = readInt(j, "config_version", 1);
+            out.autoFetchSgdb        = (cfgVer >= 2) ? readBool(j, "auto_fetch_sgdb", false) : false;
+            out.autoCheckUpdates     = readBool(j, "auto_check_updates", out.autoCheckUpdates);
+            out.autoDayNightTheme    = readBool(j, "auto_day_night_theme", out.autoDayNightTheme);
+            out.lockScreenEnabled    = readBool(j, "lock_screen_enabled", out.lockScreenEnabled);
+            out.showSocTempPill      = readBool(j, "show_soc_temp_pill", out.showSocTempPill);
+            out.heroHighQuality      = readBool(j, "hero_high_quality", out.heroHighQuality);
+            out.giftWrapNewInstalls  = readBool(j, "gift_wrap_new_installs", out.giftWrapNewInstalls);
+            out.enableSfx            = readBool(j, "enable_sfx", out.enableSfx);
+            out.enableBgm            = readBool(j, "enable_bgm", out.enableBgm);
+            out.sfxVolume            = std::clamp(readFloat(j, "sfx_volume", out.sfxVolume), 0.f, 1.f);
+            out.bgmVolume            = std::clamp(readFloat(j, "bgm_volume", out.bgmVolume), 0.f, 1.f);
 
             // v2.0 visual, artwork, audio & QoL settings (backward compatible defaults)
-            if (j.contains("adaptive_accent_glow") && j["adaptive_accent_glow"].is_boolean())
-                adaptiveAccentGlow = j["adaptive_accent_glow"].get<bool>();
-            if (j.contains("show_now_playing_pill") && j["show_now_playing_pill"].is_boolean())
-                showNowPlayingPill = j["show_now_playing_pill"].get<bool>();
-            if (j.contains("show_fft_visualizer") && j["show_fft_visualizer"].is_boolean())
-                showFftVisualizer = j["show_fft_visualizer"].get<bool>();
-            if (j.contains("zero_key_art_fallback") && j["zero_key_art_fallback"].is_boolean())
-                zeroKeyArtFallback = j["zero_key_art_fallback"].get<bool>();
-            if (j.contains("oled_idle_dim") && j["oled_idle_dim"].is_boolean())
-                oledIdleDim = j["oled_idle_dim"].get<bool>();
-            if (j.contains("media_volume") && j["media_volume"].is_number())
-                mediaVolume = std::clamp(j["media_volume"].get<float>(), 0.f, 1.f);
-            if (j.contains("custom_lock_wallpaper") && j["custom_lock_wallpaper"].is_string())
-                customLockWallpaper = j["custom_lock_wallpaper"].get<std::string>();
-            if (j.contains("return_anim_style") && j["return_anim_style"].is_number_integer())
-                returnAnimStyle = std::clamp(j["return_anim_style"].get<int>(), 0, 2);
+            out.adaptiveAccentGlow   = readBool(j, "adaptive_accent_glow", out.adaptiveAccentGlow);
+            out.showNowPlayingPill   = readBool(j, "show_now_playing_pill", out.showNowPlayingPill);
+            out.showFftVisualizer    = readBool(j, "show_fft_visualizer", out.showFftVisualizer);
+            out.zeroKeyArtFallback   = readBool(j, "zero_key_art_fallback", out.zeroKeyArtFallback);
+            out.oledIdleDim          = readBool(j, "oled_idle_dim", out.oledIdleDim);
+            out.mediaVolume          = std::clamp(readFloat(j, "media_volume", out.mediaVolume), 0.f, 1.f);
+            out.customLockWallpaper  = readString(j, "custom_lock_wallpaper", out.customLockWallpaper);
+            out.returnAnimStyle      = std::clamp(readInt(j, "return_anim_style", out.returnAnimStyle), 0, 2);
 
             // v2.0 iiSU / Chrysalis / OG Nintendo audio, aesthetic & QoL settings
-            if (j.contains("sfx_pack") && j["sfx_pack"].is_number_integer())
-                sfxPack = std::clamp(j["sfx_pack"].get<int>(), 0, 5);
-            if (j.contains("ambient_bgm_mode") && j["ambient_bgm_mode"].is_number_integer())
-                ambientBgmMode = std::clamp(j["ambient_bgm_mode"].get<int>(), 0, 2);
-            if (j.contains("accent_preset") && j["accent_preset"].is_number_integer())
-                accentPreset = std::clamp(j["accent_preset"].get<int>(), 0, 5);
-            if (j.contains("grid_columns") && j["grid_columns"].is_number_integer())
-                gridColumns = std::clamp(j["grid_columns"].get<int>(), 4, 7);
-            if (j.contains("folder_placement") && j["folder_placement"].is_number_integer())
-                folderPlacement = std::clamp(j["folder_placement"].get<int>(), 0, 2);
-            if (j.contains("show_category_pills") && j["show_category_pills"].is_boolean())
-                showCategoryPills = j["show_category_pills"].get<bool>();
-            if (j.contains("tactile_haptics") && j["tactile_haptics"].is_boolean())
-                tactileHaptics = j["tactile_haptics"].get<bool>();
-            if (j.contains("zl_zr_page_skip") && j["zl_zr_page_skip"].is_boolean())
-                zlZrPageSkip = j["zl_zr_page_skip"].get<bool>();
-            if (j.contains("folder_peek_icons") && j["folder_peek_icons"].is_boolean())
-                folderPeekIcons = j["folder_peek_icons"].get<bool>();
-            if (j.contains("show_platform_badges") && j["show_platform_badges"].is_boolean())
-                showPlatformBadges = j["show_platform_badges"].get<bool>();
-            if (j.contains("show_greeting_banner") && j["show_greeting_banner"].is_boolean())
-                showGreetingBanner = j["show_greeting_banner"].get<bool>();
-            if (j.contains("music_service") && j["music_service"].is_number_integer())
-                musicService = std::clamp(j["music_service"].get<int>(), 0, 1);
+            out.sfxPack              = std::clamp(readInt(j, "sfx_pack", out.sfxPack), 0, 5);
+            out.ambientBgmMode       = std::clamp(readInt(j, "ambient_bgm_mode", out.ambientBgmMode), 0, 2);
+            out.accentPreset         = std::clamp(readInt(j, "accent_preset", out.accentPreset), 0, 5);
+            out.gridColumns          = std::clamp(readInt(j, "grid_columns", out.gridColumns), 4, 7);
+            out.folderPlacement      = std::clamp(readInt(j, "folder_placement", out.folderPlacement), 0, 2);
+            out.showCategoryPills    = readBool(j, "show_category_pills", out.showCategoryPills);
+            out.tactileHaptics       = readBool(j, "tactile_haptics", out.tactileHaptics);
+            out.zlZrPageSkip         = readBool(j, "zl_zr_page_skip", out.zlZrPageSkip);
+            out.folderPeekIcons      = readBool(j, "folder_peek_icons", out.folderPeekIcons);
+            out.showPlatformBadges   = readBool(j, "show_platform_badges", out.showPlatformBadges);
+            out.showGreetingBanner   = readBool(j, "show_greeting_banner", out.showGreetingBanner);
+            out.musicService         = std::clamp(readInt(j, "music_service", out.musicService), 0, 1);
 
-            if (j.contains("active_theme_pack") && j["active_theme_pack"].is_string())
-                activeThemePack = j["active_theme_pack"].get<std::string>();
-            if (j.contains("sgdb_api_key") && j["sgdb_api_key"].is_string())
-                sgdbApiKey = j["sgdb_api_key"].get<std::string>();
-            if (j.contains("ra_username") && j["ra_username"].is_string())
-                raUsername = j["ra_username"].get<std::string>();
-            if (j.contains("ra_api_key") && j["ra_api_key"].is_string())
-                raApiKey = j["ra_api_key"].get<std::string>();
-            if (j.contains("default_user_uid") && j["default_user_uid"].is_string())
-                defaultUserUidHex = j["default_user_uid"].get<std::string>();
-            if (j.contains("discord_rpc_enabled") && j["discord_rpc_enabled"].is_boolean())
-                discordRpcEnabled = j["discord_rpc_enabled"].get<bool>();
-            if (j.contains("discord_companion_url") && j["discord_companion_url"].is_string())
-                discordCompanionUrl = j["discord_companion_url"].get<std::string>();
-            if (j.contains("discord_webhook_url") && j["discord_webhook_url"].is_string())
-                discordWebhookUrl = j["discord_webhook_url"].get<std::string>();
-            if (j.contains("discord_bot_token") && j["discord_bot_token"].is_string())
-                discordBotToken = j["discord_bot_token"].get<std::string>();
-            if (j.contains("discord_channel_id") && j["discord_channel_id"].is_string())
-                discordChannelId = j["discord_channel_id"].get<std::string>();
+            out.activeThemePack      = readString(j, "active_theme_pack", out.activeThemePack);
+            out.sgdbApiKey           = readString(j, "sgdb_api_key", out.sgdbApiKey);
+            out.raUsername           = readString(j, "ra_username", out.raUsername);
+            out.raApiKey             = readString(j, "ra_api_key", out.raApiKey);
+            out.defaultUserUidHex    = readString(j, "default_user_uid", out.defaultUserUidHex);
+            out.discordRpcEnabled    = readBool(j, "discord_rpc_enabled", out.discordRpcEnabled);
+            out.discordCompanionUrl  = readString(j, "discord_companion_url", out.discordCompanionUrl);
+            out.discordWebhookUrl    = readString(j, "discord_webhook_url", out.discordWebhookUrl);
+            out.discordBotToken      = readString(j, "discord_bot_token", out.discordBotToken);
+            out.discordChannelId     = readString(j, "discord_channel_id", out.discordChannelId);
 
-            favoriteTitleIds.clear();
-            if (j.contains("favorites") && j["favorites"].is_array()) {
-                for (const auto& item : j["favorites"]) {
+            if (auto it = j.find("favorites"); it != j.end() && it->is_array()) {
+                for (const auto& item : *it) {
                     if (item.is_string()) {
                         try {
-                            favoriteTitleIds.push_back(std::stoull(item.get<std::string>(), nullptr, 16));
+                            out.favoriteTitleIds.push_back(std::stoull(item.get<std::string>(), nullptr, 16));
                         } catch (...) {}
                     } else if (item.is_number_unsigned()) {
-                        favoriteTitleIds.push_back(item.get<uint64_t>());
+                        out.favoriteTitleIds.push_back(item.get<uint64_t>());
                     }
                 }
             }
-            hiddenKeys.clear();
-            if (j.contains("hidden_keys") && j["hidden_keys"].is_array()) {
-                for (const auto& item : j["hidden_keys"]) {
-                    if (item.is_string() && !item.get<std::string>().empty())
-                        hiddenKeys.push_back(item.get<std::string>());
+            if (auto it = j.find("hidden_keys"); it != j.end() && it->is_array()) {
+                for (const auto& item : *it) {
+                    if (item.is_string()) {
+                        std::string s = item.get<std::string>();
+                        if (!s.empty()) out.hiddenKeys.push_back(std::move(s));
+                    }
                 }
             }
-            customNames.clear();
-            if (j.contains("custom_names") && j["custom_names"].is_object()) {
-                for (auto& [k, v] : j["custom_names"].items()) {
-                    if (v.is_string() && !v.get<std::string>().empty())
-                        customNames[k] = v.get<std::string>();
+            if (auto it = j.find("custom_names"); it != j.end() && it->is_object()) {
+                for (const auto& [k, v] : it->items()) {
+                    if (v.is_string()) {
+                        std::string s = v.get<std::string>();
+                        if (!s.empty()) out.customNames[k] = std::move(s);
+                    }
                 }
             }
-            customFolders.clear();
-            if (j.contains("custom_folders") && j["custom_folders"].is_array()) {
-                for (const auto& fo : j["custom_folders"]) {
+            if (auto it = j.find("custom_folders"); it != j.end() && it->is_array()) {
+                for (const auto& fo : *it) {
                     if (!fo.is_object()) continue;
                     CustomFolder cf;
-                    cf.name = fo.value("name", "");
+                    cf.name = readString(fo, "name");
                     if (cf.name.empty()) continue;
-                    if (fo.contains("keys") && fo["keys"].is_array()) {
-                        for (const auto& k : fo["keys"]) {
-                            if (k.is_string() && !k.get<std::string>().empty())
-                                cf.keys.push_back(k.get<std::string>());
+                    if (auto kit = fo.find("keys"); kit != fo.end() && kit->is_array()) {
+                        for (const auto& k : *kit) {
+                            if (k.is_string()) {
+                                std::string s = k.get<std::string>();
+                                if (!s.empty()) cf.keys.push_back(std::move(s));
+                            }
                         }
                     }
-                    customFolders.push_back(std::move(cf));
+                    out.customFolders.push_back(std::move(cf));
                 }
             }
-            customOrder.clear();
-            if (j.contains("custom_order") && j["custom_order"].is_array()) {
-                for (const auto& item : j["custom_order"]) {
-                    if (item.is_string() && !item.get<std::string>().empty())
-                        customOrder.push_back(item.get<std::string>());
+            if (auto it = j.find("custom_order"); it != j.end() && it->is_array()) {
+                for (const auto& item : *it) {
+                    if (item.is_string()) {
+                        std::string s = item.get<std::string>();
+                        if (!s.empty()) out.customOrder.push_back(std::move(s));
+                    }
                 }
             }
-            customFolderOrders.clear();
-            if (j.contains("custom_folder_orders") && j["custom_folder_orders"].is_object()) {
-                for (auto& [fk, arr] : j["custom_folder_orders"].items()) {
+            if (auto it = j.find("custom_folder_orders"); it != j.end() && it->is_object()) {
+                for (const auto& [fk, arr] : it->items()) {
                     if (fk.empty() || !arr.is_array()) continue;
                     std::vector<std::string> keys;
                     for (const auto& item : arr) {
-                        if (item.is_string() && !item.get<std::string>().empty())
-                            keys.push_back(item.get<std::string>());
+                        if (item.is_string()) {
+                            std::string s = item.get<std::string>();
+                            if (!s.empty()) keys.push_back(std::move(s));
+                        }
                     }
-                    if (!keys.empty()) customFolderOrders[fk] = std::move(keys);
+                    if (!keys.empty()) out.customFolderOrders[fk] = std::move(keys);
                 }
             }
-            heroCrops.clear();
-            if (j.contains("hero_crops") && j["hero_crops"].is_object()) {
-                for (auto& [k, v] : j["hero_crops"].items()) {
+            if (auto it = j.find("hero_crops"); it != j.end() && it->is_object()) {
+                for (const auto& [k, v] : it->items()) {
                     if (!v.is_object()) continue;
                     HeroCrop hc;
-                    hc.panX = std::clamp(v.value("panX", 0.0f), -0.45f, 0.45f);
-                    hc.panY = std::clamp(v.value("panY", 0.0f), -0.45f, 0.45f);
-                    hc.zoom = std::clamp(v.value("zoom", 1.0f), 1.0f, 1.85f);
-                    hc.dim  = std::clamp(v.value("dim",  0.0f), 0.0f, 0.65f);
-                    heroCrops[k] = hc;
+                    hc.panX = std::clamp(readFloat(v, "panX", 0.0f), -0.45f, 0.45f);
+                    hc.panY = std::clamp(readFloat(v, "panY", 0.0f), -0.45f, 0.45f);
+                    hc.zoom = std::clamp(readFloat(v, "zoom", 1.0f), 1.0f, 1.85f);
+                    hc.dim  = std::clamp(readFloat(v, "dim",  0.0f), 0.0f, 0.65f);
+                    out.heroCrops[k] = hc;
                 }
             }
-            seenGiftKeys.clear();
-            if (j.contains("seen_gift_keys") && j["seen_gift_keys"].is_array()) {
-                for (const auto& item : j["seen_gift_keys"]) {
-                    if (item.is_string() && !item.get<std::string>().empty())
-                        seenGiftKeys.push_back(item.get<std::string>());
+            if (auto it = j.find("seen_gift_keys"); it != j.end() && it->is_array()) {
+                for (const auto& item : *it) {
+                    if (item.is_string()) {
+                        std::string s = item.get<std::string>();
+                        if (!s.empty()) out.seenGiftKeys.push_back(std::move(s));
+                    }
                 }
             }
-            gameStatus.clear();
-            if (j.contains("game_status") && j["game_status"].is_object()) {
-                for (auto& [k, v] : j["game_status"].items()) {
+            if (auto it = j.find("game_status"); it != j.end() && it->is_object()) {
+                for (const auto& [k, v] : it->items()) {
                     if (k.empty() || !v.is_number_integer()) continue;
                     const int st = std::clamp(v.get<int>(), 0, 5);
-                    if (st > 0) gameStatus[k] = static_cast<uint8_t>(st);
+                    if (st > 0) out.gameStatus[k] = static_cast<uint8_t>(st);
                 }
             }
             return true;
@@ -422,7 +440,30 @@ void Config::load() {
         }
     };
 
-    if (!tryParseFile(kConfigPath) && !tryParseFile(std::string(kConfigPath) + ".bak")) {
+    auto preserveCorruptPrimary = []() {
+        std::error_code ec;
+        if (!fs::is_regular_file(kConfigPath, ec) || ec) return;
+        const std::string corruptPath = std::string(kConfigPath) + ".corrupt";
+        fs::remove(corruptPath, ec);
+        ec.clear();
+        fs::rename(kConfigPath, corruptPath, ec);
+        if (!ec) {
+            switchu::commitSdCard("chrysalis_config_corrupt");
+        }
+    };
+
+    Config tmp;
+    bool loadedFromBak = false;
+    if (tryParseFile(kConfigPath, tmp)) {
+        *this = std::move(tmp);
+    } else if (tryParseFile(std::string(kConfigPath) + ".bak", tmp)) {
+        preserveCorruptPrimary();
+        *this = std::move(tmp);
+        loadedFromBak = true;
+    } else {
+        // Preserve corrupt config.json instead of silently clobbering user data!
+        preserveCorruptPrimary();
+        *this = Config{};
         rebuildLookupSets();
         save();
         return;
@@ -480,13 +521,17 @@ void Config::load() {
         }
         fs::remove(kOverridePath, ec);
         rebuildLookupSets();
-        if (applied) {
+        if (applied || loadedFromBak) {
             save();
             return;
         }
     }
 
     rebuildLookupSets();
+    if (loadedFromBak) {
+        save();
+        return;
+    }
     computeFileSig(kConfigPath, m_diskSize, m_diskHash);
 }
 

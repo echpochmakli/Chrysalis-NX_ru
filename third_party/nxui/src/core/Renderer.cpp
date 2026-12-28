@@ -54,6 +54,11 @@ void Renderer::resetLiquidGlassSettings() {
 }
 
 bool Renderer::initialize() {
+    // Pre-reserve descriptor slot vectors to MAX_TEXTURES so Texture::~Texture() /
+    // move-assignment can NEVER trigger std::bad_alloc inside noexcept retirement!
+    m_freeDescSlots.reserve(GpuDevice::MAX_TEXTURES);
+    m_deferredDescSlots.reserve(GpuDevice::MAX_TEXTURES);
+
     std::printf("[Renderer] Loading shaders...\n");
     if (!loadShaders()) {
         std::printf("[Renderer] Shader initialization FAILED\n");
@@ -71,7 +76,7 @@ bool Renderer::initialize() {
             .setDimensions(1, 1)
             .initialize(layout);
 
-        m_whiteMemBlock = m_gpu.allocImageMemory(layout.getSize());
+        m_whiteMemBlock = m_gpu.allocImageMemoryOwned(layout.getSize());
         if (!m_whiteMemBlock) {
             std::printf("[Renderer] FAILED to allocate memory for white texture\n");
             return false;
@@ -148,27 +153,32 @@ bool Renderer::loadShaders() {
         return tryLoad(fallbackPath);
     };
 
+    // Load each shared vertex shader ONCE from disk/codePool instead of 2-3x!
+    dk::Shader basicVsh{}, blurPassVsh{}, passVsh{};
     bool ok = true;
+    ok = loadDksh(basicVsh,    s_shaderBasePath + "basic_vsh.dksh")     && ok;
+    ok = loadDksh(blurPassVsh, s_shaderBasePath + "blur_pass_vsh.dksh") && ok;
+    ok = loadDksh(passVsh,     s_shaderBasePath + "pass_vsh.dksh")      && ok;
 
-    ok = loadDksh(m_vertShaders[(int)ShaderProgram::Basic], s_shaderBasePath + "basic_vsh.dksh") && ok;
+    m_vertShaders[(int)ShaderProgram::Basic] = basicVsh;
     ok = loadDksh(m_fragShaders[(int)ShaderProgram::Basic], s_shaderBasePath + "basic_fsh.dksh") && ok;
 
-    ok = loadDksh(m_vertShaders[(int)ShaderProgram::Backdrop], s_shaderBasePath + "basic_vsh.dksh") && ok;
+    m_vertShaders[(int)ShaderProgram::Backdrop] = basicVsh;
     ok = loadDksh(m_fragShaders[(int)ShaderProgram::Backdrop], s_shaderBasePath + "backdrop_fsh.dksh") && ok;
 
-    ok = loadDksh(m_vertShaders[(int)ShaderProgram::BlurH], s_shaderBasePath + "blur_pass_vsh.dksh") && ok;
+    m_vertShaders[(int)ShaderProgram::BlurH] = blurPassVsh;
     ok = loadDksh(m_fragShaders[(int)ShaderProgram::BlurH], s_shaderBasePath + "blur_h_fsh.dksh") && ok;
 
-    ok = loadDksh(m_vertShaders[(int)ShaderProgram::BlurV], s_shaderBasePath + "blur_pass_vsh.dksh") && ok;
+    m_vertShaders[(int)ShaderProgram::BlurV] = blurPassVsh;
     ok = loadDksh(m_fragShaders[(int)ShaderProgram::BlurV], s_shaderBasePath + "blur_v_fsh.dksh") && ok;
 
-    ok = loadDksh(m_vertShaders[(int)ShaderProgram::Wave], s_shaderBasePath + "pass_vsh.dksh") && ok;
+    m_vertShaders[(int)ShaderProgram::Wave] = passVsh;
     ok = loadDksh(m_fragShaders[(int)ShaderProgram::Wave], s_shaderBasePath + "wave_fsh.dksh") && ok;
 
-    ok = loadDksh(m_vertShaders[(int)ShaderProgram::LiquidGlass], s_shaderBasePath + "pass_vsh.dksh") && ok;
+    m_vertShaders[(int)ShaderProgram::LiquidGlass] = passVsh;
     ok = loadDksh(m_fragShaders[(int)ShaderProgram::LiquidGlass], s_shaderBasePath + "liquid_glass_fsh.dksh") && ok;
 
-    ok = loadDksh(m_vertShaders[(int)ShaderProgram::Gradient], s_shaderBasePath + "basic_vsh.dksh") && ok;
+    m_vertShaders[(int)ShaderProgram::Gradient] = basicVsh;
     ok = loadDksh(m_fragShaders[(int)ShaderProgram::Gradient], s_shaderBasePath + "gradient_fsh.dksh") && ok;
 
     return ok;
@@ -211,13 +221,39 @@ void Renderer::releaseTextureSlot(int slot) {
         return;
     // Descriptors may still be referenced by queued frames. Three swapchain
     // turns plus one guard frame keep reuse away from in-flight command lists.
-    m_deferredDescSlots.push_back({slot, m_frameSerial + 4});
+    // Vectors are pre-reserved to MAX_TEXTURES in initialize(); guard against
+    // throwing inside noexcept Texture::~Texture() if ever called uninitialized.
+    if (m_deferredDescSlots.size() < m_deferredDescSlots.capacity()) {
+        m_deferredDescSlots.push_back({slot, m_frameSerial + 4});
+    } else {
+        try {
+            m_deferredDescSlots.push_back({slot, m_frameSerial + 4});
+        } catch (const std::bad_alloc&) {
+            // Best-effort drop rather than std::terminate inside noexcept dtor.
+        }
+    }
 }
 
 void Renderer::reclaimReleasedTextureSlotsAfterIdle() {
-    for (const auto& released : m_deferredDescSlots)
-        m_freeDescSlots.push_back(released.slot);
-    m_deferredDescSlots.clear();
+    const bool frameActive = m_gpu.isFrameActive();
+    const std::uint64_t currentFrameReusable = m_frameSerial + 4;
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < m_deferredDescSlots.size(); ++i) {
+        const auto& released = m_deferredDescSlots[i];
+        // When invoked mid-frame, preserve descriptor slots retired earlier in
+        // THIS unsubmitted frame so the active command buffer stays valid!
+        if (!frameActive || released.reusableFrame < currentFrameReusable) {
+            if (m_freeDescSlots.size() < m_freeDescSlots.capacity()) {
+                m_freeDescSlots.push_back(released.slot);
+            } else {
+                try { m_freeDescSlots.push_back(released.slot); } catch (const std::bad_alloc&) {}
+            }
+        } else {
+            if (write != i) m_deferredDescSlots[write] = released;
+            ++write;
+        }
+    }
+    m_deferredDescSlots.resize(write);
 }
 
 void Renderer::updateTexture(int slot, const dk::ImageView& view) {
@@ -234,6 +270,7 @@ void Renderer::resetTextureSlots() {
         firstFree = 1 + GpuDevice::NUM_OFFSCREEN;
     m_nextDescSlot = firstFree;
     m_curTexSlot = -1;
+    m_boundTexSlot = -1;
     m_freeDescSlots.clear();
     m_deferredDescSlots.clear();
 
@@ -274,6 +311,7 @@ void Renderer::pushFsUniforms(const FsUniforms& fs) {
     auto fsUboAddr = m_gpu.nextFsUboGpuAddr(slot);
     cmd.pushConstants(fsUboAddr, GpuDevice::FS_UBO_SIZE, 0, sizeof(fs), &fs);
     cmd.bindUniformBuffer(DkStage_Fragment, 1, fsUboAddr, GpuDevice::FS_UBO_SIZE);
+    m_boundFsUboMode = -1;
 }
 
 void Renderer::beginFrame() {
@@ -291,7 +329,10 @@ void Renderer::beginFrame() {
     m_vtxBase  = static_cast<Vertex2D*>(m_gpu.vtxCpuAddr(slot));
     m_vtxCount = 0;
     m_vtxBatchStart = 0;
+    m_vtxOverflowWarned = false;
     m_curTexSlot = -1;
+    m_boundTexSlot = -1;
+    m_boundFsUboMode = -1;
     m_texturing  = false;
     m_curShader  = ShaderProgram::Basic;
     m_shapeRadius = 0.f;
@@ -299,6 +340,8 @@ void Renderer::beginFrame() {
     m_gpu.resetFsUboRing(slot);
     m_clipStack.clear();
     m_reusableOffscreenCaptureValid = false;
+    for (int i = 0; i < GpuDevice::NUM_OFFSCREEN; ++i)
+        m_offscreenBlurred[i] = false;
 
     auto cmd = m_gpu.cmdBuf();
 
@@ -337,6 +380,8 @@ void Renderer::beginFrame() {
     static const DkVtxBufferState bufState = {sizeof(Vertex2D), 0};
     cmd.bindVtxAttribState(attribs);
     cmd.bindVtxBufferState(bufState);
+    // Bind the frame's vertex buffer ONCE; flush() passes firstVertex = m_vtxBatchStart.
+    cmd.bindVtxBuffer(0, m_gpu.vtxGpuAddr(slot), GpuDevice::VTX_BUF_SIZE);
 
     cmd.bindImageDescriptorSet(m_gpu.imgDescGpuAddr(), GpuDevice::MAX_TEXTURES);
     cmd.bindSamplerDescriptorSet(m_gpu.samDescGpuAddr(), GpuDevice::MAX_SAMPLERS);
@@ -415,7 +460,6 @@ void Renderer::flush() {
     if (batchVerts == 0) return;
 
     auto cmd = m_gpu.cmdBuf();
-    int slot = m_gpu.slot();
 
     // If any image descriptor was written via CPU memcpy since the last
     // barrier, invalidate the GPU's descriptor cache NOW, before the
@@ -423,24 +467,28 @@ void Renderer::flush() {
     if (m_descDirty) {
         cmd.barrier(DkBarrier_None, DkInvalidateFlags_Descriptors);
         m_descDirty = false;
+        m_boundTexSlot = -1;
     }
 
     if (m_curShader == ShaderProgram::Basic) {
-        FsUniforms fs = {};
-        fs.useTexture = m_texturing ? 1 : 0;
-        auto fsUboAddr = m_gpu.nextFsUboGpuAddr(slot);
-        cmd.pushConstants(fsUboAddr, GpuDevice::FS_UBO_SIZE,
-                          0, sizeof(int32_t) * 4, &fs);
-        cmd.bindUniformBuffer(DkStage_Fragment, 1, fsUboAddr, GpuDevice::FS_UBO_SIZE);
+        const int wantMode = m_texturing ? 1 : 0;
+        if (m_boundFsUboMode != wantMode) {
+            // Bind pre-filled static Basic UBO (useTexture=0 or 1):
+            // zero pushConstants and zero FS_UBO_RING consumption!
+            cmd.bindUniformBuffer(DkStage_Fragment, 1,
+                                  m_gpu.basicFsUboGpuAddr(m_texturing),
+                                  GpuDevice::FS_UBO_SIZE);
+            m_boundFsUboMode = wantMode;
+        }
     }
 
-    int texSlot = (m_texturing && m_curTexSlot >= 0) ? m_curTexSlot : WHITE_TEX_SLOT;
-    cmd.bindTextures(DkStage_Fragment, 0, dkMakeTextureHandle(texSlot, 0));
+    const int texSlot = (m_texturing && m_curTexSlot >= 0) ? m_curTexSlot : WHITE_TEX_SLOT;
+    if (texSlot != m_boundTexSlot) {
+        cmd.bindTextures(DkStage_Fragment, 0, dkMakeTextureHandle(texSlot, 0));
+        m_boundTexSlot = texSlot;
+    }
 
-    DkGpuAddr vtxAddr = m_gpu.vtxGpuAddr(slot) + m_vtxBatchStart * sizeof(Vertex2D);
-    cmd.bindVtxBuffer(0, vtxAddr, batchVerts * sizeof(Vertex2D));
-
-    cmd.draw(DkPrimitive_Triangles, batchVerts, 1, 0, 0);
+    cmd.draw(DkPrimitive_Triangles, batchVerts, 1, m_vtxBatchStart, 0);
 
     m_vtxBatchStart = m_vtxCount;
 }
@@ -458,12 +506,9 @@ void Renderer::bindRenderTarget(int offscreenIdx) {
     cmd.setViewports(0, DkViewport{0.f, 0.f, (float)offW, (float)offH, 0.f, 1.f});
     cmd.setScissors(0, DkScissor{0, 0, offW, offH});
 
-    int slot = m_gpu.slot();
-    VsUniforms vs;
-    ortho(vs.projection, (float)offW, (float)offH);
-    auto* ubo = static_cast<uint8_t*>(m_gpu.vsUboCpuAddr(slot));
-    std::memcpy(ubo, &vs, sizeof(vs));
-    cmd.bindUniformBuffer(DkStage_Vertex, 0, m_gpu.vsUboGpuAddr(slot), GpuDevice::VS_UBO_SIZE);
+    // Bind dedicated static half-res VS UBO instead of CPU-overwriting the
+    // frame's main vsUbo mid-frame!
+    cmd.bindUniformBuffer(DkStage_Vertex, 0, m_gpu.offscreenVsUboGpuAddr(), GpuDevice::VS_UBO_SIZE);
 }
 
 void Renderer::restoreRenderTarget() {
@@ -484,10 +529,11 @@ void Renderer::restoreRenderTarget() {
                                      (uint32_t)std::max(0.f, fb.width), (uint32_t)std::max(0.f, fb.height)});
     }
 
-    updateProjection();
+    cmd.bindUniformBuffer(DkStage_Vertex, 0, m_gpu.vsUboGpuAddr(slot), GpuDevice::VS_UBO_SIZE);
 }
 
 void Renderer::captureToOffscreen(bool reuseIfValid) {
+    if (!m_gpu.offscreenReady()) return;
     if (reuseIfValid && m_reusableOffscreenCaptureValid) {
         return;
     }
@@ -523,6 +569,7 @@ void Renderer::captureToOffscreen(bool reuseIfValid) {
     // Barrier: ensure the blit completes before subsequent reads of offscreen 0
     cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image);
 
+    m_offscreenBlurred[0] = false;
     m_reusableOffscreenCaptureValid = reuseIfValid;
 }
 
@@ -556,9 +603,11 @@ void Renderer::copyOffscreen(int srcTarget, int dstTarget) {
     };
     cmd.blitImage(src, rect, dst, rect, 0);
     cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+    m_offscreenBlurred[dstTarget] = m_offscreenBlurred[srcTarget];
 }
 
 void Renderer::drawOffscreen(int target, const Rect& dest, const Color& tint) {
+    if (!m_gpu.offscreenReady() || target < 0 || target >= GpuDevice::NUM_OFFSCREEN) return;
     useShader(ShaderProgram::Backdrop);
     bindTexture(m_offDescSlot[target]);
     addQuad(dest.x, dest.y, dest.right(), dest.bottom(), 0, 0, 1, 1, tint);
@@ -567,7 +616,7 @@ void Renderer::drawOffscreen(int target, const Rect& dest, const Color& tint) {
 }
 
 void Renderer::drawOffscreenFramebufferCover(int target, const Color& tint, float scale) {
-    if (target < 0 || target >= GpuDevice::NUM_OFFSCREEN) return;
+    if (!m_gpu.offscreenReady() || target < 0 || target >= GpuDevice::NUM_OFFSCREEN) return;
     useShader(ShaderProgram::Backdrop);
     bindTexture(m_offDescSlot[target]);
     const float fbW = static_cast<float>(m_gpu.width());
@@ -599,18 +648,20 @@ void Renderer::drawOffscreenFramebufferCover(int target, const Color& tint, floa
             p.y = center.y + (p.y - center.y) * s;
         }
     }
-    addVertex(logical[0].x, logical[0].y, uvs[0][0], uvs[0][1], tint);
-    addVertex(logical[1].x, logical[1].y, uvs[1][0], uvs[1][1], tint);
-    addVertex(logical[2].x, logical[2].y, uvs[2][0], uvs[2][1], tint);
-    addVertex(logical[0].x, logical[0].y, uvs[0][0], uvs[0][1], tint);
-    addVertex(logical[2].x, logical[2].y, uvs[2][0], uvs[2][1], tint);
-    addVertex(logical[3].x, logical[3].y, uvs[3][0], uvs[3][1], tint);
+    if (hasVertexSpace(6)) {
+        addVertex(logical[0].x, logical[0].y, uvs[0][0], uvs[0][1], tint);
+        addVertex(logical[1].x, logical[1].y, uvs[1][0], uvs[1][1], tint);
+        addVertex(logical[2].x, logical[2].y, uvs[2][0], uvs[2][1], tint);
+        addVertex(logical[0].x, logical[0].y, uvs[0][0], uvs[0][1], tint);
+        addVertex(logical[2].x, logical[2].y, uvs[2][0], uvs[2][1], tint);
+        addVertex(logical[3].x, logical[3].y, uvs[3][0], uvs[3][1], tint);
+    }
     flush();
     useShader(ShaderProgram::Basic);
 }
 
 void Renderer::drawOffscreenRounded(int target, const Rect& dest, float radius, const Color& tint) {
-    if (target < 0 || target >= GpuDevice::NUM_OFFSCREEN) return;
+    if (!m_gpu.offscreenReady() || target < 0 || target >= GpuDevice::NUM_OFFSCREEN) return;
     useShader(ShaderProgram::Backdrop);
     bindTexture(m_offDescSlot[target]);
     // Offscreen captures are FB-sized. In portrait, `dest` is logical — map to
@@ -650,7 +701,8 @@ void Renderer::drawLiquidGlass(int target, const Rect& panelRect, float radius,
     FsUniforms fs{};
     fs.useTexture = 1;
     fs.param1 = glass.refractionIntensity;
-    fs.param2 = std::clamp(glass.blurIntensity, 0.f, 2.5f);
+    // Skip redundant 9-tap shader blur when sampling an already-blurred offscreen target!
+    fs.param2 = m_offscreenBlurred[target] ? 0.f : std::clamp(glass.blurIntensity, 0.f, 2.5f);
     fs.param3 = glass.noiseIntensity;
     fs.extra[0] = glass.glowIntensity;
     fs.extra[1] = glass.saturation;
@@ -716,37 +768,44 @@ void Renderer::applyBlur(float radius, int passes) {
     passes = std::max(0, passes);
 
     m_reusableOffscreenCaptureValid = false;
+    if (passes == 0 || radius <= 0.f) return;
 
     constexpr float offW = (float)(GpuDevice::FB_WIDTH / 2);
     constexpr float offH = (float)(GpuDevice::FB_HEIGHT / 2);
 
+    FsUniforms fs = {};
+    fs.useTexture = 1;
+    fs.param1 = radius;
+    fs.param2 = 1.f / offW;
+    fs.param3 = 1.f / offH;
+
+    // Opaque fullscreen blur passes overwrite every pixel: disable blending and
+    // skip redundant clearColor(), using lightweight fragment barriers between passes.
+    flush();
+    m_gpu.cmdBuf().bindColorState(dk::ColorState{}.setBlendEnable(0, false));
+
     for (int p = 0; p < passes; ++p) {
         // H blur: off0 -> off1
         bindRenderTarget(1);
-        m_gpu.cmdBuf().clearColor(0, DkColorMask_RGBA, 0.f, 0.f, 0.f, 0.f);
         useShader(ShaderProgram::BlurH);
-        FsUniforms fs = {};
-        fs.useTexture = 1;
-        fs.param1 = radius;
-        fs.param2 = 1.f / offW;
-        fs.param3 = 1.f / offH;
         pushFsUniforms(fs);
         bindTexture(m_offDescSlot[0]);
         addQuad(-1.f, -1.f, 1.f, 1.f, 0, 0, 1, 1, Color::white());
         flush();
-        m_gpu.cmdBuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+        m_gpu.cmdBuf().barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
 
         // V blur: off1 -> off0
         bindRenderTarget(0);
-        m_gpu.cmdBuf().clearColor(0, DkColorMask_RGBA, 0.f, 0.f, 0.f, 0.f);
         useShader(ShaderProgram::BlurV);
         pushFsUniforms(fs);
         bindTexture(m_offDescSlot[1]);
         addQuad(-1.f, -1.f, 1.f, 1.f, 0, 0, 1, 1, Color::white());
         flush();
-        m_gpu.cmdBuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+        m_gpu.cmdBuf().barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
     }
 
+    m_offscreenBlurred[0] = true;
+    m_gpu.cmdBuf().bindColorState(dk::ColorState{}.setBlendEnable(0, true));
     restoreRenderTarget();
     useShader(ShaderProgram::Basic);
 }
@@ -773,9 +832,19 @@ void Renderer::applyWave(float time, float amplitude, float frequency) {
 
 // Geometry emission
 
+bool Renderer::hasVertexSpace(uint32_t count) {
+    if (m_vtxCount + count <= GpuDevice::MAX_VERTICES)
+        return true;
+    if (!m_vtxOverflowWarned) {
+        m_vtxOverflowWarned = true;
+        std::printf("[Renderer] WARN: vertex buffer full (%u/%u)\n",
+                    m_vtxCount, static_cast<unsigned>(GpuDevice::MAX_VERTICES));
+    }
+    return false;
+}
+
 void Renderer::addVertex(float x, float y, float u, float v, const Color& c) {
     if (m_vtxCount >= GpuDevice::MAX_VERTICES) {
-        std::printf("[Renderer] WARN: vertex buffer full (%u)\n", m_vtxCount);
         return;
     }
     auto& vtx  = m_vtxBase[m_vtxCount++];
@@ -791,7 +860,7 @@ void Renderer::addQuad(float x0, float y0, float x1, float y1,
                         float u0, float v0, float u1, float v1,
                         const Color& c)
 {
-    if (m_vtxCount + 6 > GpuDevice::MAX_VERTICES) flush();
+    if (!hasVertexSpace(6)) return;
     addVertex(x0, y0, u0, v0, c);
     addVertex(x1, y0, u1, v0, c);
     addVertex(x1, y1, u1, v1, c);
@@ -804,7 +873,7 @@ void Renderer::addQuadGrad(float x0, float y0, float x1, float y1,
                             float u0, float v0, float u1, float v1,
                             const Color& cTop, const Color& cBot)
 {
-    if (m_vtxCount + 6 > GpuDevice::MAX_VERTICES) flush();
+    if (!hasVertexSpace(6)) return;
     addVertex(x0, y0, u0, v0, cTop);
     addVertex(x1, y0, u1, v0, cTop);
     addVertex(x1, y1, u1, v1, cBot);
@@ -843,8 +912,12 @@ void Renderer::drawRoundedRectOutline(const Rect& r, const Color& c, float radiu
     const float rad = std::min(radius, std::min(r.width, r.height) * 0.5f);
     bindTexture(-1);
     const float band = t + 2.f;
-    if (band * 2.f >= std::min(r.width, r.height)) {
-        drawRoundedMasked(r, rad, c, Rect{0.f, 0.f, 1.f, 1.f}, t);
+    // Use single-quad SDF (6 verts instead of 48) for small badges/pills or thick borders.
+    if (band * 2.f >= std::min(r.width, r.height) || r.width < 64.f || r.height < 64.f) {
+        beginShape(r, rad, t);
+        addQuad(r.x - 1.f, r.y - 1.f, r.right() + 1.f, r.bottom() + 1.f,
+                0.f, 0.f, 1.f, 1.f, c);
+        endShape();
         return;
     }
 
@@ -898,6 +971,7 @@ void Renderer::drawCircle(const Vec2& center, float radius, const Color& c, int 
 
 void Renderer::drawTriangle(const Vec2& p1, const Vec2& p2, const Vec2& p3, const Color& c) {
     bindTexture(-1);
+    if (!hasVertexSpace(3)) return;
     addVertex(p1.x, p1.y, 0, 0, c);
     addVertex(p2.x, p2.y, 0, 0, c);
     addVertex(p3.x, p3.y, 0, 0, c);
@@ -910,6 +984,7 @@ void Renderer::drawLine(const Vec2& from, const Vec2& to, const Color& c, float 
     Vec2 a = from + n * ht, b = from - n * ht;
     Vec2 cc = to + n * ht,  dd = to - n * ht;
     bindTexture(-1);
+    if (!hasVertexSpace(6)) return;
     addVertex(a.x, a.y, 0, 0, c);
     addVertex(b.x, b.y, 0, 0, c);
     addVertex(cc.x, cc.y, 0, 0, c);
@@ -957,6 +1032,7 @@ void Renderer::drawTextureFramebufferCover(const Texture* tex, const Color& tint
         }
     }
     bindTexture(tex->descriptorSlot());
+    if (!hasVertexSpace(6)) return;
     // Two triangles: TL-TR-BR, TL-BR-BL
     addVertex(logical[0].x, logical[0].y, uvs[0][0], uvs[0][1], tint);
     addVertex(logical[1].x, logical[1].y, uvs[1][0], uvs[1][1], tint);

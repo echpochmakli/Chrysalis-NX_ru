@@ -193,6 +193,25 @@ SDL_Surface* Font::renderTextSurface(const std::string& text) const {
         int advance = 0;
         int minx = 0;
         int faceAscent = 0;
+        GlyphBlit() = default;
+        ~GlyphBlit() { if (surface) SDL_FreeSurface(surface); }
+        GlyphBlit(const GlyphBlit&) = delete;
+        GlyphBlit& operator=(const GlyphBlit&) = delete;
+        GlyphBlit(GlyphBlit&& o) noexcept
+            : surface(o.surface), advance(o.advance), minx(o.minx), faceAscent(o.faceAscent) {
+            o.surface = nullptr;
+        }
+        GlyphBlit& operator=(GlyphBlit&& o) noexcept {
+            if (this != &o) {
+                if (surface) SDL_FreeSurface(surface);
+                surface = o.surface;
+                advance = o.advance;
+                minx = o.minx;
+                faceAscent = o.faceAscent;
+                o.surface = nullptr;
+            }
+            return *this;
+        }
     };
     std::vector<GlyphBlit> glyphs;
     glyphs.reserve(text.size());
@@ -213,15 +232,15 @@ SDL_Surface* Font::renderTextSurface(const std::string& text) const {
         if (TTF_GlyphMetrics32(face, cp, &minx, &maxx, &miny, &maxy, &advance) != 0)
             advance = TTF_FontHeight(face) / 2;
         SDL_Surface* g = TTF_RenderGlyph32_Blended(face, cp, white);
-        GlyphBlit blit{};
+        GlyphBlit blit;
         blit.surface = g;
         blit.advance = advance > 0 ? advance : (g ? g->w : 0);
         blit.minx = minx;
         blit.faceAscent = TTF_FontAscent(face);
-        glyphs.push_back(blit);
         totalAdvance += blit.advance;
         maxAscent = std::max(maxAscent, blit.faceAscent);
         maxDescent = std::max(maxDescent, -TTF_FontDescent(face));
+        glyphs.push_back(std::move(blit));
     }
 
     if (glyphs.empty())
@@ -232,8 +251,6 @@ SDL_Surface* Font::renderTextSurface(const std::string& text) const {
     SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, width, height, 32,
                                                       SDL_PIXELFORMAT_ABGR8888);
     if (!out) {
-        for (auto& g : glyphs)
-            if (g.surface) SDL_FreeSurface(g.surface);
         return nullptr;
     }
     SDL_SetSurfaceBlendMode(out, SDL_BLENDMODE_BLEND);
@@ -333,9 +350,13 @@ Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& tex
     SDL_Surface* surface = renderTextSurface(text);
     if (!surface) return nullptr;
 
-    SDL_Surface* rgba = SDL_ConvertSurfaceFormat(surface, SDL_PIXELFORMAT_ABGR8888, 0);
-    SDL_FreeSurface(surface);
-    if (!rgba) return nullptr;
+    // Skip redundant surface allocation + pixel conversion when already ABGR8888!
+    SDL_Surface* rgba = surface;
+    if (!surface->format || surface->format->format != SDL_PIXELFORMAT_ABGR8888) {
+        rgba = SDL_ConvertSurfaceFormat(surface, SDL_PIXELFORMAT_ABGR8888, 0);
+        SDL_FreeSurface(surface);
+        if (!rgba) return nullptr;
+    }
 
     SDL_LockSurface(rgba);
     const uint8_t* pixels = static_cast<const uint8_t*>(rgba->pixels);
@@ -350,7 +371,7 @@ Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& tex
     auto overBudget = [&]() {
         return m_lruList.size() >= kMaxCacheEntries ||
                m_cacheBytes + estimatedBytes > kMaxCacheBytes ||
-               gpu.imageMemoryAvailable() < estimatedBytes + kGpuHeadroom;
+               gpu.imageMemoryAvailableEffective() < estimatedBytes + kGpuHeadroom;
     };
 
     if (overBudget()) {
@@ -382,7 +403,7 @@ Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& tex
             // drawn in this exact frame (so dense screens never vanish), while
             // still respecting hard GPU VRAM headroom.
             const bool gpuTight =
-                gpu.imageMemoryAvailable() < estimatedBytes + kGpuHeadroom;
+                gpu.imageMemoryAvailableEffective() < estimatedBytes + kGpuHeadroom;
             const bool hardBurstExceeded =
                 m_lruList.size() >= kMaxCacheEntries + 64u ||
                 m_cacheBytes + estimatedBytes > kMaxCacheBytes + (2u * 1024u * 1024u);

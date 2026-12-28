@@ -76,11 +76,11 @@ void main() {
         // Rot180
         fbPos = vec2(screenSize.x - logicalPos.x, screenSize.y - logicalPos.y);
     } else if (orient > 1.5) {
-        // Rot270: (lx,ly) → (fbW-ly, lx)
-        fbPos = vec2(screenSize.x - logicalPos.y, logicalPos.x);
-    } else if (orient > 0.5) {
-        // Rot90: (lx,ly) → (ly, fbH-lx)
+        // Rot270: matches Renderer::layoutClipToFramebuffer / orthoPortrait(rot270=false) -> (ly, fbH - lx)
         fbPos = vec2(logicalPos.y, screenSize.y - logicalPos.x);
+    } else if (orient > 0.5) {
+        // Rot90: matches Renderer::layoutClipToFramebuffer / orthoPortrait(rot270=true) -> (fbW - ly, lx)
+        fbPos = vec2(screenSize.x - logicalPos.y, logicalPos.x);
     }
     vec2 screenUv = fbPos / max(screenSize.xy, vec2(1.0));
     screenUv = clamp(screenUv, vec2(0.0), vec2(1.0));

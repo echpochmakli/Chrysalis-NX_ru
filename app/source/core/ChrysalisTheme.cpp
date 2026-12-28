@@ -1,5 +1,6 @@
 #include "core/ChrysalisTheme.hpp"
 #include "core/ImageUtil.hpp"
+#include "core/WorkerAffinity.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
@@ -172,9 +173,73 @@ bool ChrysalisTheme::parseHexColor(const std::string& hex, nxui::Color& out) {
     }
 }
 
+bool ChrysalisTheme::parsePackStyleFile(const std::string& jsonPath,
+                                        PackStyleOverrides& out,
+                                        std::string* outName,
+                                        std::string* outAuthor) {
+    out = {};
+    std::error_code ec;
+    if (!fs::is_regular_file(jsonPath, ec) || ec) return false;
+    std::ifstream f(jsonPath);
+    if (!f.is_open()) return false;
+    try {
+        nlohmann::json j;
+        f >> j;
+        if (!j.is_object()) return false;
+        if (outName && j.contains("name") && j["name"].is_string())
+            *outName = j["name"].get<std::string>();
+        if (outAuthor && j.contains("author") && j["author"].is_string())
+            *outAuthor = j["author"].get<std::string>();
+
+        auto readColor = [&](const char* key, bool& hasFlag, nxui::Color& dst) {
+            if (j.contains(key) && j[key].is_string()) {
+                nxui::Color c{};
+                if (parseHexColor(j[key].get<std::string>(), c)) {
+                    dst = c;
+                    hasFlag = true;
+                }
+            }
+        };
+        readColor("accent",         out.hasAccent,        out.accent);
+        readColor("bg_top",         out.hasBgTop,         out.bgTop);
+        readColor("bg_bottom",      out.hasBgBottom,      out.bgBottom);
+        readColor("surface_pill",   out.hasSurfacePill,   out.surfacePill);
+        readColor("card_bg",        out.hasCardBg,        out.cardBg);
+        readColor("dock_bg",        out.hasDockBg,        out.dockBg);
+        readColor("text_primary",   out.hasTextPrimary,   out.textPrimary);
+        readColor("text_secondary", out.hasTextSecondary, out.textSecondary);
+        if (j.contains("tile_radius") && j["tile_radius"].is_number()) {
+            const float v = j["tile_radius"].get<float>();
+            if (std::isfinite(v)) {
+                out.tileRadius = std::clamp(v, 8.f, 36.f);
+                out.hasTileRadius = true;
+            }
+        }
+        if (j.contains("glass_opacity") && j["glass_opacity"].is_number()) {
+            const float v = j["glass_opacity"].get<float>();
+            if (std::isfinite(v)) {
+                out.glassOpacity = std::clamp(v, 0.15f, 1.f);
+                out.hasGlassOpacity = true;
+            }
+        }
+        if (j.contains("liquid_glass") && j["liquid_glass"].is_boolean()) {
+            out.liquidGlass = j["liquid_glass"].get<bool>();
+            out.hasLiquidGlass = true;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void ChrysalisTheme::scanPacks() {
+    const bool hadActivePack = (m_activePackIdx >= 0 &&
+                                m_activePackIdx < static_cast<int>(m_packs.size()));
+    const std::string prevActiveId = hadActivePack ? m_packs[m_activePackIdx].id : std::string{};
+
     m_activePackIdx = -1;
     m_packs.clear();
+    m_packStyleCache.clear();
 
     ThemePackInfo builtin;
     builtin.id = "";
@@ -183,37 +248,37 @@ void ChrysalisTheme::scanPacks() {
     m_packs.push_back(builtin);
 
     std::error_code ec;
-    if (!fs::is_directory(Config::kThemesDir, ec)) return;
+    if (fs::is_directory(Config::kThemesDir, ec) && !ec) {
+        fs::directory_iterator it(Config::kThemesDir, ec);
+        const fs::directory_iterator end;
+        while (!ec && it != end) {
+            std::error_code entryEc;
+            const bool isDir = it->is_directory(entryEc) && !entryEc;
+            if (isDir) {
+                const fs::path dirPath = it->path();
+                ThemePackInfo info;
+                info.id = dirPath.filename().string();
+                info.name = info.id;
+                info.dirPath = dirPath.string();
 
-    for (const auto& entry : fs::directory_iterator(Config::kThemesDir, ec)) {
-        if (!entry.is_directory(ec)) continue;
-        ThemePackInfo info;
-        info.id = entry.path().filename().string();
-        info.name = info.id;
-        info.dirPath = entry.path().string();
+                PackStyleOverrides style{};
+                const fs::path metaPath = dirPath / "theme.json";
+                if (parsePackStyleFile(metaPath.string(), style, &info.name, &info.author)) {
+                    m_packStyleCache[info.dirPath] = style;
+                }
 
-        // Check theme.json metadata
-        fs::path metaPath = entry.path() / "theme.json";
-        if (fs::is_regular_file(metaPath, ec)) {
-            std::ifstream f(metaPath);
-            try {
-                nlohmann::json j;
-                f >> j;
-                if (j.contains("name") && j["name"].is_string())
-                    info.name = j["name"].get<std::string>();
-                if (j.contains("author") && j["author"].is_string())
-                    info.author = j["author"].get<std::string>();
-            } catch (...) {}
+                info.wallpaperPath = findFirstWithExt(dirPath, "wallpaper", {".png", ".jpg", ".jpeg", ".webp"});
+                if (info.wallpaperPath.empty())
+                    info.wallpaperPath = findFirstWithExt(dirPath, "background", {".png", ".jpg", ".jpeg", ".webp"});
+                info.bgmPath = findFirstWithExt(dirPath, "bgm", {".ogg", ".mp3", ".wav", ".flac"});
+                entryEc.clear();
+                if (fs::is_directory(dirPath / "sfx", entryEc) && !entryEc)
+                    info.sfxDir = (dirPath / "sfx").string();
+
+                m_packs.push_back(std::move(info));
+            }
+            it.increment(ec);
         }
-
-        info.wallpaperPath = findFirstWithExt(entry.path(), "wallpaper", {".png", ".jpg", ".jpeg", ".webp"});
-        if (info.wallpaperPath.empty())
-            info.wallpaperPath = findFirstWithExt(entry.path(), "background", {".png", ".jpg", ".jpeg", ".webp"});
-        info.bgmPath = findFirstWithExt(entry.path(), "bgm", {".ogg", ".mp3", ".wav", ".flac"});
-        if (fs::is_directory(entry.path() / "sfx", ec))
-            info.sfxDir = (entry.path() / "sfx").string();
-
-        m_packs.push_back(std::move(info));
     }
 
     if (m_packs.size() > 2) {
@@ -222,11 +287,74 @@ void ChrysalisTheme::scanPacks() {
                       return a.name < b.name;
                   });
     }
+
+    if (hadActivePack) {
+        for (size_t i = 0; i < m_packs.size(); ++i) {
+            if (m_packs[i].id == prevActiveId) {
+                m_activePackIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (m_activePackIdx < 0 && !m_packs.empty())
+            m_activePackIdx = 0;
+    }
+}
+
+void ChrysalisTheme::requestStop() {
+    m_wallGen.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(m_wallMutex);
+        m_wallStop = true;
+        m_wallPending = false;
+        m_wallPendingPath.clear();
+        m_wallReady = false;
+        m_wallDecoded = {};
+    }
+    m_wallCv.notify_all();
+}
+
+void ChrysalisTheme::shutdown() {
+    requestStop();
+    if (m_wallThread.joinable()) {
+        m_wallThread.join();
+    }
 }
 
 ChrysalisTheme::~ChrysalisTheme() {
-    m_wallGen.fetch_add(1);
-    if (m_wallThread.joinable()) m_wallThread.join();
+    shutdown();
+}
+
+void ChrysalisTheme::ensureWallWorkerLocked() {
+    if (m_wallThread.joinable() || m_wallStop) return;
+    m_wallThread = std::thread([this]() { wallWorkerLoop(); });
+}
+
+void ChrysalisTheme::wallWorkerLoop() {
+    moveToWorkerCores();
+    while (true) {
+        std::string path;
+        uint64_t gen = 0;
+        {
+            std::unique_lock<std::mutex> lk(m_wallMutex);
+            m_wallCv.wait(lk, [this]() { return m_wallStop || m_wallPending; });
+            if (m_wallStop) break;
+            if (!m_wallPending) continue;
+            path = std::move(m_wallPendingPath);
+            m_wallPendingPath.clear();
+            gen = m_wallPendingGen;
+            m_wallPending = false;
+        }
+        if (path.empty() || m_wallGen.load(std::memory_order_acquire) != gen) continue;
+        try {
+            auto decoded = img::decodeFile(path, 1280);
+            if (m_wallGen.load(std::memory_order_acquire) != gen || !decoded.valid()) continue;
+            std::lock_guard<std::mutex> lk(m_wallMutex);
+            if (m_wallStop || m_wallGen.load(std::memory_order_acquire) != gen) continue;
+            m_wallDecoded = std::move(decoded);
+            m_wallReadyGen = gen;
+            m_wallReady = true;
+        } catch (...) {}
+    }
 }
 
 void ChrysalisTheme::pumpWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& ren) {
@@ -239,7 +367,7 @@ void ChrysalisTheme::pumpWallpaperUpload(nxui::GpuDevice& gpu, nxui::Renderer& r
         gen = m_wallReadyGen;
         img = std::move(m_wallDecoded);
     }
-    if (gen != m_wallGen.load() || !img.valid()) return;
+    if (gen != m_wallGen.load(std::memory_order_acquire) || !img.valid()) return;
     auto tex = std::make_unique<nxui::Texture>();
     if (tex->loadFromPixels(gpu, ren, img.rgba.data(), img.width, img.height)) {
         m_wallpaper = std::move(tex);
@@ -265,67 +393,55 @@ void ChrysalisTheme::apply(VisualMode mode, const std::string& packId,
 
     const ThemePackInfo* pack = activePack();
 
-    // Apply optional theme.json overrides from SD theme pack
+    // Apply cached theme.json overrides (parsed during scanPacks, or once on demand)
     if (pack && !pack->dirPath.empty()) {
-        std::error_code ec;
-        fs::path jsonPath = fs::path(pack->dirPath) / "theme.json";
-        if (fs::is_regular_file(jsonPath, ec)) {
-            std::ifstream f(jsonPath);
-            try {
-                nlohmann::json j;
-                f >> j;
-                auto applyColor = [&](const char* key, nxui::Color& dst) -> bool {
-                    if (j.contains(key) && j[key].is_string())
-                        return parseHexColor(j[key].get<std::string>(), dst);
-                    return false;
-                };
-                if (applyColor("accent", m_palette.accentMint)) {
-                    m_hasPackAccent = true;
-                }
-                applyAccentColor(m_palette.accentMint);
-                applyColor("bg_top", m_palette.bgTop);
-                applyColor("bg_bottom", m_palette.bgBottom);
-                applyColor("surface_pill", m_palette.surfacePill);
-                applyColor("card_bg", m_palette.cardBg);
-                applyColor("dock_bg", m_palette.dockBg);
-                applyColor("text_primary", m_palette.textPrimary);
-                applyColor("text_secondary", m_palette.textSecondary);
-                if (j.contains("tile_radius") && j["tile_radius"].is_number())
-                    m_palette.tileRadius = std::clamp(j["tile_radius"].get<float>(), 8.f, 36.f);
-                if (j.contains("glass_opacity") && j["glass_opacity"].is_number())
-                    m_palette.glassOpacity = std::clamp(j["glass_opacity"].get<float>(), 0.15f, 1.f);
-                if (j.contains("liquid_glass") && j["liquid_glass"].is_boolean())
-                    m_palette.useLiquidGlass = j["liquid_glass"].get<bool>();
-            } catch (...) {}
+        auto it = m_packStyleCache.find(pack->dirPath);
+        if (it == m_packStyleCache.end()) {
+            PackStyleOverrides style{};
+            parsePackStyleFile((fs::path(pack->dirPath) / "theme.json").string(), style);
+            it = m_packStyleCache.emplace(pack->dirPath, style).first;
         }
+        const PackStyleOverrides& st = it->second;
+        if (st.hasAccent) {
+            m_palette.accentMint = st.accent;
+            m_hasPackAccent = true;
+        }
+        applyAccentColor(m_palette.accentMint);
+        if (st.hasBgTop)         m_palette.bgTop = st.bgTop;
+        if (st.hasBgBottom)      m_palette.bgBottom = st.bgBottom;
+        if (st.hasSurfacePill)   m_palette.surfacePill = st.surfacePill;
+        if (st.hasCardBg)        m_palette.cardBg = st.cardBg;
+        if (st.hasDockBg)        m_palette.dockBg = st.dockBg;
+        if (st.hasTextPrimary)   m_palette.textPrimary = st.textPrimary;
+        if (st.hasTextSecondary) m_palette.textSecondary = st.textSecondary;
+        if (st.hasTileRadius)    m_palette.tileRadius = st.tileRadius;
+        if (st.hasGlassOpacity)  m_palette.glassOpacity = st.glassOpacity;
+        if (st.hasLiquidGlass)   m_palette.useLiquidGlass = st.liquidGlass;
     }
     m_baseAccent = m_palette.accentMint;
 
-    // Load or release custom theme wallpaper asynchronously (zero UI-thread SD hitch!)
+    // Load or release custom theme wallpaper asynchronously via persistent worker
+    // (zero UI-thread join or Core 0 decode!).
     const std::string wantWall = pack ? pack->wallpaperPath : std::string{};
     if (wantWall != m_loadedWallpaperPath) {
-        const uint64_t gen = m_wallGen.fetch_add(1) + 1;
-        if (m_wallThread.joinable()) m_wallThread.join();
+        const uint64_t gen = m_wallGen.fetch_add(1, std::memory_order_acq_rel) + 1;
         {
             std::lock_guard<std::mutex> lk(m_wallMutex);
             m_wallReady = false;
             m_wallDecoded = {};
+            if (!wantWall.empty() && !m_wallStop) {
+                m_wallPendingPath = wantWall;
+                m_wallPendingGen = gen;
+                m_wallPending = true;
+                ensureWallWorkerLocked();
+            } else {
+                m_wallPending = false;
+                m_wallPendingPath.clear();
+            }
         }
+        m_wallCv.notify_one();
         m_wallpaper.reset();
         m_loadedWallpaperPath = wantWall;
-        if (!wantWall.empty()) {
-            m_wallThread = std::thread([this, wantWall, gen]() {
-                try {
-                    auto decoded = img::decodeFile(wantWall, 1280);
-                    if (m_wallGen.load() != gen || !decoded.valid()) return;
-                    std::lock_guard<std::mutex> lk(m_wallMutex);
-                    if (m_wallGen.load() != gen) return;
-                    m_wallDecoded = std::move(decoded);
-                    m_wallReadyGen = gen;
-                    m_wallReady = true;
-                } catch (...) {}
-            });
-        }
     }
 }
 

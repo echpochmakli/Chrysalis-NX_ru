@@ -157,11 +157,34 @@ public:
     AnimatedProperty(T init = T{}) : m_val(init), m_target(init) {}
     ~AnimatedProperty() { if (m_anim) std::static_pointer_cast<Tween<T>>(m_anim)->invalidate(); }
 
-    // Non-copyable (raw pointer to m_val would be wrong in a copy)
+    // Non-copyable; moving invalidates any active Tween pointing at the old m_val address!
     AnimatedProperty(const AnimatedProperty&) = delete;
     AnimatedProperty& operator=(const AnimatedProperty&) = delete;
-    AnimatedProperty(AnimatedProperty&&) = default;
-    AnimatedProperty& operator=(AnimatedProperty&&) = default;
+    AnimatedProperty(AnimatedProperty&& o) noexcept
+        : m_val(std::move(o.m_val)), m_target(std::move(o.m_target)),
+          m_dur(o.m_dur), m_ease(o.m_ease) {
+        if (o.m_anim) {
+            std::static_pointer_cast<Tween<T>>(o.m_anim)->invalidate();
+            o.m_anim.reset();
+        }
+    }
+    AnimatedProperty& operator=(AnimatedProperty&& o) noexcept {
+        if (this != &o) {
+            if (m_anim) {
+                std::static_pointer_cast<Tween<T>>(m_anim)->invalidate();
+                m_anim.reset();
+            }
+            if (o.m_anim) {
+                std::static_pointer_cast<Tween<T>>(o.m_anim)->invalidate();
+                o.m_anim.reset();
+            }
+            m_val = std::move(o.m_val);
+            m_target = std::move(o.m_target);
+            m_dur = o.m_dur;
+            m_ease = o.m_ease;
+        }
+        return *this;
+    }
 
     void setDuration(float d) { m_dur = d; }
     void setEasing(EasingFunc e) { m_ease = e; }

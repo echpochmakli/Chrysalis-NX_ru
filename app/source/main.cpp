@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
@@ -18,6 +19,7 @@
 
 namespace {
 std::atomic<bool> g_lingeringNet{false};
+std::atomic<bool> g_pendingRebootAfterExit{false};
 #ifdef CHRYSALIS_QLAUNCH
 u64 g_managedLayerId = 0;
 int g_lastOpMode = -1;
@@ -27,10 +29,16 @@ int g_lastOpMode = -1;
 namespace chrysalis::display {
 
 void setLingeringNetworkThreads(bool lingering) {
-    if (lingering) g_lingeringNet.store(true);
+    if (lingering) g_lingeringNet.store(true, std::memory_order_release);
 }
 bool hasLingeringNetworkThreads() {
-    return g_lingeringNet.load();
+    return g_lingeringNet.load(std::memory_order_acquire);
+}
+void requestPendingRebootAfterExit() {
+    g_pendingRebootAfterExit.store(true, std::memory_order_release);
+}
+bool hasPendingRebootAfterExit() {
+    return g_pendingRebootAfterExit.load(std::memory_order_acquire);
 }
 
 bool notifyOmmTvSettingsChanged() {
@@ -67,17 +75,22 @@ bool applyScreenFit(int operationMode) {
     int resolved = operationMode;
     if (resolved < 0) resolved = static_cast<int>(appletGetOperationMode());
     if (resolved == g_lastOpMode) return true;
-    g_lastOpMode = resolved;
 
     if (resolved != static_cast<int>(AppletOperationMode_Console)) {
         Result rc = viSetLayerSize(&layer, 1280, 720);
-        if (R_SUCCEEDED(rc)) viSetLayerPosition(&layer, 0.f, 0.f);
+        if (R_SUCCEEDED(rc)) {
+            viSetLayerPosition(&layer, 0.f, 0.f);
+            g_lastOpMode = resolved;
+        }
         return R_SUCCEEDED(rc);
     }
 
     Result rc = viSetLayerSize(&layer, 1920, 1080);
-    if (R_SUCCEEDED(rc)) viSetLayerPosition(&layer, 0.f, 0.f);
-    notifyOmmTvSettingsChanged();
+    if (R_SUCCEEDED(rc)) {
+        viSetLayerPosition(&layer, 0.f, 0.f);
+        g_lastOpMode = resolved;
+        notifyOmmTvSettingsChanged();
+    }
     return R_SUCCEEDED(rc);
 #else
     (void)operationMode;
@@ -88,22 +101,31 @@ bool applyScreenFit(int operationMode) {
 } // namespace chrysalis::display
 
 extern "C" {
-#ifdef CHRYSALIS_QLAUNCH
-    u32 __nx_applet_type = AppletType_LibraryApplet;
-    u32 __nx_fs_num_sessions = 1;
-    TimeServiceType __nx_time_service_type = TimeServiceType_Menu;
-
     void __libnx_init_time(void);
     void __nx_win_init(void);
     void __nx_win_exit(void);
-    extern u64 __nx_vi_layer_id;
     extern char* fake_heap_start;
     extern char* fake_heap_end;
 
     static size_t g_chrysalisHeapSize = 0;
     static Thread* g_mainThread = nullptr;
 
+    // Shared descending heap ladder for BOTH QLaunch and standalone NRO mode
+    // (honoring hbloader/hbmenu heap override when present, adding 48/32 MiB
+    // emergency rungs, and aborting cleanly via diagAbortWithResult if granted == 0).
     void __libnx_initheap(void) {
+        if (envHasHeapOverride()) {
+            void* addr = envGetHeapOverrideAddr();
+            const size_t granted = static_cast<size_t>(envGetHeapOverrideSize());
+            if (!addr || granted == 0) {
+                diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
+            }
+            g_chrysalisHeapSize = granted;
+            fake_heap_start = static_cast<char*>(addr);
+            fake_heap_end   = static_cast<char*>(addr) + granted;
+            return;
+        }
+
         static constexpr size_t kLadder[] = {
             288u * 1024u * 1024u,
             256u * 1024u * 1024u,
@@ -114,6 +136,8 @@ extern "C" {
             96u  * 1024u * 1024u,
             80u  * 1024u * 1024u,
             64u  * 1024u * 1024u,
+            48u  * 1024u * 1024u,
+            32u  * 1024u * 1024u,
         };
         size_t ceiling = 0;
         u64 total = 0, used = 0;
@@ -122,11 +146,12 @@ extern "C" {
             total > used) {
             const size_t avail = static_cast<size_t>(total - used);
             // Adaptive kernel/GPU headroom: keeps 64 MiB on roomy OLED/boot pools
-            // while still granting 64–96 MiB heap cleanly on Switch 1 + sysmodules
-            // with a suspended game in RAM!
+            // while still granting 48–96 MiB heap cleanly on Switch 1 + sysmodules
+            // or Applet Mode with a suspended game in RAM!
             const size_t headroom = (avail >= 160u * 1024u * 1024u) ? (64u * 1024u * 1024u)
                                   : (avail >= 96u  * 1024u * 1024u) ? (32u * 1024u * 1024u)
-                                                                    : (16u * 1024u * 1024u);
+                                  : (avail >= 64u  * 1024u * 1024u) ? (16u * 1024u * 1024u)
+                                                                    : (8u  * 1024u * 1024u);
             ceiling = (avail > headroom) ? (avail - headroom) : 0;
         }
         const size_t minRung = kLadder[std::size(kLadder) - 1];
@@ -139,6 +164,9 @@ extern "C" {
                 break;
             }
         }
+        if (granted == 0 || !addr) {
+            diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
+        }
         g_chrysalisHeapSize = granted;
         fake_heap_start = static_cast<char*>(addr);
         fake_heap_end   = static_cast<char*>(addr) + granted;
@@ -150,6 +178,11 @@ size_t chrysalisHeapSizeBytes() { return g_chrysalisHeapSize; }
 } // namespace chrysalis
 
 extern "C" {
+#ifdef CHRYSALIS_QLAUNCH
+    u32 __nx_applet_type = AppletType_LibraryApplet;
+    u32 __nx_fs_num_sessions = 1;
+    TimeServiceType __nx_time_service_type = TimeServiceType_Menu;
+    extern u64 __nx_vi_layer_id;
 
     static bool g_okNs = false, g_okAcc = false, g_okPdm = false, g_okPsm = false;
     static bool g_okNifm = false, g_okPl = false;
@@ -269,7 +302,32 @@ extern "C" {
     }
 #else
     u32 __nx_applet_type = AppletType_Application;
-    size_t __nx_heap_size = 0xD000000; // 208 MiB — safe in both Applet Mode and Title Takeover
+
+    void userAppInit(void) {
+        g_mainThread = threadGetSelf();
+    }
+
+    // Guarded standalone NRO __appExit() matching QLaunch's g_mainThread and
+    // lingering-thread protection so abandoned workers never hit torn-down
+    // fsdev/fs/time/sm handles during exit!
+    void __appExit(void) {
+        if (g_mainThread && threadGetSelf() != g_mainThread) {
+            svcExitProcess();
+            return;
+        }
+        const bool lingering = chrysalis::display::hasLingeringNetworkThreads();
+        __nx_win_exit();
+        if (!lingering) {
+            fsdevUnmountAll();
+            fsExit();
+            timeExit();
+        }
+        hidExit();
+        appletExit();
+        if (!lingering) {
+            smExit();
+        }
+    }
 #endif
 }
 
@@ -282,6 +340,7 @@ size_t chrysalisFreeHeapBytes() {
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
+    if (!g_mainThread) g_mainThread = threadGetSelf();
 
 #ifndef CHRYSALIS_QLAUNCH
     const bool okRomfs  = R_SUCCEEDED(romfsInit());
@@ -331,7 +390,9 @@ int main(int argc, char** argv) {
     }
 
 #ifndef CHRYSALIS_QLAUNCH
-    if (okSpsm)   spsmExit();
+    const bool pendingReboot = chrysalis::display::hasPendingRebootAfterExit();
+    // Keep spsm open when pendingReboot is requested so we can promote .nro.new
+    // after romfsExit() + fsdevCommitDevice("sdmc") and then call spsmShutdown(true).
     if (okSetsys) setsysExit();
     if (okCapsa)  capsaExit();
     if (okPl)     plExit();
@@ -341,11 +402,16 @@ int main(int argc, char** argv) {
     if (okAcc)    accountExit();
     if (okNs)     nsExit();
     if (okSock && !lingering) socketExit();
-    if (okRomfs && !lingering) romfsExit();
+
+    if (pendingReboot && lingering) {
+        // Brief settle window before unmounting romfs for reboot promotion.
+        svcSleepThread(150'000'000ULL);
+    }
+    if (okRomfs && (!lingering || pendingReboot)) romfsExit();
 
     // Safe atomic in-app self-updater for standalone NRO mode (supports both v2.0 .nro.new
     // and legacy v1.2.3 _update.nro, verifying NRO0 header + .bak rollback so it can never brick!)
-    if (!lingering) {
+    if (!lingering || pendingReboot) {
         namespace fs = std::filesystem;
         const fs::path target = "sdmc:/switch/ChrysalisNX/ChrysalisNX.nro";
         const fs::path backup = "sdmc:/switch/ChrysalisNX/ChrysalisNX.nro.bak";
@@ -402,6 +468,23 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (pendingReboot) {
+        fsdevCommitDevice("sdmc");
+        if (okSpsm) {
+            spsmShutdown(true);
+        } else if (R_SUCCEEDED(spsmInitialize())) {
+            spsmShutdown(true);
+            spsmExit();
+        }
+    }
+    if (okSpsm) spsmExit();
 #endif
+    // Skip C++ static destructors (__call_exitprocs) if background network threads
+    // are still lingering so they cannot UAF static containers on exit (C-01).
+    // _Exit(0) still runs libnx's guarded __appExit() cleanly without double-exit.
+    if (lingering) {
+        _Exit(0);
+    }
     return 0;
 }

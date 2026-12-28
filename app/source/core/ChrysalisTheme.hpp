@@ -6,10 +6,12 @@
 #include <nxui/core/Texture.hpp>
 #include <nxui/core/Types.hpp>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace chrysalis {
@@ -63,7 +65,8 @@ struct ThemePackInfo {
 class ChrysalisTheme {
 public:
     ~ChrysalisTheme();
-    void requestStop() { m_wallGen.fetch_add(1); }
+    void requestStop();
+    void shutdown();
 
     void scanPacks();
     const std::vector<ThemePackInfo>& packs() const { return m_packs; }
@@ -97,7 +100,28 @@ private:
     static ChrysalisPalette builtinPalette(VisualMode mode);
     static bool parseHexColor(const std::string& hex, nxui::Color& out);
 
+    void ensureWallWorkerLocked();
+    void wallWorkerLoop();
+
+    struct PackStyleOverrides {
+        bool hasAccent = false;        nxui::Color accent{};
+        bool hasBgTop = false;         nxui::Color bgTop{};
+        bool hasBgBottom = false;      nxui::Color bgBottom{};
+        bool hasSurfacePill = false;   nxui::Color surfacePill{};
+        bool hasCardBg = false;        nxui::Color cardBg{};
+        bool hasDockBg = false;        nxui::Color dockBg{};
+        bool hasTextPrimary = false;   nxui::Color textPrimary{};
+        bool hasTextSecondary = false; nxui::Color textSecondary{};
+        bool hasTileRadius = false;    float tileRadius = 22.f;
+        bool hasGlassOpacity = false;  float glassOpacity = 0.72f;
+        bool hasLiquidGlass = false;   bool liquidGlass = false;
+    };
+    static bool parsePackStyleFile(const std::string& jsonPath, PackStyleOverrides& out,
+                                   std::string* outName = nullptr,
+                                   std::string* outAuthor = nullptr);
+
     std::vector<ThemePackInfo> m_packs;
+    std::unordered_map<std::string, PackStyleOverrides> m_packStyleCache;
     ChrysalisPalette m_palette;
     nxui::Color m_baseAccent{0x28E09EFFu};
     bool m_hasPackAccent = false;
@@ -107,7 +131,12 @@ private:
 
     std::thread m_wallThread;
     std::mutex m_wallMutex;
+    std::condition_variable m_wallCv;
     std::atomic<uint64_t> m_wallGen{0};
+    bool m_wallStop = false;
+    bool m_wallPending = false;
+    std::string m_wallPendingPath;
+    uint64_t m_wallPendingGen = 0;
     bool m_wallReady = false;
     uint64_t m_wallReadyGen = 0;
     img::DecodedImage m_wallDecoded;

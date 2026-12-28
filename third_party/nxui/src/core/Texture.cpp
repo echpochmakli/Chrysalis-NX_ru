@@ -15,11 +15,11 @@ namespace nxui {
 
 Texture::Texture(Texture&& o) noexcept
     : m_image(o.m_image)
-    , m_mem(static_cast<dk::MemBlock&&>(o.m_mem))
-    , m_width(o.m_width), m_height(o.m_height)
-    , m_slot(o.m_slot), m_valid(o.m_valid)
+    , m_mem(std::move(o.m_mem))
     , m_allocSize(o.m_allocSize)
-    , m_gpu(o.m_gpu), m_renderer(o.m_renderer) {
+    , m_gpu(o.m_gpu), m_renderer(o.m_renderer)
+    , m_width(o.m_width), m_height(o.m_height)
+    , m_slot(o.m_slot), m_valid(o.m_valid) {
     o.m_width = o.m_height = 0;
     o.m_slot = -1;
     o.m_valid = false;
@@ -33,7 +33,7 @@ Texture& Texture::operator=(Texture&& o) noexcept {
     retireGpuResources();
     m_mem = nullptr;
     m_image = o.m_image;
-    m_mem = static_cast<dk::MemBlock&&>(o.m_mem);
+    m_mem = std::move(o.m_mem);
     m_width = o.m_width;
     m_height = o.m_height;
     m_slot = o.m_slot;
@@ -124,7 +124,7 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
         .initialize(layout);
 
     const uint32_t needed = layout.getSize();
-    m_mem = gpu.allocImageMemory(needed);
+    m_mem = gpu.allocImageMemoryOwned(needed);
     if (!m_mem) {
         std::printf("[Texture] allocImageMemory FAILED (%dx%d) — GPU budget exhausted\n", w, h);
         m_valid = false;
@@ -150,6 +150,7 @@ bool Texture::loadFromPixels(GpuDevice& gpu, Renderer& ren,
     m_slot = ren.registerTexture(view);
     if (m_slot < 0) {
         // Emergency reclaim of deferred descriptor slots if all 2048 were burst-allocated
+        gpu.waitForTextureUploads();
         gpu.waitIdle();
         ren.reclaimReleasedTextureSlotsAfterIdle();
         m_slot = ren.registerTexture(view);

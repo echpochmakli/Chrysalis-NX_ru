@@ -37,11 +37,17 @@ void GpuDevice::shutdown() {
 
 int GpuDevice::beginFrame() {
     m_slot = (m_slot + 1) % NUM_FB;
+    m_frameActive = true;
     return m_slot;
 }
 
 void GpuDevice::endFrame() {
+    m_frameActive = false;
     SDL_RenderPresent(m_sdlRenderer);
+}
+
+void GpuDevice::abortFrame() {
+    m_frameActive = false;
 }
 
 void GpuDevice::setSwapInterval(uint32_t interval) {

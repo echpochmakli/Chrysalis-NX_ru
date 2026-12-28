@@ -81,8 +81,8 @@ private:
     void retireGpuResources();
 #endif
 #ifdef NXUI_BACKEND_DEKO3D
-    dk::Image          m_image;
-    dk::UniqueMemBlock m_mem;
+    dk::Image                 m_image;
+    GpuDevice::OwnedMemBlock  m_mem;
     uint32_t m_allocSize = 0;
     GpuDevice* m_gpu = nullptr;
     Renderer* m_renderer = nullptr;

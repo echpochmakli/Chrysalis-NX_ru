@@ -110,9 +110,12 @@ bool GpuDevice::initialize() {
         slot.inFlight = false;
     }
     m_uploadSlot = 0;
-    m_uploadBatchActive = false;
+    m_uploadBatchDepth = 0;
+    m_uploadSlotPrepared = false;
     m_uploadBatchCount = 0;
     m_frameCount = 0;
+    m_frameActive = false;
+    m_retiredMemBlocks.reserve(512);
 
     if (!m_codePool.create(m_dev, CODE_POOL_SIZE,
             DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code)) {
@@ -126,6 +129,8 @@ bool GpuDevice::initialize() {
         dataSize += VS_UBO_SIZE + 256;
         dataSize += FS_UBO_SIZE * FS_UBO_RING + 256;
     }
+    dataSize += VS_UBO_SIZE + 256;       // static half-res offscreen VS UBO
+    dataSize += FS_UBO_SIZE * 2 + 512;   // 2 static Basic FS UBOs (useTexture=0, 1)
     dataSize += MAX_TEXTURES * sizeof(DkImageDescriptor) + DK_IMAGE_DESCRIPTOR_ALIGNMENT;
     dataSize += MAX_SAMPLERS * sizeof(DkSamplerDescriptor) + DK_SAMPLER_DESCRIPTOR_ALIGNMENT;
     dataSize = (dataSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
@@ -138,6 +143,31 @@ bool GpuDevice::initialize() {
         m_idxOff[i]   = m_dataPool.alloc(IDX_BUF_SIZE, 256);
         m_vsUboOff[i] = m_dataPool.alloc(VS_UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT);
         m_fsUboOff[i] = m_dataPool.alloc(FS_UBO_SIZE * FS_UBO_RING, DK_UNIFORM_BUF_ALIGNMENT);
+    }
+    m_offVsUboOff      = m_dataPool.alloc(VS_UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT);
+    m_basicFsUboOff[0] = m_dataPool.alloc(FS_UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT);
+    m_basicFsUboOff[1] = m_dataPool.alloc(FS_UBO_SIZE, DK_UNIFORM_BUF_ALIGNMENT);
+    // Pre-fill static half-res ortho projection UBO for bindRenderTarget() (zero mid-frame CPU memcpy)
+    {
+        float proj[16] = {};
+        const float offW = static_cast<float>(FB_WIDTH / 2);
+        const float offH = static_cast<float>(FB_HEIGHT / 2);
+        proj[ 0] =  2.f / offW;
+        proj[ 5] = -2.f / offH;
+        proj[10] = -1.f;
+        proj[12] = -1.f;
+        proj[13] =  1.f;
+        proj[15] =  1.f;
+        std::memset(m_dataPool.cpuAddr(m_offVsUboOff), 0, VS_UBO_SIZE);
+        std::memcpy(m_dataPool.cpuAddr(m_offVsUboOff), proj, sizeof(proj));
+    }
+    // Pre-fill 2 static Basic FS UBOs (useTexture=0 and useTexture=1) so Basic draws
+    // NEVER consume FS_UBO_RING slots or issue per-draw pushConstants!
+    {
+        std::memset(m_dataPool.cpuAddr(m_basicFsUboOff[0]), 0, FS_UBO_SIZE);
+        std::memset(m_dataPool.cpuAddr(m_basicFsUboOff[1]), 0, FS_UBO_SIZE);
+        const int32_t one = 1;
+        std::memcpy(m_dataPool.cpuAddr(m_basicFsUboOff[1]), &one, sizeof(one));
     }
     m_imgDescOff = m_dataPool.alloc(MAX_TEXTURES * sizeof(DkImageDescriptor), DK_IMAGE_DESCRIPTOR_ALIGNMENT);
     m_samDescOff = m_dataPool.alloc(MAX_SAMPLERS * sizeof(DkSamplerDescriptor), DK_SAMPLER_DESCRIPTOR_ALIGNMENT);
@@ -219,7 +249,7 @@ bool GpuDevice::createOffscreenTargets() {
         totalOff = (totalOff + offAlign - 1) & ~(offAlign - 1);
         totalOff += offSize;
     }
-    if (!hasSafeProcessHeadroom(totalOff) ||
+    if (!hasSafeProcessHeadroom(totalOff, false) ||
         !m_offPool.create(m_dev, totalOff, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)) {
         return false;
     }
@@ -235,19 +265,18 @@ bool GpuDevice::createOffscreenTargets() {
 }
 
 size_t GpuDevice::freeHeapBytes() {
-    size_t unclaimed = 0;
-    if (fake_heap_end > fake_heap_start) {
-        char* curBrk = static_cast<char*>(::sbrk(0));
-        if (curBrk && curBrk != reinterpret_cast<char*>(-1) &&
-            curBrk >= fake_heap_start && curBrk <= fake_heap_end) {
-            unclaimed = static_cast<size_t>(fake_heap_end - curBrk);
-        }
-    }
+    // Compute from a single atomic ::mallinfo() snapshot (total - uordblks)
+    // to eliminate cross-thread sbrk(0)+mallinfo() TOCTOU double-counting.
     const struct mallinfo mi = ::mallinfo();
-    return unclaimed + static_cast<size_t>(mi.fordblks);
+    if (fake_heap_end > fake_heap_start) {
+        const size_t total = static_cast<size_t>(fake_heap_end - fake_heap_start);
+        const size_t used  = mi.uordblks + mi.hblkhd;
+        return (total > used) ? (total - used) : 0u;
+    }
+    return mi.fordblks;
 }
 
-bool GpuDevice::hasSafeProcessHeadroom(uint32_t bytes) const {
+bool GpuDevice::hasSafeProcessHeadroom(uint32_t bytes, bool probeMemalign) const {
     if (bytes == 0 || bytes > UINT32_MAX - (kGpuAlign * 2u))
         return false;
     const uint32_t aligned = (bytes + kGpuAlign - 1) & ~(kGpuAlign - 1);
@@ -268,23 +297,27 @@ bool GpuDevice::hasSafeProcessHeadroom(uint32_t bytes) const {
         if (freeHeap < static_cast<size_t>(aligned) + static_cast<size_t>(m_cpuHeapReserve))
             return false;
     }
-    // Probe memalign BEFORE calling into deko3d (exact allocator used by
-    // dk::detail::Device::allocMem, +4 KiB for deko3d metadata):
-    // deko3d calls RaiseError(DkResult_OutOfMemory = 2359-0003) -> svcBreak
-    // unconditionally if allocation fails due to heap exhaustion OR fragmentation!
-    void* probe = ::memalign(kGpuAlign, static_cast<size_t>(aligned) + kGpuAlign);
-    if (!probe) return false;
-    std::free(probe);
+    if (probeMemalign) {
+        // Legacy callers that let deko3d allocate internally still probe memalign first
+        // (+4 KiB for deko3d metadata) to avoid RaiseError(DkResult_OutOfMemory = 2359-0003).
+        void* probe = ::memalign(kGpuAlign, static_cast<size_t>(aligned) + kGpuAlign);
+        if (!probe) return false;
+        std::free(probe);
+    }
     return true;
 }
 
 int GpuDevice::beginFrame() {
     if (!m_swapchain || !m_queue) return -1;
+    if (m_frameActive) {
+        abortFrame();
+    }
     m_slot = m_queue.acquireImage(m_swapchain);
     if (m_slot < 0 || m_slot >= NUM_FB) {
         m_slot = -1;
         return -1;
     }
+    m_frameActive = true;
     ++m_frameCount;
 
     // Wait for the GPU to finish the PREVIOUS frame that used this slot's
@@ -302,11 +335,34 @@ int GpuDevice::beginFrame() {
 }
 
 void GpuDevice::endFrame() {
-    if (!m_swapchain || !m_queue || m_slot < 0 || m_slot >= NUM_FB) return;
+    if (!m_frameActive || !m_swapchain || !m_queue || m_slot < 0 || m_slot >= NUM_FB) {
+        m_frameActive = false;
+        return;
+    }
+    // Submit any texture uploads batched during onRender() BEFORE the frame draws!
+    flushPendingUploadBatch();
+
     // Signal the fence for this slot so the NEXT time beginFrame()
     // acquires the same slot, it can wait for completion.
     m_cmdbuf[m_slot].signalFence(m_frameFences[m_slot]);
 
+    auto cmdList = m_cmdbuf[m_slot].finishList();
+    m_queue.submitCommands(cmdList);
+    m_queue.presentImage(m_swapchain, m_slot);
+    m_frameActive = false;
+}
+
+void GpuDevice::abortFrame() {
+    if (!m_frameActive) return;
+    m_frameActive = false;
+    flushPendingUploadBatch();
+    if (!m_swapchain || !m_queue || m_slot < 0 || m_slot >= NUM_FB) return;
+
+    // Discard partially recorded frame commands, signal the slot fence, and
+    // present the dequeued swapchain slot back to NWindow so slots never leak!
+    m_cmdbuf[m_slot].clear();
+    m_cmdbuf[m_slot].addMemory(m_cmdPool[m_slot].block, 0, CMD_BUF_SIZE);
+    m_cmdbuf[m_slot].signalFence(m_frameFences[m_slot]);
     auto cmdList = m_cmdbuf[m_slot].finishList();
     m_queue.submitCommands(cmdList);
     m_queue.presentImage(m_swapchain, m_slot);
@@ -331,19 +387,24 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
 
     const uint32_t byteSize = static_cast<uint32_t>(outW) * static_cast<uint32_t>(outH) * 4u;
     const uint32_t stagingSize = (byteSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
-    if (!hasSafeProcessHeadroom(stagingSize))
+    if (!hasSafeProcessHeadroom(stagingSize, false))
         return false;
-    // MemBlockMaker::create() returns a plain handle; only UniqueMemBlock frees it.
-    dk::UniqueMemBlock staging = dk::MemBlockMaker{m_dev, stagingSize}
-        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
-        .create();
-    if (!staging || !staging.getCpuAddr())
+    void* stagingMem = ::memalign(kGpuAlign, stagingSize);
+    if (!stagingMem)
+        return false;
+    OwnedMemBlock staging(
+        dk::MemBlockMaker{m_dev, stagingSize}
+            .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+            .setStorage(stagingMem)
+            .create(),
+        stagingMem);
+    if (!staging || !staging.block.getCpuAddr())
         return false;
 
     // Full-res path needs an uncompressed blit target: swapchain images use
     // HwCompression, and copyImageToBuffer from those is unreliable / soft.
     dk::Image tempImage;
-    dk::UniqueMemBlock tempImageMem;
+    OwnedMemBlock tempImageMem;
     if (!useHalf) {
         dk::ImageLayout layout;
         dk::ImageLayoutMaker{m_dev}
@@ -353,11 +414,17 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
             .initialize(layout);
         const uint32_t imgSize =
             (static_cast<uint32_t>(layout.getSize()) + kGpuAlign - 1) & ~(kGpuAlign - 1);
-        if (!hasSafeProcessHeadroom(imgSize))
+        if (!hasSafeProcessHeadroom(imgSize, false))
             return false;
-        tempImageMem = dk::MemBlockMaker{m_dev, imgSize}
-            .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
-            .create();
+        void* tmpMem = ::memalign(kGpuAlign, imgSize);
+        if (!tmpMem)
+            return false;
+        tempImageMem = OwnedMemBlock(
+            dk::MemBlockMaker{m_dev, imgSize}
+                .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
+                .setStorage(tmpMem)
+                .create(),
+            tmpMem);
         if (!tempImageMem)
             return false;
         tempImage.initialize(layout, tempImageMem, 0);
@@ -395,7 +462,7 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
                                static_cast<uint32_t>(outH), 1};
     dlSlot.cmdbuf.copyImageToBuffer(
         srcView, copyRect,
-        DkCopyBuf{staging.getGpuAddr(), 0, 0});
+        DkCopyBuf{staging.block.getGpuAddr(), 0, 0});
 
     // Force a 3D-engine sync so the copy finishes before CPU reads.
     // See deko3d notes on copyImageToBuffer + L2 invalidation.
@@ -407,7 +474,7 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
     m_queue.waitIdle();
 
     outRgba.resize(byteSize);
-    std::memcpy(outRgba.data(), staging.getCpuAddr(), byteSize);
+    std::memcpy(outRgba.data(), staging.block.getCpuAddr(), byteSize);
     return true;
 }
 
@@ -501,6 +568,7 @@ void GpuDevice::recreateSwapchain() {
     }
 
     // Force the next beginFrame() to re-acquire a slot from the fresh swapchain.
+    m_frameActive = false;
     m_slot = -1;
     // A new swapchain presents every vblank; the next setSwapInterval re-applies.
     m_swapInterval = 1;
@@ -539,6 +607,7 @@ void GpuDevice::remountDisplayForCaptureMitm() {
             m_queue.presentImage(m_swapchain, slot);
     }
 
+    m_frameActive = false;
     m_slot = -1;
     m_swapInterval = 1;
     logGpu("[GpuDevice] display remounted for FT capture mitm (valid=%d newLayer=0x%llx layerRc=0x%x)",
@@ -552,20 +621,22 @@ dk::UniqueMemBlock GpuDevice::allocImageMemory(uint32_t size) {
     if (size == 0 || size > UINT32_MAX - (kGpuAlign - 1))
         return {};
     size = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
-    if ((size > m_imageBudget || m_imageMemUsed > m_imageBudget - size || !hasSafeProcessHeadroom(size)) &&
+    bool headroomOk = hasSafeProcessHeadroom(size, true);
+    if ((size > m_imageBudget || m_imageMemUsed > m_imageBudget - size || !headroomOk) &&
         !m_retiredMemBlocks.empty()) {
         // Reclaim deferred retired textures immediately before refusing on tight VRAM/RAM pools
         waitForTextureUploads();
         waitIdle();
         pumpRetiredImageMemory(true);
+        headroomOk = hasSafeProcessHeadroom(size, true);
     }
     if (size > m_imageBudget || m_imageMemUsed > m_imageBudget - size) {
-        GpuDevice::logGpu( "[GpuDevice] image budget exceeded (%llu + %u > %llu), skipping\n",
-                     (unsigned long long)m_imageMemUsed, size,
-                     (unsigned long long)m_imageBudget);
-        return {};  // return empty MemBlock — caller should check validity
+        GpuDevice::logGpu("[GpuDevice] image budget exceeded (%llu + %u > %llu), skipping\n",
+                          (unsigned long long)m_imageMemUsed, size,
+                          (unsigned long long)m_imageBudget);
+        return {};
     }
-    if (!hasSafeProcessHeadroom(size)) {
+    if (!headroomOk) {
         GpuDevice::logGpu("[GpuDevice] refusing %u image bytes (low process/heap headroom)\n", size);
         return {};
     }
@@ -580,37 +651,132 @@ dk::UniqueMemBlock GpuDevice::allocImageMemory(uint32_t size) {
     return blk;
 }
 
-void GpuDevice::deferFreeImageMemory(dk::UniqueMemBlock&& block, uint32_t size) {
+GpuDevice::OwnedMemBlock GpuDevice::allocImageMemoryOwned(uint32_t size) {
+    if (size == 0 || size > UINT32_MAX - (kGpuAlign - 1))
+        return {};
+    size = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
+    bool headroomOk = hasSafeProcessHeadroom(size, false);
+    if ((size > m_imageBudget || m_imageMemUsed > m_imageBudget - size || !headroomOk) &&
+        !m_retiredMemBlocks.empty()) {
+        // Reclaim deferred retired textures immediately before refusing on tight VRAM/RAM pools
+        waitForTextureUploads();
+        waitIdle();
+        pumpRetiredImageMemory(true);
+        headroomOk = hasSafeProcessHeadroom(size, false);
+    }
+    if (size > m_imageBudget || m_imageMemUsed > m_imageBudget - size) {
+        GpuDevice::logGpu("[GpuDevice] image budget exceeded (%llu + %u > %llu), skipping\n",
+                          (unsigned long long)m_imageMemUsed, size,
+                          (unsigned long long)m_imageBudget);
+        return {};
+    }
+    if (!headroomOk) {
+        GpuDevice::logGpu("[GpuDevice] refusing %u image bytes (low process/heap headroom)\n", size);
+        return {};
+    }
+    // Allocate backing memory directly via memalign and hand it to dk::MemBlockMaker::setStorage()
+    // so there is ZERO probe-then-allocate TOCTOU and OOM returns cleanly instead of 2359-0003!
+    void* storage = ::memalign(kGpuAlign, size);
+    if (!storage && !m_retiredMemBlocks.empty()) {
+        waitForTextureUploads();
+        waitIdle();
+        pumpRetiredImageMemory(true);
+        storage = ::memalign(kGpuAlign, size);
+    }
+    if (!storage) {
+        GpuDevice::logGpu("[GpuDevice] refusing %u image bytes (memalign OOM/fragmentation)\n", size);
+        return {};
+    }
+    auto blk = dk::MemBlockMaker{m_dev, size}
+        .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
+        .setStorage(storage)
+        .create();
+    if (!blk) {
+        std::free(storage);
+        GpuDevice::logGpu("[GpuDevice] image allocation failed (%u bytes)\n", size);
+        return {};
+    }
+    m_imageMemUsed += size;
+    return OwnedMemBlock(std::move(blk), storage);
+}
+
+void GpuDevice::deferFreeImageMemoryImpl(dk::UniqueMemBlock&& block, void* storage, uint32_t size) noexcept {
+    const uint32_t aligned = (size > 0) ? ((size + kGpuAlign - 1) & ~(kGpuAlign - 1)) : 0u;
     if (!block) {
+        if (storage) std::free(storage);
         if (size > 0) freeImageMemory(size);
         return;
     }
     if (!m_queue || !m_dev) {
         // Device already shutting down
         block = {};
-        if (size > 0) {
-            size = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
-            m_imageMemUsed = (size <= m_imageMemUsed) ? (m_imageMemUsed - size) : 0;
+        if (storage) std::free(storage);
+        if (aligned > 0) {
+            m_imageMemUsed = (aligned <= m_imageMemUsed) ? (m_imageMemUsed - aligned) : 0;
         }
         return;
     }
-    const uint32_t aligned = (size > 0) ? ((size + kGpuAlign - 1) & ~(kGpuAlign - 1)) : 0u;
+    // Reserve capacity BEFORE moving ownership of (block, storage) into the
+    // temporary RetiredMemBlock so a bad_alloc can NEVER destroy them before waitIdle()!
+    if (m_retiredMemBlocks.size() == m_retiredMemBlocks.capacity()) {
+        try {
+            const size_t newCap = m_retiredMemBlocks.capacity()
+                ? (m_retiredMemBlocks.capacity() * 2u) : 512u;
+            m_retiredMemBlocks.reserve(newCap);
+        } catch (const std::bad_alloc&) {
+            waitForTextureUploads();
+            waitIdle();
+            pumpRetiredImageMemory(true);
+            if (m_frameActive && m_retiredMemBlocks.size() < m_retiredMemBlocks.capacity()) {
+                m_retiredMemBlocks.push_back(RetiredMemBlock{
+                    OwnedMemBlock(std::move(block), storage), aligned, m_frameCount + 4
+                });
+                m_retiredMemBytes += aligned;
+                return;
+            }
+            block = {};
+            if (storage) std::free(storage);
+            if (aligned > 0) {
+                m_imageMemUsed = (aligned <= m_imageMemUsed) ? (m_imageMemUsed - aligned) : 0;
+            }
+            return;
+        }
+    }
+    m_retiredMemBlocks.push_back(RetiredMemBlock{
+        OwnedMemBlock(std::move(block), storage), aligned, m_frameCount + 4
+    });
     m_retiredMemBytes += aligned;
-    m_retiredMemBlocks.push_back(RetiredMemBlock{std::move(block), aligned, m_frameCount + 4});
+}
+
+void GpuDevice::deferFreeImageMemory(dk::UniqueMemBlock&& block, uint32_t size) {
+    deferFreeImageMemoryImpl(std::move(block), nullptr, size);
+}
+
+void GpuDevice::deferFreeImageMemory(OwnedMemBlock&& mem, uint32_t size) {
+    void* storage = mem.storage;
+    mem.storage = nullptr;
+    deferFreeImageMemoryImpl(std::move(mem.block), storage, size);
 }
 
 void GpuDevice::pumpRetiredImageMemory(bool forceAll) {
     if (m_retiredMemBlocks.empty())
         return;
     size_t write = 0;
+    const uint64_t currentFrameReady = m_frameCount + 4;
     for (size_t i = 0; i < m_retiredMemBlocks.size(); ++i) {
         auto& item = m_retiredMemBlocks[i];
-        if (forceAll || item.readyFrame <= m_frameCount) {
+        // When forceAll runs mid-frame (m_frameActive == true), never destroy blocks
+        // retired during THIS unsubmitted frame (readyFrame >= m_frameCount + 4), as
+        // the active command buffer may still sample them!
+        const bool canReclaim = forceAll
+            ? (!m_frameActive || item.readyFrame < currentFrameReady)
+            : (item.readyFrame <= m_frameCount);
+        if (canReclaim) {
             if (item.size > 0) {
                 m_imageMemUsed = (item.size <= m_imageMemUsed) ? (m_imageMemUsed - item.size) : 0;
                 m_retiredMemBytes = (item.size <= m_retiredMemBytes) ? (m_retiredMemBytes - item.size) : 0;
             }
-            item.block = {};
+            item.mem.reset();
         } else {
             if (write != i) m_retiredMemBlocks[write] = std::move(item);
             ++write;
@@ -643,55 +809,64 @@ GpuDevice::ImageAlloc GpuDevice::allocImageFromPool(uint32_t size, uint32_t alig
         return {};
     if (alignment < kGpuAlign) alignment = kGpuAlign;
     size = (size + kGpuAlign - 1) & ~(kGpuAlign - 1);
-    if ((size > m_imageBudget || m_imageMemUsed > m_imageBudget - size) && !m_retiredMemBlocks.empty()) {
-        waitForTextureUploads();
-        waitIdle();
-        pumpRetiredImageMemory(true);
-    }
-    if (size > m_imageBudget || m_imageMemUsed > m_imageBudget - size) {
-        GpuDevice::logGpu( "[GpuDevice] pool budget exceeded (%llu + %u > %llu)\n",
-                     (unsigned long long)m_imageMemUsed, size,
-                     (unsigned long long)m_imageBudget);
-        return {};
-    }
 
-    // Try to fit in an existing chunk (no new kernel allocation needed).
+    // Try to fit in an existing chunk first (full chunkSize is already accounted in m_imageMemUsed!).
     for (auto& chunk : m_imageChunks) {
-        uint32_t aligned = (chunk.used + alignment - 1) & ~(alignment - 1);
+        uint32_t aligned = 0;
+        if ((alignment & (alignment - 1u)) == 0u) {
+            aligned = (chunk.used + alignment - 1u) & ~(alignment - 1u);
+        } else {
+            aligned = ((chunk.used + alignment - 1u) / alignment) * alignment;
+        }
         if (aligned >= chunk.used && aligned <= chunk.size && size <= chunk.size - aligned) {
             chunk.used = aligned + size;
-            m_imageMemUsed += size;
-            m_poolMemUsed  += size;
-            return {chunk.block, aligned};
+            return {chunk.mem.block, aligned};
         }
     }
 
-    // Need a new chunk — verify process & malloc heap headroom against the full chunkSize.
+    // Need a new chunk — account full chunkSize (no alignment/tail undercount!) and
+    // verify budget + process headroom against the full chunkSize.
     uint32_t chunkSize = std::max(kImageChunkSize, size);
     chunkSize = (chunkSize + kGpuAlign - 1) & ~(kGpuAlign - 1);
 
-    if (!hasSafeProcessHeadroom(chunkSize) && !m_retiredMemBlocks.empty()) {
+    bool headroomOk = hasSafeProcessHeadroom(chunkSize, false);
+    if ((chunkSize > m_imageBudget || m_imageMemUsed > m_imageBudget - chunkSize || !headroomOk) &&
+        !m_retiredMemBlocks.empty()) {
         waitForTextureUploads();
         waitIdle();
         pumpRetiredImageMemory(true);
+        headroomOk = hasSafeProcessHeadroom(chunkSize, false);
     }
-    if (!hasSafeProcessHeadroom(chunkSize)) {
+    if (chunkSize > m_imageBudget || m_imageMemUsed > m_imageBudget - chunkSize) {
+        GpuDevice::logGpu("[GpuDevice] pool budget exceeded (%llu + %u > %llu)\n",
+                          (unsigned long long)m_imageMemUsed, chunkSize,
+                          (unsigned long long)m_imageBudget);
+        return {};
+    }
+    if (!headroomOk) {
         GpuDevice::logGpu("[GpuDevice] pool refusing %u chunk bytes (low process/heap headroom)\n", chunkSize);
         return {};
     }
 
+    void* storage = ::memalign(kGpuAlign, chunkSize);
+    if (!storage) {
+        GpuDevice::logGpu("[GpuDevice] pool memalign failed (%u bytes)\n", chunkSize);
+        return {};
+    }
     auto blk = dk::MemBlockMaker{m_dev, chunkSize}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
+        .setStorage(storage)
         .create();
     if (!blk) {
+        std::free(storage);
         GpuDevice::logGpu("[GpuDevice] pooled image allocation failed (%u bytes)\n",
                           chunkSize);
         return {};
     }
-    m_imageChunks.push_back({std::move(blk), chunkSize, size});
-    m_imageMemUsed += size;
-    m_poolMemUsed  += size;
-    return {m_imageChunks.back().block, 0};
+    m_imageChunks.push_back({OwnedMemBlock(std::move(blk), storage), chunkSize, size});
+    m_imageMemUsed += chunkSize;
+    m_poolMemUsed  += chunkSize;
+    return {m_imageChunks.back().mem.block, 0};
 }
 
 void GpuDevice::resetImagePool() {
@@ -730,6 +905,17 @@ void GpuDevice::flushUploadSlot(int idx) {
     slot.inFlight = true;
 }
 
+void GpuDevice::flushPendingUploadBatch() {
+    if (!m_uploadSlotPrepared)
+        return;
+    m_uploadSlotPrepared = false;
+    if (m_uploadBatchCount == 0)
+        return;
+    flushUploadSlot(m_uploadSlot);
+    m_uploadSlot = (m_uploadSlot + 1) % NUM_UPLOAD_SLOTS;
+    m_uploadBatchCount = 0;
+}
+
 bool GpuDevice::uploadTexture(dk::Image& dst, const void* pixels, uint32_t size,
                               uint32_t w, uint32_t h)
 {
@@ -752,66 +938,81 @@ bool GpuDevice::uploadTexture(dk::Image& dst, const void* pixels, uint32_t size,
         return false;
     }
 
-    // Stream oversized textures in horizontal row strips through the ALREADY-ALLOCATED
-    // slot.stagingPool — ZERO dynamic dk::MemBlockMaker::create() calls during upload!
-    // Prevents deko3d's unconditional RaiseError(DkResult_OutOfMemory = 2359-0003) crash.
-    auto uploadOversizedSync = [&](UploadSlot& slot) -> bool {
+    // Stream oversized textures in horizontal row strips alternating across ALL
+    // pre-allocated upload slots (overlapping CPU memcpy with GPU DMA) and waiting
+    // once at the end — ZERO dynamic dk::MemBlockMaker::create() calls!
+    auto uploadOversizedSync = [&]() -> bool {
         const uint64_t rowBytes64 = static_cast<uint64_t>(w) * 4ull;
-        if (!slot.stagingPool.cpuBase || rowBytes64 == 0 || rowBytes64 > slot.stagingPool.size) {
-            GpuDevice::logGpu("[GpuDevice] staging pool (%u B) too small for %ux%u row (%llu B)\n",
-                              slot.stagingPool.size, w, h, (unsigned long long)rowBytes64);
-            return false;
-        }
+        if (rowBytes64 == 0) return false;
         const uint32_t rowBytes = static_cast<uint32_t>(rowBytes64);
-        const uint32_t maxRows  = std::max<uint32_t>(1u, slot.stagingPool.size / rowBytes);
         const auto* srcBytes    = static_cast<const uint8_t*>(pixels);
         dk::ImageView view{dst};
 
-        for (uint32_t y = 0; y < h; y += maxRows) {
-            const uint32_t stripH = std::min<uint32_t>(maxRows, h - y);
+        uint32_t y = 0;
+        while (y < h) {
+            const int idx = m_uploadSlot;
+            waitForUploadSlot(idx);
+            auto& s = m_uploadSlots[idx];
+            if (!s.stagingPool.cpuBase || rowBytes64 > s.stagingPool.size) {
+                GpuDevice::logGpu("[GpuDevice] staging pool (%u B) too small for %ux%u row (%llu B)\n",
+                                  s.stagingPool.size, w, h, (unsigned long long)rowBytes64);
+                waitForTextureUploads();
+                return false;
+            }
+            const uint32_t maxRows = std::max<uint32_t>(1u, s.stagingPool.size / rowBytes);
+            const uint32_t stripH  = std::min<uint32_t>(maxRows, h - y);
             const size_t stripBytes = static_cast<size_t>(stripH) * static_cast<size_t>(rowBytes);
-            std::memcpy(slot.stagingPool.cpuBase,
+
+            std::memcpy(s.stagingPool.cpuBase,
                         srcBytes + static_cast<size_t>(y) * static_cast<size_t>(rowBytes),
                         stripBytes);
-            slot.cmdbuf.clear();
-            slot.cmdbuf.addMemory(slot.cmdPool.block, 0, kUploadCmdBufSize);
-            slot.cmdbuf.copyBufferToImage(
-                {slot.stagingPool.gpuAddr(0), 0, 0},
+            s.cmdbuf.clear();
+            s.cmdbuf.addMemory(s.cmdPool.block, 0, kUploadCmdBufSize);
+            s.cmdbuf.copyBufferToImage(
+                {s.stagingPool.gpuAddr(0), 0, 0},
                 view,
                 {0, y, 0, w, stripH, 1});
-            slot.cmdbuf.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
-            slot.cmdbuf.signalFence(slot.fence);
-            m_queue.submitCommands(slot.cmdbuf.finishList());
+            if (y + stripH >= h) {
+                s.cmdbuf.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            }
+            s.cmdbuf.signalFence(s.fence);
+            m_queue.submitCommands(s.cmdbuf.finishList());
             m_queue.flush();
-            slot.fence.wait();
+            s.inFlight = true;
+
+            m_uploadSlot = (idx + 1) % NUM_UPLOAD_SLOTS;
+            y += stripH;
         }
-        slot.inFlight = false;
+        // Wait once at the end after all alternating strip copies finish.
+        waitForTextureUploads();
         return true;
     };
 
-    if (m_uploadBatchActive) {
+    const bool batching = (m_uploadBatchDepth > 0 || m_frameActive);
+    if (batching) {
         auto* slot = &m_uploadSlots[m_uploadSlot];
         if (size > slot->stagingPool.size) {
-            // Oversized texture inside an active batch: flush queued copies,
-            // upload synchronously via tempStaging, then resume the batch slot.
-            if (m_uploadBatchCount > 0) {
-                flushUploadSlot(m_uploadSlot);
-                m_uploadSlot = (m_uploadSlot + 1) % NUM_UPLOAD_SLOTS;
-                waitForUploadSlot(m_uploadSlot);
-                m_uploadBatchCount = 0;
-                slot = &m_uploadSlots[m_uploadSlot];
-            }
-            const bool ok = uploadOversizedSync(*slot);
+            flushPendingUploadBatch();
+            return uploadOversizedSync();
+        }
+
+        if (!m_uploadSlotPrepared) {
+            waitForUploadSlot(m_uploadSlot);
+            slot = &m_uploadSlots[m_uploadSlot];
             slot->stagingPool.used = 0;
             slot->cmdbuf.clear();
             slot->cmdbuf.addMemory(slot->cmdPool.block, 0, kUploadCmdBufSize);
-            return ok;
+            m_uploadBatchCount = 0;
+            m_uploadSlotPrepared = true;
         }
 
-        uint32_t stagingOffset = slot->stagingPool.alloc(size, 256);
+        constexpr unsigned kMaxCopiesPerUploadCmdBuf = 256u;
+        uint32_t stagingOffset = (m_uploadBatchCount < kMaxCopiesPerUploadCmdBuf)
+            ? slot->stagingPool.alloc(size, 256)
+            : UINT32_MAX;
         if (stagingOffset == UINT32_MAX && m_uploadBatchCount > 0) {
-            // Staging slot filled mid-batch: flush with fence and rotate to the
-            // other upload slot instead of failing the batch.
+            // Staging slot or cmdbuf cap reached mid-batch: flush with fence and
+            // rotate to the other upload slot instead of failing or overflowing!
             flushUploadSlot(m_uploadSlot);
             m_uploadSlot = (m_uploadSlot + 1) % NUM_UPLOAD_SLOTS;
             waitForUploadSlot(m_uploadSlot);
@@ -857,25 +1058,15 @@ bool GpuDevice::uploadTexture(dk::Image& dst, const void* pixels, uint32_t size,
         return true;
     }
 
-    const bool ok = uploadOversizedSync(slot);
-    m_uploadSlot = (m_uploadSlot + 1) % NUM_UPLOAD_SLOTS;
-    return ok;
+    return uploadOversizedSync();
 }
 
 void GpuDevice::beginTextureUploadBatch() {
-    if (m_uploadBatchActive)
-        return;
-    waitForUploadSlot(m_uploadSlot);
-
-    auto& slot = m_uploadSlots[m_uploadSlot];
-    slot.stagingPool.used = 0;
-    slot.cmdbuf.clear();
-    slot.cmdbuf.addMemory(slot.cmdPool.block, 0, kUploadCmdBufSize);
-    m_uploadBatchCount = 0;
-    m_uploadBatchActive = true;
+    ++m_uploadBatchDepth;
 }
 
 void GpuDevice::waitForTextureUploads() {
+    flushPendingUploadBatch();
     bool any = false;
     for (int i = 0; i < NUM_UPLOAD_SLOTS; ++i) {
         if (m_uploadSlots[i].inFlight) {
@@ -897,22 +1088,25 @@ void GpuDevice::waitForTextureUploads() {
 }
 
 void GpuDevice::endTextureUploadBatch() {
-    if (!m_uploadBatchActive)
+    if (m_uploadBatchDepth == 0)
         return;
-    m_uploadBatchActive = false;
-    if (m_uploadBatchCount == 0)
-        return;
+    --m_uploadBatchDepth;
+    if (m_uploadBatchDepth == 0 && !m_frameActive) {
+        flushPendingUploadBatch();
+    }
+}
 
-    flushUploadSlot(m_uploadSlot);
-    m_uploadSlot = (m_uploadSlot + 1) % NUM_UPLOAD_SLOTS;
-    m_uploadBatchCount = 0;
+void GpuDevice::abortTextureUploadBatch() {
+    m_uploadBatchDepth = 0;
+    flushPendingUploadBatch();
 }
 
 void GpuDevice::shutdown() {
-    if (m_uploadBatchActive)
-        endTextureUploadBatch();
+    abortTextureUploadBatch();
+    abortFrame();
     waitForTextureUploads();
     if (m_queue) m_queue.waitIdle();
+    m_frameActive = false;
     pumpRetiredImageMemory(true);
     m_swapchain    = {};
     for (int i = 0; i < NUM_FB; ++i)

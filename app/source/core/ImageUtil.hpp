@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <memory>
 #include <new>
 #include <string>
 #include <sys/stat.h>
@@ -23,8 +24,100 @@ struct DecodedImage {
     std::vector<uint8_t> rgba;
     int width = 0;
     int height = 0;
-    bool valid() const { return !rgba.empty() && width > 0 && height > 0; }
+    bool valid() const {
+        if (width <= 0 || height <= 0) return false;
+        const uint64_t need = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+        return rgba.size() >= need;
+    }
 };
+
+namespace detail {
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f = -1) noexcept : fd(f) {}
+    ~ScopedFd() noexcept { close(); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    void close() noexcept {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    bool valid() const noexcept { return fd >= 0; }
+};
+
+struct WebpDeleter {
+    void operator()(uint8_t* p) const noexcept {
+        if (p) WebPFree(p);
+    }
+};
+
+struct StbiDeleter {
+    void operator()(uint8_t* p) const noexcept {
+        if (p) stbi_image_free(p);
+    }
+};
+
+using WebpPtr = std::unique_ptr<uint8_t, WebpDeleter>;
+using StbiPtr = std::unique_ptr<uint8_t, StbiDeleter>;
+
+inline bool computeFitDims(int sw, int sh, int maxW, int maxH, int& dw, int& dh) noexcept {
+    if (sw <= 0 || sh <= 0) {
+        dw = dh = 0;
+        return false;
+    }
+    if ((maxW <= 0 || sw <= maxW) && (maxH <= 0 || sh <= maxH)) {
+        dw = sw;
+        dh = sh;
+        return false;
+    }
+    float scale = 1.0f;
+    if (maxW > 0) scale = std::min(scale, static_cast<float>(maxW) / static_cast<float>(sw));
+    if (maxH > 0) scale = std::min(scale, static_cast<float>(maxH) / static_cast<float>(sh));
+    dw = std::max(1, static_cast<int>(std::round(static_cast<float>(sw) * scale)));
+    dh = std::max(1, static_cast<int>(std::round(static_cast<float>(sh) * scale)));
+    return (dw != sw || dh != sh);
+}
+
+// Decode WebP directly into out.rgba (using libwebp native scaling when shrinking,
+// avoiding an intermediate full-resolution 33 MiB RGBA buffer!).
+inline DecodedImage decodeWebpDirect(const uint8_t* bytes, size_t size, int w, int h,
+                                     int maxW, int maxH) {
+    DecodedImage out;
+    int dw = w, dh = h;
+    const bool scale = computeFitDims(w, h, maxW, maxH, dw, dh);
+    if (dw <= 0 || dh <= 0) return out;
+
+    WebPDecoderConfig cfg;
+    if (!WebPInitDecoderConfig(&cfg)) return out;
+    struct DecBufGuard {
+        WebPDecBuffer* buf;
+        ~DecBufGuard() { if (buf) WebPFreeDecBuffer(buf); }
+    } bufGuard{&cfg.output};
+
+    out.rgba.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 4u);
+    cfg.output.colorspace = MODE_RGBA;
+    cfg.output.is_external_memory = 1;
+    cfg.output.u.RGBA.rgba = out.rgba.data();
+    cfg.output.u.RGBA.size = out.rgba.size();
+    cfg.output.u.RGBA.stride = dw * 4;
+    if (scale) {
+        cfg.options.use_scaling = 1;
+        cfg.options.scaled_width = dw;
+        cfg.options.scaled_height = dh;
+    }
+
+    if (WebPDecode(bytes, size, &cfg) != VP8_STATUS_OK) {
+        return {};
+    }
+    out.width = dw;
+    out.height = dh;
+    return out;
+}
+
+} // namespace detail
 
 inline bool isWebpHeader(const uint8_t* data, size_t size) {
     return data && size >= 12 &&
@@ -32,60 +125,82 @@ inline bool isWebpHeader(const uint8_t* data, size_t size) {
            std::memcmp(data + 8, "WEBP", 4) == 0;
 }
 
-// Fast integer fixed-point bilinear downscale to fit within (maxW, maxH).
-inline DecodedImage shrinkToFit(const uint8_t* src, int sw, int sh, int maxW, int maxH) {
+// Fast integer fixed-point bilinear downscale of a sub-rectangle [rx,ry,rw,rh]
+// to fit within (maxW, maxH) with ZERO intermediate crop buffer!
+inline DecodedImage shrinkToFitRect(const uint8_t* src, int srcW, int srcH,
+                                    int rx, int ry, int rw, int rh,
+                                    int maxW, int maxH) {
     DecodedImage out;
-    if (!src || sw <= 0 || sh <= 0) return out;
-    if ((maxW <= 0 || sw <= maxW) && (maxH <= 0 || sh <= maxH)) {
-        out.width = sw;
-        out.height = sh;
-        out.rgba.assign(src, src + static_cast<size_t>(sw) * sh * 4);
+    if (!src || srcW <= 0 || srcH <= 0 || rw <= 0 || rh <= 0) return out;
+    rx = std::clamp(rx, 0, srcW - 1);
+    ry = std::clamp(ry, 0, srcH - 1);
+    rw = std::clamp(rw, 1, srcW - rx);
+    rh = std::clamp(rh, 1, srcH - ry);
+
+    const size_t srcStride = static_cast<size_t>(srcW) * 4u;
+    if ((maxW <= 0 || rw <= maxW) && (maxH <= 0 || rh <= maxH)) {
+        out.width = rw;
+        out.height = rh;
+        out.rgba.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u);
+        const size_t dstStride = static_cast<size_t>(rw) * 4u;
+        if (rx == 0 && rw == srcW) {
+            std::memcpy(out.rgba.data(), src + static_cast<size_t>(ry) * srcStride,
+                        dstStride * static_cast<size_t>(rh));
+        } else {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t* sRow = src + static_cast<size_t>(ry + y) * srcStride
+                                          + static_cast<size_t>(rx) * 4u;
+                std::memcpy(out.rgba.data() + static_cast<size_t>(y) * dstStride, sRow, dstStride);
+            }
+        }
         return out;
     }
-    float scale = 1.0f;
-    if (maxW > 0) scale = std::min(scale, static_cast<float>(maxW) / sw);
-    if (maxH > 0) scale = std::min(scale, static_cast<float>(maxH) / sh);
-    const int dw = std::max(1, static_cast<int>(std::round(sw * scale)));
-    const int dh = std::max(1, static_cast<int>(std::round(sh * scale)));
+
+    int dw = rw, dh = rh;
+    detail::computeFitDims(rw, rh, maxW, maxH, dw, dh);
     out.width = dw;
     out.height = dh;
-    out.rgba.resize(static_cast<size_t>(dw) * dh * 4);
+    out.rgba.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 4u);
 
     // Precompute X coordinates & 8-bit weights once outside the row loop!
     struct XTap { uint32_t o0, o1; uint32_t wx, iwx; };
     std::vector<XTap> xtap(static_cast<size_t>(dw));
-    const float xRatio = static_cast<float>(sw) / static_cast<float>(dw);
+    const float xRatio = static_cast<float>(rw) / static_cast<float>(dw);
     for (int x = 0; x < dw; ++x) {
         float fx = (x + 0.5f) * xRatio - 0.5f;
         if (fx < 0.f) fx = 0.f;
         int x0 = static_cast<int>(fx);
         int x1 = x0 + 1;
-        if (x0 >= sw) x0 = sw - 1;
-        if (x1 >= sw) x1 = sw - 1;
+        if (x0 >= rw) x0 = rw - 1;
+        if (x1 >= rw) x1 = rw - 1;
         uint32_t wx = static_cast<uint32_t>((fx - x0) * 256.f + 0.5f);
         if (wx > 256u) wx = 256u;
-        xtap[x] = {static_cast<uint32_t>(x0) * 4u, static_cast<uint32_t>(x1) * 4u, wx, 256u - wx};
+        xtap[static_cast<size_t>(x)] = {
+            static_cast<uint32_t>(rx + x0) * 4u,
+            static_cast<uint32_t>(rx + x1) * 4u,
+            wx,
+            256u - wx
+        };
     }
 
-    const float yRatio = static_cast<float>(sh) / static_cast<float>(dh);
-    const size_t srcStride = static_cast<size_t>(sw) * 4u;
+    const float yRatio = static_cast<float>(rh) / static_cast<float>(dh);
     for (int y = 0; y < dh; ++y) {
         float fy = (y + 0.5f) * yRatio - 0.5f;
         if (fy < 0.f) fy = 0.f;
         int y0 = static_cast<int>(fy);
         int y1 = y0 + 1;
-        if (y0 >= sh) y0 = sh - 1;
-        if (y1 >= sh) y1 = sh - 1;
+        if (y0 >= rh) y0 = rh - 1;
+        if (y1 >= rh) y1 = rh - 1;
         uint32_t wy = static_cast<uint32_t>((fy - y0) * 256.f + 0.5f);
         if (wy > 256u) wy = 256u;
         const uint32_t iwy = 256u - wy;
 
-        const uint8_t* row0 = src + static_cast<size_t>(y0) * srcStride;
-        const uint8_t* row1 = src + static_cast<size_t>(y1) * srcStride;
-        uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * dw * 4u;
+        const uint8_t* row0 = src + static_cast<size_t>(ry + y0) * srcStride;
+        const uint8_t* row1 = src + static_cast<size_t>(ry + y1) * srcStride;
+        uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(dw) * 4u;
 
         for (int x = 0; x < dw; ++x) {
-            const auto& t = xtap[x];
+            const auto& t = xtap[static_cast<size_t>(x)];
             const uint8_t* p00 = row0 + t.o0;
             const uint8_t* p10 = row0 + t.o1;
             const uint8_t* p01 = row1 + t.o0;
@@ -102,43 +217,43 @@ inline DecodedImage shrinkToFit(const uint8_t* src, int sw, int sh, int maxW, in
     return out;
 }
 
+// Fast integer fixed-point bilinear downscale to fit within (maxW, maxH).
+inline DecodedImage shrinkToFit(const uint8_t* src, int sw, int sh, int maxW, int maxH) {
+    return shrinkToFitRect(src, sw, sh, 0, 0, sw, sh, maxW, maxH);
+}
+
 inline DecodedImage shrinkBilinear(const uint8_t* src, int sw, int sh, int maxSide) {
     return shrinkToFit(src, sw, sh, maxSide, maxSide);
 }
 
 inline DecodedImage decodeMemory(const uint8_t* bytes, size_t size, int maxSide = 0) {
-    DecodedImage out;
-    if (!bytes || size < 8) return out;
+    if (!bytes || size < 8) return {};
+    try {
+        if (isWebpHeader(bytes, size)) {
+            int w = 0, h = 0;
+            if (!WebPGetInfo(bytes, size, &w, &h)) return {};
+            if (!nxui::image::sizeAllowed(w, h, "webp")) return {};
+            nxui::image::BigDecode guard(w, h);
+            return detail::decodeWebpDirect(bytes, size, w, h, maxSide, maxSide);
+        }
 
-    if (isWebpHeader(bytes, size)) {
         int w = 0, h = 0;
-        if (!WebPGetInfo(bytes, size, &w, &h)) return out;
-        if (!nxui::image::sizeAllowed(w, h, "webp")) return out;
+        if (!nxui::image::checkSize(bytes, size, w, h)) return {};
         nxui::image::BigDecode guard(w, h);
-        uint8_t* rgba = WebPDecodeRGBA(bytes, size, &w, &h);
-        if (!rgba) return out;
-        out = shrinkBilinear(rgba, w, h, maxSide);
-        WebPFree(rgba);
-        return out;
+        int ch = 0;
+        detail::StbiPtr rgba(stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &ch, 4));
+        if (!rgba) return {};
+        return shrinkBilinear(rgba.get(), w, h, maxSide);
+    } catch (const std::bad_alloc&) {
+        return {};
     }
-
-    int w = 0, h = 0;
-    if (!nxui::image::checkSize(bytes, size, w, h)) return out;
-    nxui::image::BigDecode guard(w, h);
-    int ch = 0;
-    uint8_t* rgba = stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &ch, 4);
-    if (!rgba) return out;
-    out = shrinkBilinear(rgba, w, h, maxSide);
-    stbi_image_free(rgba);
-    return out;
 }
 
 inline DecodedImage decodeFile(const std::string& path, int maxSide = 0) {
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return {};
+    detail::ScopedFd fd(::open(path.c_str(), O_RDONLY));
+    if (!fd.valid()) return {};
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 8 || st.st_size > 16 * 1024 * 1024) {
-        ::close(fd);
+    if (::fstat(fd.fd, &st) != 0 || st.st_size <= 8 || st.st_size > 16 * 1024 * 1024) {
         return {};
     }
     try {
@@ -146,14 +261,32 @@ inline DecodedImage decodeFile(const std::string& path, int maxSide = 0) {
         size_t got = 0;
         while (got < buf.size()) {
             const size_t chunk = std::min<size_t>(262144u, buf.size() - got);
-            const ssize_t r = ::read(fd, buf.data() + got, chunk);
-            if (r <= 0) { ::close(fd); return {}; }
+            const ssize_t r = ::read(fd.fd, buf.data() + got, chunk);
+            if (r <= 0) return {};
             got += static_cast<size_t>(r);
         }
-        ::close(fd);
-        return decodeMemory(buf.data(), buf.size(), maxSide);
+        // Close FD immediately before decode so it can never stay open or double-close.
+        fd.close();
+
+        if (isWebpHeader(buf.data(), buf.size())) {
+            int w = 0, h = 0;
+            if (!WebPGetInfo(buf.data(), buf.size(), &w, &h)) return {};
+            if (!nxui::image::sizeAllowed(w, h, "webp")) return {};
+            nxui::image::BigDecode guard(w, h);
+            return detail::decodeWebpDirect(buf.data(), buf.size(), w, h, maxSide, maxSide);
+        }
+
+        int w = 0, h = 0;
+        if (!nxui::image::checkSize(buf.data(), buf.size(), w, h)) return {};
+        nxui::image::BigDecode guard(w, h);
+        int ch = 0;
+        detail::StbiPtr rgba(stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &w, &h, &ch, 4));
+        // Release compressed file bytes BEFORE allocating the scaled output buffer!
+        buf.clear();
+        buf.shrink_to_fit();
+        if (!rgba) return {};
+        return shrinkBilinear(rgba.get(), w, h, maxSide);
     } catch (const std::bad_alloc&) {
-        ::close(fd);
         return {};
     }
 }
@@ -179,49 +312,38 @@ inline bool isSupportedImageMagic(const uint8_t* data, size_t size) {
 inline DecodedImage shrinkToFitPremul(const uint8_t* src, int sw, int sh, int maxW, int maxH);
 
 inline DecodedImage decodeMemoryRaw(const uint8_t* bytes, size_t size, int maxW = 0, int maxH = 0) {
-    DecodedImage out;
-    if (!bytes || size < 8) return out;
+    if (!bytes || size < 8) return {};
     try {
         if (isWebpHeader(bytes, size)) {
-            int w = 0, h = 0;
-            if (!WebPGetInfo(bytes, size, &w, &h)) return out;
-            if (!nxui::image::sizeAllowed(w, h, "webp")) return out;
+            WebPBitstreamFeatures feat{};
+            if (WebPGetFeatures(bytes, size, &feat) != VP8_STATUS_OK) return {};
+            const int w = feat.width;
+            const int h = feat.height;
+            if (!nxui::image::sizeAllowed(w, h, "webp")) return {};
             nxui::image::BigDecode guard(w, h);
-            uint8_t* rgba = WebPDecodeRGBA(bytes, size, &w, &h);
-            if (!rgba) return out;
-            try {
-                if ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH)) {
-                    out = shrinkToFitPremul(rgba, w, h, maxW, maxH);
-                } else {
-                    out.width = w;
-                    out.height = h;
-                    out.rgba.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-                }
-            } catch (const std::bad_alloc&) {
-                out = {};
+            const bool needShrink = (maxW > 0 && w > maxW) || (maxH > 0 && h > maxH);
+            if (!needShrink || !feat.has_alpha) {
+                return detail::decodeWebpDirect(bytes, size, w, h, maxW, maxH);
             }
-            WebPFree(rgba);
-            return out;
+            int dw = w, dh = h;
+            detail::WebpPtr rgba(WebPDecodeRGBA(bytes, size, &dw, &dh));
+            if (!rgba) return {};
+            return shrinkToFitPremul(rgba.get(), dw, dh, maxW, maxH);
         }
 
         int w = 0, h = 0;
-        if (!nxui::image::checkSize(bytes, size, w, h)) return out;
+        if (!nxui::image::checkSize(bytes, size, w, h)) return {};
         nxui::image::BigDecode guard(w, h);
         int ch = 0;
-        uint8_t* rgba = stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &ch, 4);
-        if (!rgba) return out;
-        try {
-            if ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH)) {
-                out = shrinkToFitPremul(rgba, w, h, maxW, maxH);
-            } else {
-                out.width = w;
-                out.height = h;
-                out.rgba.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-            }
-        } catch (const std::bad_alloc&) {
-            out = {};
+        detail::StbiPtr rgba(stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &ch, 4));
+        if (!rgba) return {};
+        if ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH)) {
+            return shrinkToFitPremul(rgba.get(), w, h, maxW, maxH);
         }
-        stbi_image_free(rgba);
+        DecodedImage out;
+        out.width = w;
+        out.height = h;
+        out.rgba.assign(rgba.get(), rgba.get() + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
         return out;
     } catch (const std::bad_alloc&) {
         return {};
@@ -365,10 +487,7 @@ inline DecodedImage shrinkToFitPremul(const uint8_t* src, int sw, int sh, int ma
 }
 
 inline DecodedImage decodeMemoryPremul(const uint8_t* bytes, size_t size, int maxW, int maxH) {
-    DecodedImage raw = decodeMemoryRaw(bytes, size);
-    if (!raw.valid()) return {};
-    if ((maxW <= 0 || raw.width <= maxW) && (maxH <= 0 || raw.height <= maxH)) return raw;
-    return shrinkToFitPremul(raw.rgba.data(), raw.width, raw.height, maxW, maxH);
+    return decodeMemoryRaw(bytes, size, maxW, maxH);
 }
 
 // CardsNX transparent-edge detector: samples 64 edge pixels (16/side).
@@ -503,44 +622,95 @@ inline bool clearBackground(DecodedImage& im) {
     if (matchingProbes < 6) return false;
 
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    std::vector<uint8_t> mask(total, 0u); // 1 = flooded background
-    std::vector<int> queue;
-    queue.reserve(static_cast<size_t>(w + h) * 4u);
+    if (w > 65535 || h > 65535) return false;
 
-    auto trySeed = [&](int x, int y) {
-        const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
-        if (mask[idx]) return;
-        const uint8_t* p = im.rgba.data() + idx * 4u;
-        if (p[3] < 40 || maxDiffBg(p) <= 34) {
-            mask[idx] = 1u;
-            queue.push_back(static_cast<int>(idx));
-        }
-    };
+    std::vector<uint8_t> mask;
+    size_t floodedCount = 0;
+    try {
+        mask.assign(total, 0u); // 1 = flooded background
+        auto isBgPixel = [&](size_t idx) -> bool {
+            const uint8_t* p = im.rgba.data() + idx * 4u;
+            return p[3] < 40 || maxDiffBg(p) <= 34;
+        };
 
-    for (int x = 0; x < w; ++x) { trySeed(x, 0); trySeed(x, h - 1); }
-    for (int y = 1; y < h - 1; ++y) { trySeed(0, y); trySeed(w - 1, y); }
+        // Scanline flood-fill stack: stores only 4-byte span seeds instead of every pixel
+        // (cuts peak auxiliary RAM from 8–107 MiB down to a few KiB!).
+        struct SpanSeed { uint16_t x, y; };
+        std::vector<SpanSeed> stack;
+        stack.reserve(static_cast<size_t>(w + h) * 2u);
 
-    size_t head = 0;
-    while (head < queue.size()) {
-        const int idx = queue[head++];
-        const int x = idx % w;
-        const int y = idx / w;
-        const int nx[4] = {x - 1, x + 1, x, x};
-        const int ny[4] = {y, y, y - 1, y + 1};
-        for (int k = 0; k < 4; ++k) {
-            if (nx[k] < 0 || nx[k] >= w || ny[k] < 0 || ny[k] >= h) continue;
-            const size_t nIdx = static_cast<size_t>(ny[k]) * static_cast<size_t>(w) + static_cast<size_t>(nx[k]);
-            if (mask[nIdx]) continue;
-            const uint8_t* p = im.rgba.data() + nIdx * 4u;
-            if (p[3] < 40 || maxDiffBg(p) <= 34) {
-                mask[nIdx] = 1u;
-                queue.push_back(static_cast<int>(nIdx));
+        auto pushEdgeRun = [&](int x, int y, bool& inRun) {
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            if (!mask[idx] && isBgPixel(idx)) {
+                if (!inRun) {
+                    stack.push_back({static_cast<uint16_t>(x), static_cast<uint16_t>(y)});
+                    inRun = true;
+                }
+            } else {
+                inRun = false;
             }
+        };
+
+        bool inTop = false, inBot = false;
+        for (int x = 0; x < w; ++x) {
+            pushEdgeRun(x, 0, inTop);
+            pushEdgeRun(x, h - 1, inBot);
         }
+        bool inLeft = false, inRight = false;
+        for (int y = 1; y < h - 1; ++y) {
+            pushEdgeRun(0, y, inLeft);
+            pushEdgeRun(w - 1, y, inRight);
+        }
+
+        while (!stack.empty()) {
+            const SpanSeed s = stack.back();
+            stack.pop_back();
+            const int y = static_cast<int>(s.y);
+            const int x = static_cast<int>(s.x);
+            const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(w);
+            if (mask[rowBase + static_cast<size_t>(x)] || !isBgPixel(rowBase + static_cast<size_t>(x)))
+                continue;
+
+            int lx = x;
+            while (lx > 0 && !mask[rowBase + static_cast<size_t>(lx - 1)] &&
+                   isBgPixel(rowBase + static_cast<size_t>(lx - 1))) {
+                --lx;
+            }
+            int rx = x;
+            while (rx + 1 < w && !mask[rowBase + static_cast<size_t>(rx + 1)] &&
+                   isBgPixel(rowBase + static_cast<size_t>(rx + 1))) {
+                ++rx;
+            }
+            for (int i = lx; i <= rx; ++i) {
+                mask[rowBase + static_cast<size_t>(i)] = 1u;
+            }
+            floodedCount += static_cast<size_t>(rx - lx + 1);
+
+            auto scanRow = [&](int ny) {
+                if (ny < 0 || ny >= h) return;
+                const size_t nBase = static_cast<size_t>(ny) * static_cast<size_t>(w);
+                bool inRun = false;
+                for (int i = lx; i <= rx; ++i) {
+                    const size_t nIdx = nBase + static_cast<size_t>(i);
+                    if (!mask[nIdx] && isBgPixel(nIdx)) {
+                        if (!inRun) {
+                            stack.push_back({static_cast<uint16_t>(i), static_cast<uint16_t>(ny)});
+                            inRun = true;
+                        }
+                    } else {
+                        inRun = false;
+                    }
+                }
+            };
+            scanRow(y - 1);
+            scanRow(y + 1);
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
     }
 
     // Safety guard: abort if flood cleared <4% or >95% of image
-    if (queue.size() * 100 < total * 4 || queue.size() * 100 > total * 95) return false;
+    if (floodedCount * 100 < total * 4 || floodedCount * 100 > total * 95) return false;
 
     for (size_t i = 0; i < total; ++i) {
         if (mask[i]) {
@@ -682,22 +852,7 @@ inline DecodedImage cropAndScaleHero(const DecodedImage& src, int targetW, int t
         y0 = std::clamp(static_cast<int>(std::round(static_cast<float>(sh - ch) * 0.42f)), 0, sh - ch);
     }
 
-    if (x0 == 0 && y0 == 0 && cw == sw && ch == sh) {
-        return shrinkToFit(src.rgba.data(), sw, sh, targetW, targetH);
-    }
-
-    DecodedImage cropped;
-    cropped.width = cw;
-    cropped.height = ch;
-    cropped.rgba.resize(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4u);
-    const size_t srcStride = static_cast<size_t>(sw) * 4u;
-    const size_t dstStride = static_cast<size_t>(cw) * 4u;
-    for (int y = 0; y < ch; ++y) {
-        const uint8_t* sRow = src.rgba.data() + static_cast<size_t>(y0 + y) * srcStride + static_cast<size_t>(x0) * 4u;
-        uint8_t* dRow = cropped.rgba.data() + static_cast<size_t>(y) * dstStride;
-        std::memcpy(dRow, sRow, dstStride);
-    }
-    return shrinkToFit(cropped.rgba.data(), cw, ch, targetW, targetH);
+    return shrinkToFitRect(src.rgba.data(), sw, sh, x0, y0, cw, ch, targetW, targetH);
 }
 
 // CardsNX seedOf()-style 24-bin HSL vibrancy histogram on a ~2048-pixel strided grid.

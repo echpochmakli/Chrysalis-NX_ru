@@ -249,7 +249,11 @@ void Input::update() {
     uint64_t held = 0;
     HidAnalogStickState ls{}, rs{};
     auto takeMoving = [](HidAnalogStickState& out, const HidAnalogStickState& stick) {
-        if (stick.x != 0 || stick.y != 0)
+        const int64_t newMag = static_cast<int64_t>(stick.x) * stick.x
+                             + static_cast<int64_t>(stick.y) * stick.y;
+        const int64_t curMag = static_cast<int64_t>(out.x) * out.x
+                             + static_cast<int64_t>(out.y) * out.y;
+        if (newMag > curMag)
             out = stick;
     };
     for (const HidNpadIdType id : kNpadIds) {

@@ -107,6 +107,7 @@ private:
 
     std::unique_ptr<Activity> m_activity;
     std::unique_ptr<Activity> m_pendingActivity;
+    bool m_activityCreated = false;
     bool m_running = true;
     bool m_renderEnabled = true;
     bool m_sleeping = false;

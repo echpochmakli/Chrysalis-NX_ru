@@ -16,9 +16,9 @@ namespace nxui {
 namespace {
 
 constexpr float    kIdleCalmSec        = 2.5f;   // > 2.5s quiet → ~20 Hz software-paced (swapInterval stays 1)
-constexpr float    kIdleDeepSec        = 25.f;   // > 25s quiet  → ~2 Hz present, ~30 Hz poll
-constexpr float    kDeepIdlePresentSec = 0.5f;   // ~2 Hz periodic GPU refresh in Deep Idle
-constexpr uint64_t kDeepIdlePollNs     = 33'000'000ULL; // ~30 Hz responsive input/update poll
+constexpr float    kIdleDeepSec        = 25.f;   // > 25s quiet  → ~0.1 Hz fallback present, ~20 Hz poll (wakes on requestRedraw)
+constexpr float    kDeepIdlePresentSec = 10.0f;  // fallback periodic refresh in Deep Idle (events wake immediately via requestRedraw)
+constexpr uint64_t kDeepIdlePollNs     = 50'000'000ULL; // ~20 Hz responsive input/update poll in Deep Idle
 constexpr uint64_t kCalmFrameNs        = 16'666'667ULL; // 1 vblank (~16.67 ms) for CardsNX software Calm pacing
 
 constexpr uint64_t kAsleepTickNs     = 50'000'000ULL;
@@ -84,8 +84,9 @@ bool Application::applyPendingActivity() {
         return true;
 
     AnimationManager::instance().clear();
-    if (m_activity)
+    if (m_activity && m_activityCreated)
         m_activity->onDestroy();
+    m_activityCreated = false;
 
     m_activity = std::move(m_pendingActivity);
     m_navHeldMask = 0;
@@ -95,12 +96,15 @@ bool Application::applyPendingActivity() {
     if (m_activity) {
         m_activity->m_rootBox->setRect({0, 0, (float)m_gpu.width(), (float)m_gpu.height()});
         requestRedraw();
-        return m_activity->onCreate();
+        const bool ok = m_activity->onCreate();
+        m_activityCreated = ok;
+        return ok;
     }
     return true;
 }
 
 bool Application::initialize() {
+    m_activityCreated = false;
     if (!m_gpu.initialize()) return false;
 
     m_renderer = std::make_unique<Renderer>(m_gpu);
@@ -118,15 +122,20 @@ bool Application::initialize() {
     // content from a previous process is never visible on screen.
     // Activities may replace the default clear with a seamless return-from-game
     // capture (via gpu().captureLastApplicationRgba()) or leave-frame splash.
-    m_gpu.beginFrame();
-    m_renderer->beginFrame();
-    if (m_activity)
-        m_activity->presentInitialFrame(*m_renderer);
-    m_renderer->endFrame();
-    m_gpu.endFrame();
+    if (m_gpu.beginFrame() >= 0) {
+        m_renderer->beginFrame();
+        if (m_activity)
+            m_activity->presentInitialFrame(*m_renderer);
+        m_renderer->endFrame();
+        m_gpu.endFrame();
+    }
 
     if (m_activity) {
-        if (!m_activity->onCreate()) return false;
+        if (!m_activity->onCreate()) {
+            m_activityCreated = false;
+            return false;
+        }
+        m_activityCreated = true;
     }
     return true;
 }
@@ -357,6 +366,22 @@ void Application::run() {
         float dt = rawDt;
         if (dt > 0.1f) dt = 0.016f;
 
+        auto recoverFromException = [&]() {
+#ifdef NXUI_BACKEND_DEKO3D
+            m_gpu.abortTextureUploadBatch();
+            m_gpu.abortFrame();
+            m_gpu.waitForTextureUploads();
+            m_gpu.waitIdle();
+            m_gpu.pumpRetiredImageMemory(true);
+            if (m_renderer)
+                m_renderer->reclaimReleasedTextureSlotsAfterIdle();
+#else
+            m_gpu.abortFrame();
+            m_gpu.waitIdle();
+#endif
+            svcSleepThread(16'000'000LL);
+        };
+
         if (m_sleeping) {
             // The console is asleep: nothing is on screen, so stop submitting
             // frames and stop touching input. The activity still gets a slow
@@ -364,8 +389,15 @@ void Application::run() {
             // daemon is read; anything else it does is skipped on its side.
             m_deepIdle = false;
             wasDeepIdle = false;
-            if (m_activity)
-                m_activity->onUpdate(dt);
+            if (m_activity) {
+                try {
+                    m_activity->onUpdate(dt);
+                } catch (const std::bad_alloc&) {
+                    recoverFromException();
+                } catch (const std::exception&) {
+                    recoverFromException();
+                }
+            }
             if (!m_running) break;
             // If onUpdate cleared sleeping (wake), fall through and present
             // immediately — don't burn another 50ms before the first frame.
@@ -398,10 +430,10 @@ void Application::run() {
             deepIdleSincePresent = 0.f;
             calmTurnsSincePresent = 0;
         }
-        dispatchInput();
 
         if (m_activity) {
             try {
+            dispatchInput();
             m_activity->onUpdate(dt);
             if (m_sleeping || !m_running) {
                 m_deepIdle = false;
@@ -428,9 +460,9 @@ void Application::run() {
                 // 3-tier battery-saving render cadence (CardsNX software-paced pattern):
                 //   Tier 1 (Active):    input / animation / wantsActiveFrameRate() → 60 Hz
                 //   Tier 2 (Calm):      > 2.5s quiet → ~20 Hz (1 drawn turn in 3, software sleep)
-                //   Tier 3 (Deep Idle): > 25s quiet  → ~30 Hz input/update poll with ZERO GPU
-                //                       submissions between ~2 Hz refreshes, waking immediately on
-                //                       any input or Application::requestRedraw().
+                //   Tier 3 (Deep Idle): > 25s quiet  → ~20 Hz input/update poll with ZERO GPU
+                //                       submissions between 10s fallback refreshes, waking immediately
+                //                       on any input or Application::requestRedraw().
                 // Swapchain interval stays permanently at 1 — never toggles live via
                 // nwindowSetSwapInterval (prevents Horizon VI binder queue desync 2359-0001).
                 const bool moving = AnimationManager::instance().anyMoving()
@@ -502,7 +534,7 @@ void Application::run() {
                     const float renderMs = static_cast<float>(renderEnd - renderStart) * tickToMs;
                     const float presentIntervalMs =
                         static_cast<float>(renderEnd - lastPresentTick) * tickToMs;
-                    const float intervalMs = (deepIdle || calm) ? presentIntervalMs : (dt * 1000.f);
+                    const float intervalMs = (deepIdle || calm) ? presentIntervalMs : (rawDt * 1000.f);
                     const uint32_t expectedVblanks = (calm && !deepIdle) ? 3u : 1u;
                     ++window.frames;
                     if (calm) ++window.idleFrames;
@@ -548,19 +580,24 @@ void Application::run() {
                 presentStartTick = lastPresentTick;
             }
             } catch (const std::bad_alloc&) {
-                m_gpu.waitIdle();
-#ifdef NXUI_BACKEND_DEKO3D
-                m_gpu.pumpRetiredImageMemory(true);
-#endif
-                svcSleepThread(16'000'000LL);
+                recoverFromException();
             } catch (const std::exception&) {
-                svcSleepThread(16'000'000LL);
+                recoverFromException();
             }
         }
     }
 }
 
 void Application::shutdown() {
+    // Wait for GPU to go idle BEFORE tearing down activity/renderer resources
+    // (such as m_whiteMemBlock and activity-owned textures).
+#ifdef NXUI_BACKEND_DEKO3D
+    m_gpu.abortTextureUploadBatch();
+    m_gpu.abortFrame();
+    m_gpu.waitForTextureUploads();
+#endif
+    m_gpu.waitIdle();
+
     // Clear all pending animations before destroying the activity so that
     // tween callbacks don't fire on already-destroyed widgets.
     AnimationManager::instance().clear();
@@ -568,7 +605,10 @@ void Application::shutdown() {
     m_input.shutdown();
 
     if (m_activity) {
-        m_activity->onDestroy();
+        if (m_activityCreated) {
+            m_activity->onDestroy();
+            m_activityCreated = false;
+        }
         m_activity.reset();
     }
     m_pendingActivity.reset();

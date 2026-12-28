@@ -13,4 +13,9 @@ bool setTvUnderscanAndApply(uint32_t underscan);
 void setLingeringNetworkThreads(bool lingering);
 bool hasLingeringNetworkThreads();
 
+// Standalone NRO OTA "Restart Now" handoff: exits cleanly through main() so
+// romfsExit() + .nro.new promotion + fsdevCommitDevice("sdmc") run before reboot.
+void requestPendingRebootAfterExit();
+bool hasPendingRebootAfterExit();
+
 } // namespace chrysalis::display

@@ -44,7 +44,7 @@ bool probe(const std::uint8_t* data, std::size_t size, Info& out) {
     int w = 0, h = 0;
     if (!readU16(data, size, i, w) || !readU16(data, size, i, h))
         return false;
-    if (w <= 0 || h <= 0)
+    if (!nxui::image::sizeAllowed(w, h, "gif"))
         return false;
 
     const std::uint8_t packed = data[i++];
@@ -127,6 +127,11 @@ bool decode(const std::uint8_t* data, std::size_t size,
         if (!u)
             break;
 
+        if (!nxui::image::sizeAllowed(g.w, g.h, "gif")) {
+            ok = false;
+            break;
+        }
+
         const int delayMs = g.delay > 0 ? g.delay : 100;
         if (!onFrame(u, g.w, g.h, delayMs, index)) {
             ok = true; // caller stopped early — still a successful stream
@@ -134,31 +139,31 @@ bool decode(const std::uint8_t* data, std::size_t size,
         }
         ++index;
 
-        const int stride = g.w * g.h * 4;
-        if (stride <= 0) {
+        const std::size_t stride = static_cast<std::size_t>(g.w) * static_cast<std::size_t>(g.h) * 4u;
+        if (stride == 0) {
             ok = false;
             break;
         }
 
         // Keep previous / two-back canvases for disposal method 3.
         if (!prevCopy) {
-            prevCopy = static_cast<stbi_uc*>(STBI_MALLOC(static_cast<std::size_t>(stride)));
+            prevCopy = static_cast<stbi_uc*>(STBI_MALLOC(stride));
             if (!prevCopy) {
                 ok = false;
                 break;
             }
-            std::memcpy(prevCopy, u, static_cast<std::size_t>(stride));
+            std::memcpy(prevCopy, u, stride);
             twoBack = nullptr;
         } else {
             if (!twoBackCopy) {
-                twoBackCopy = static_cast<stbi_uc*>(STBI_MALLOC(static_cast<std::size_t>(stride)));
+                twoBackCopy = static_cast<stbi_uc*>(STBI_MALLOC(stride));
                 if (!twoBackCopy) {
                     ok = false;
                     break;
                 }
             }
-            std::memcpy(twoBackCopy, prevCopy, static_cast<std::size_t>(stride));
-            std::memcpy(prevCopy, u, static_cast<std::size_t>(stride));
+            std::memcpy(twoBackCopy, prevCopy, stride);
+            std::memcpy(prevCopy, u, stride);
             twoBack = twoBackCopy;
         }
     }

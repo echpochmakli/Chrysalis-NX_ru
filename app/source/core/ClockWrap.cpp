@@ -7,16 +7,34 @@
 extern "C" void __libnx_init_time(void);
 
 namespace {
+// Lock-free seqlock protecting (g_seedPosix, g_seedTick) against torn reads
+// that could otherwise pair (oldPosix, newTick) and jump CLOCK_REALTIME backwards.
+std::atomic<uint32_t> g_seq{0};
 std::atomic<uint64_t> g_seedPosix{0};
 std::atomic<uint64_t> g_seedTick{0};
 std::atomic<int32_t>  g_tzOffsetSec{0};
+std::atomic<bool>     g_tzSeeded{false};
+std::atomic_flag      g_writeLock = ATOMIC_FLAG_INIT;
 
 uint64_t computeNowUtcNs(uint64_t& outSec, uint64_t& outNsec) {
-    const uint64_t basePosix = g_seedPosix.load(std::memory_order_acquire);
+    uint64_t basePosix = 0;
+    uint64_t baseTick  = 0;
+    for (int attempt = 0; ; ++attempt) {
+        const uint32_t s1 = g_seq.load(std::memory_order_acquire);
+        if (s1 & 1u) {
+            if (attempt >= 32) svcSleepThread(0);
+            continue;
+        }
+        basePosix = g_seedPosix.load(std::memory_order_relaxed);
+        baseTick  = g_seedTick.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_seq.load(std::memory_order_relaxed);
+        if (s1 == s2) break;
+        if (attempt >= 32) svcSleepThread(0);
+    }
     if (basePosix == 0) return 0;
-    const uint64_t baseTick = g_seedTick.load(std::memory_order_acquire);
-    const uint64_t nowTick  = armGetSystemTick();
-    const uint64_t deltaNs  = (nowTick >= baseTick) ? armTicksToNs(nowTick - baseTick) : 0ULL;
+    const uint64_t nowTick = armGetSystemTick();
+    const uint64_t deltaNs = (nowTick >= baseTick) ? armTicksToNs(nowTick - baseTick) : 0ULL;
     outSec  = basePosix + (deltaNs / 1000000000ULL);
     outNsec = deltaNs % 1000000000ULL;
     return basePosix;
@@ -25,14 +43,28 @@ uint64_t computeNowUtcNs(uint64_t& outSec, uint64_t& outNsec) {
 
 namespace chrysalis::clock {
 
-void seedTime(uint64_t posixUtc, int32_t tzOffsetSec) {
-    if (posixUtc > 0) {
-        g_seedTick.store(armGetSystemTick(), std::memory_order_release);
-        g_seedPosix.store(posixUtc, std::memory_order_release);
+void seedTime(uint64_t posixUtc, int32_t tzOffsetSec, bool updateTz) {
+    if (posixUtc > 0 && static_cast<int64_t>(posixUtc) > 0) {
+        while (g_writeLock.test_and_set(std::memory_order_acquire)) {
+            svcSleepThread(0);
+        }
+        const uint32_t seq = g_seq.load(std::memory_order_relaxed);
+        g_seq.store(seq + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        g_seedTick.store(armGetSystemTick(), std::memory_order_relaxed);
+        g_seedPosix.store(posixUtc, std::memory_order_relaxed);
+        g_seq.store(seq + 2u, std::memory_order_release);
+        g_writeLock.clear(std::memory_order_release);
     }
-    if (tzOffsetSec != 0 || g_tzOffsetSec.load(std::memory_order_relaxed) == 0) {
+    if (updateTz) {
         g_tzOffsetSec.store(tzOffsetSec, std::memory_order_release);
+        g_tzSeeded.store(true, std::memory_order_release);
     }
+}
+
+void seedTime(uint64_t posixUtc, int32_t tzOffsetSec) {
+    const bool updateTz = (tzOffsetSec != 0) || !g_tzSeeded.load(std::memory_order_acquire);
+    seedTime(posixUtc, tzOffsetSec, updateTz);
 }
 
 void seedFromLibnxOnce() {
@@ -48,16 +80,22 @@ void seedFromLibnxOnce() {
         }
     }
     int32_t tzOff = 0;
+    bool tzOk = false;
     if (nowPosix > 0) {
         TimeCalendarTime cal{};
         TimeCalendarAdditionalInfo info{};
         if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(nowPosix, &cal, &info))) {
             tzOff = info.offset;
+            tzOk = true;
         }
-        seedTime(nowPosix, tzOff);
+        seedTime(nowPosix, tzOff, tzOk);
     }
     // Immediately release all 5-6 glue/time IPC sessions so we never exhaust sm:!
     timeExit();
+}
+
+void reseedFromLibnx() {
+    seedFromLibnxOnce();
 }
 
 uint64_t nowUtcSec() {

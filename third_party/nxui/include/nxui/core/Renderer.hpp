@@ -202,6 +202,7 @@ private:
     void endShape();
     void drawRoundedMasked(const Rect& dest, float radius, const Color& color,
                            const Rect& uv, float thickness = 0.f);
+    bool hasVertexSpace(uint32_t count);
     void addVertex(float x, float y, float u, float v, const Color& c);
     void addQuad(float x0, float y0, float x1, float y1,
                  float u0, float v0, float u1, float v1, const Color& c);
@@ -230,7 +231,10 @@ private:
     Vertex2D*  m_vtxBase   = nullptr;
     uint32_t   m_vtxCount  = 0;
     uint32_t   m_vtxBatchStart = 0;
+    bool       m_vtxOverflowWarned = false;
     int        m_curTexSlot = -1;
+    int        m_boundTexSlot = -1;
+    int        m_boundFsUboMode = -1;
     bool       m_texturing  = false;
 
     // Clip stack
@@ -249,10 +253,11 @@ private:
 
     // Offscreen target descriptor slots
     int m_offDescSlot[GpuDevice::NUM_OFFSCREEN] = {};
+    bool m_offscreenBlurred[GpuDevice::NUM_OFFSCREEN] = {};
 
 #ifdef NXUI_BACKEND_DEKO3D
-    dk::Image          m_whiteImage;
-    dk::UniqueMemBlock m_whiteMemBlock;
+    dk::Image                 m_whiteImage;
+    GpuDevice::OwnedMemBlock  m_whiteMemBlock;
 
     // Track whether any image/sampler descriptor has been written
     // via CPU memcpy since the last GPU-side barrier.  When true,

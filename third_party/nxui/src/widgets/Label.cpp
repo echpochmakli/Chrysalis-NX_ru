@@ -63,15 +63,23 @@ std::vector<std::string> Label::wrappedLines(float maxWidth) const {
         if (word.empty()) return;
 
         std::string chunk;
-        for (char ch : word) {
+        for (size_t idx = 0; idx < word.size(); ) {
+            const unsigned char c = static_cast<unsigned char>(word[idx]);
+            size_t cpLen = 1;
+            if ((c & 0xE0) == 0xC0) cpLen = 2;
+            else if ((c & 0xF0) == 0xE0) cpLen = 3;
+            else if ((c & 0xF8) == 0xF0) cpLen = 4;
+            if (idx + cpLen > word.size()) cpLen = word.size() - idx;
+
             std::string test = chunk;
-            test.push_back(ch);
+            test.append(word, idx, cpLen);
             float w = m_font->measure(test).x * m_textScale;
             if (!chunk.empty() && w > width) {
                 lines.push_back(chunk);
                 chunk.clear();
             }
-            chunk.push_back(ch);
+            chunk.append(word, idx, cpLen);
+            idx += cpLen;
         }
         if (!chunk.empty())
             lines.push_back(chunk);

@@ -125,6 +125,7 @@ struct Config {
     std::unordered_map<std::string, HeroCrop> heroCrops;
     std::vector<std::string> seenGiftKeys;
     std::unordered_map<std::string, uint8_t> gameStatus;                          // 0=None, 1=Playing, 2=Backlog, 3=Beaten, 4=100%, 5=Dropped
+    std::unordered_map<std::string, uint64_t> recentLaunches;                     // Monotonic launch timestamps for Last Played interleaving (capped at 128)
 
     // O(1) lookup mirrors (rebuilt on load/mutators so render loops never do O(N^2) scans!)
     std::unordered_set<uint64_t> favoriteSet;
@@ -161,6 +162,8 @@ struct Config {
     void markGiftSeen(const std::string& key);
     uint8_t getGameStatus(const std::string& key) const;
     void setGameStatus(const std::string& key, uint8_t status);
+    uint64_t lastLaunchOrder(const std::string& key) const;
+    void recordRecentLaunch(const std::string& key, uint64_t nowUtc = 0);
     static const char* gameStatusLabel(uint8_t status);
     static const char* sfxPackName(int pack);
     static const char* accentPresetName(int preset);

@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <unordered_set>
 
@@ -2592,6 +2593,42 @@ std::string LibraryManager::folderTitleForId(const std::string& folderId, const 
     return folderId;
 }
 
+void LibraryManager::applyLastPlayedOrder(std::vector<LibraryEntry*>& games, const Config& cfg) {
+    if (games.size() < 2 || cfg.recentLaunches.empty()) return;
+    // Horizon's ns order already sorts SwitchTitle entries most-recently-played first.
+    // Propagate recorded launch timestamps monotonically backwards across SwitchTitles
+    // so titles launched outside Chrysalis keep their exact ns position, while recently
+    // played Tico ROMs interleave cleanly into Last Played (and unplayed ROMs stay at the end).
+    std::vector<uint64_t> effTs(games.size(), 0);
+    uint64_t maxSwitchTs = 0;
+    bool hasAnyTicoTs = false;
+    for (int i = static_cast<int>(games.size()) - 1; i >= 0; --i) {
+        const LibraryEntry* e = games[static_cast<size_t>(i)];
+        if (!e) continue;
+        uint64_t ts = cfg.lastLaunchOrder(e->key);
+        if (e->kind == EntryKind::SwitchTitle) {
+            if (ts > maxSwitchTs) maxSwitchTs = ts;
+            else ts = maxSwitchTs;
+        } else if (e->kind == EntryKind::TicoRom) {
+            if (ts > 0) hasAnyTicoTs = true;
+        } else {
+            ts = 0;
+        }
+        effTs[static_cast<size_t>(i)] = ts;
+    }
+    if (!hasAnyTicoTs) return; // Fast-path no-op: SwitchTitles are already in exact Horizon ns order!
+
+    std::vector<size_t> order(games.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return effTs[a] > effTs[b];
+    });
+    std::vector<LibraryEntry*> sorted;
+    sorted.reserve(games.size());
+    for (size_t idx : order) sorted.push_back(games[idx]);
+    games.swap(sorted);
+}
+
 std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId, const Config& cfg,
                                                      const std::string& searchFilter,
                                                      const std::unordered_map<uint64_t, uint64_t>* playSecByTid) {
@@ -2795,7 +2832,9 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
     }
 
     // Apply Sort Mode to game entries (folders placed per cfg.folderPlacement: Start / End / Hidden)
-    if (cfg.sortMode == SortMode::Alphabetical) {
+    if (cfg.sortMode == SortMode::LastPlayed) {
+        applyLastPlayedOrder(gamesOut, cfg);
+    } else if (cfg.sortMode == SortMode::Alphabetical) {
         sortAlphabeticalStable(gamesOut);
     } else if (cfg.sortMode == SortMode::MostPlayed && playSecByTid) {
         std::unordered_map<const LibraryEntry*, std::string> sortKeys;

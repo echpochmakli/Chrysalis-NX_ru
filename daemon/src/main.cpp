@@ -36,6 +36,7 @@
 #include <fstream>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace switchu;
 
@@ -357,10 +358,13 @@ static uint64_t g_pendingTerminateAfterMenuExitTitle = 0;
 static uint64_t g_pendingTerminateAfterMenuExitRequestId = 0;
 // Active donor title ID overridden with nx-hbloader for Full-RAM hbmenu.
 static uint64_t g_fullRamHomebrewDonorId = 0;
+static uint64_t g_fullRamLaunchStartTick = 0;
+static std::unordered_set<uint64_t> g_failedDonorTids;
 
 static void restoreChainloaderState(const char* reason);
 
 static void clearFullRamHomebrewEcs(const char* reason) {
+    g_fullRamLaunchStartTick = 0;
     if (g_fullRamHomebrewDonorId != 0) {
         const uint64_t donor = g_fullRamHomebrewDonorId;
         g_fullRamHomebrewDonorId = 0;
@@ -464,12 +468,21 @@ static constexpr const char* kActiveExefsNspPath         = "sdmc:/atmosphere/con
 static constexpr const char* kDisabledExefsNspPath       = "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp.disabled";
 
 static const char* resolveLoaderExefsPath(bool appLoader, bool need39Bit = false) {
-    struct stat st{};
-    if (appLoader && need39Bit) {
-        std::string p39 = std::string("sdmc:") + kChrysalisAppLoader39ExefsPath + "/main";
-        if (stat(p39.c_str(), &st) == 0) return kChrysalisAppLoader39ExefsPath;
+    (void)need39Bit;
+    struct stat stMain{};
+    struct stat stNpdm{};
+    // Always prefer 39-bit Full-RAM nx-hbloader (address_space_type=3, 1023 handles),
+    // matching stock Atmosphere hbl.nsp Title Override so modern homebrew (AniPMSwitch,
+    // Chromium NX, emulators, media players, ports) never hit 36-bit ASLR or 512-handle limits.
+    if (appLoader) {
+        std::string p39Main = std::string("sdmc:") + kChrysalisAppLoader39ExefsPath + "/main";
+        std::string p39Npdm = std::string("sdmc:") + kChrysalisAppLoader39ExefsPath + "/main.npdm";
+        if (stat(p39Main.c_str(), &stMain) == 0 && stat(p39Npdm.c_str(), &stNpdm) == 0) {
+            return kChrysalisAppLoader39ExefsPath;
+        }
+        return kChrysalisAppLoaderExefsPath;
     }
-    return appLoader ? kChrysalisAppLoaderExefsPath : kChrysalisLoaderExefsPath;
+    return kChrysalisLoaderExefsPath;
 }
 
 static bool pathNeeds39BitAddressSpace(const char* path) {
@@ -2414,56 +2427,120 @@ static AccountUid resolveDefaultLaunchUid() {
     return uid;
 }
 
+static bool isKnownBadDonorTitle(uint64_t tid) {
+    // Skip system/applet-range 01000000000xxxxx titles and streaming/video apps
+    // (YouTube/Hulu/Crunchyroll/Twitch/Niconico/Funimation) whose special NACP/service
+    // profiles or LayeredFS patches frequently reject nx-hbloader with exit reason=5.
+    if (tid < 0x0100001000000000ULL) return true;
+    switch (tid) {
+        case 0x01003A400C3DA000ULL: // YouTube
+        case 0x0100A66003384000ULL: // Hulu
+        case 0x0100D31015526000ULL: // Crunchyroll
+        case 0x01007C40153A4000ULL: // Twitch
+        case 0x010066E003368000ULL: // Niconico
+        case 0x0100A5B00A236000ULL: // Funimation
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void collectAtmosphereModdedTids(std::unordered_set<uint64_t>& anyMod,
+                                        std::unordered_set<uint64_t>& exefsMod) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::directory_iterator it("sdmc:/atmosphere/contents",
+                              fs::directory_options::skip_permission_denied, ec);
+    fs::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code dec;
+        if (!it->is_directory(dec) || dec) continue;
+        const std::string name = it->path().filename().string();
+        if (name.size() != 16) continue;
+        bool hexOk = true;
+        for (char c : name) {
+            if (!std::isxdigit(static_cast<unsigned char>(c))) { hexOk = false; break; }
+        }
+        if (!hexOk) continue;
+        const uint64_t tid = std::strtoull(name.c_str(), nullptr, 16);
+        if (tid == 0) continue;
+        anyMod.insert(tid);
+        std::error_code e1, e2;
+        if (fs::is_directory(it->path() / "exefs", e1) ||
+            fs::is_regular_file(it->path() / "exefs.nsp", e2)) {
+            exefsMod.insert(tid);
+        }
+    }
+}
+
 static uint64_t pickLaunchableDonorFromArrays(const uint64_t* tids, const uint32_t* flags, s32 count) {
     auto isRetail = [](uint64_t tid) {
-        return tid != 0 && ((tid >> 48) == 0x0100ULL);
+        return tid != 0 && ((tid >> 48) == 0x0100ULL) && ((tid & 0xFFFULL) == 0ULL);
     };
-    auto isClean = [](uint32_t fl) {
-        return !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_NeedsUpdate) &&
-               !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_NeedsVerify);
+    auto isSdLaunchable = [](uint32_t fl) {
+        return switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
+               !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCard) &&
+               !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading);
     };
-    // Pass 1: clean installed SD/NAND retail title (CanLaunch, not GameCard/Downloading/NeedsUpdate/NeedsVerify)
+    auto isCardLaunchable = [](uint32_t fl) {
+        return switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
+               switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCardInserted) &&
+               !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading);
+    };
+    // Note: DO NOT penalize AppViewFlag_NeedsUpdate (1<<9) — Horizon sets it on most installed
+    // retail titles and ECS replaces the game ExeFS anyway; penalizing it forced YouTube/video apps!
+    auto noVerifyNeeded = [](uint32_t fl) {
+        return !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_NeedsVerify);
+    };
+
+    std::unordered_set<uint64_t> anyMod;
+    std::unordered_set<uint64_t> exefsMod;
+    collectAtmosphereModdedTids(anyMod, exefsMod);
+
+    // Pass 1: completely unmodded SD/NAND retail game (no atmosphere/contents/<tid>, not bad/blacklisted)
     for (s32 i = 0; i < count; ++i) {
         const uint64_t tid = tids[i];
         const uint32_t fl  = flags[i];
-        if (!isRetail(tid) || !isClean(fl)) continue;
-        if (switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
-            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCard) &&
-            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading)) {
-            return tid;
-        }
+        if (!isRetail(tid) || !isSdLaunchable(fl) || !noVerifyNeeded(fl)) continue;
+        if (isKnownBadDonorTitle(tid) || g_failedDonorTids.count(tid) || anyMod.count(tid)) continue;
+        return tid;
     }
-    // Pass 2: clean inserted GameCard retail title
+    // Pass 2: SD/NAND retail game with NO ExeFS mod (RomFS-only mods do not clash with nx-hbloader)
     for (s32 i = 0; i < count; ++i) {
         const uint64_t tid = tids[i];
         const uint32_t fl  = flags[i];
-        if (!isRetail(tid) || !isClean(fl)) continue;
-        if (switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
-            switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCardInserted) &&
-            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading)) {
-            return tid;
-        }
+        if (!isRetail(tid) || !isSdLaunchable(fl) || !noVerifyNeeded(fl)) continue;
+        if (isKnownBadDonorTitle(tid) || g_failedDonorTids.count(tid) || exefsMod.count(tid)) continue;
+        return tid;
     }
-    // Pass 3: fallback allowing NeedsUpdate/NeedsVerify if no clean donor exists
+    // Pass 3: inserted GameCard retail game with no ExeFS mod
     for (s32 i = 0; i < count; ++i) {
         const uint64_t tid = tids[i];
         const uint32_t fl  = flags[i];
-        if (!isRetail(tid)) continue;
-        if (switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
-            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCard) &&
-            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading)) {
-            return tid;
-        }
+        if (!isRetail(tid) || !isCardLaunchable(fl) || !noVerifyNeeded(fl)) continue;
+        if (isKnownBadDonorTitle(tid) || g_failedDonorTids.count(tid) || exefsMod.count(tid)) continue;
+        return tid;
+    }
+    // Pass 4: any launchable SD/NAND or inserted GameCard retail title without ExeFS mod (allows NeedsVerify)
+    for (s32 i = 0; i < count; ++i) {
+        const uint64_t tid = tids[i];
+        const uint32_t fl  = flags[i];
+        if (!isRetail(tid) || (!isSdLaunchable(fl) && !isCardLaunchable(fl))) continue;
+        if (isKnownBadDonorTitle(tid) || g_failedDonorTids.count(tid) || exefsMod.count(tid)) continue;
+        return tid;
+    }
+    // Pass 5: last resort (any non-blacklisted launchable retail title)
+    for (s32 i = 0; i < count; ++i) {
+        const uint64_t tid = tids[i];
+        const uint32_t fl  = flags[i];
+        if (!isRetail(tid) || (!isSdLaunchable(fl) && !isCardLaunchable(fl))) continue;
+        if (g_failedDonorTids.count(tid)) continue;
+        return tid;
     }
     for (s32 i = 0; i < count; ++i) {
         const uint64_t tid = tids[i];
         const uint32_t fl  = flags[i];
-        if (!isRetail(tid)) continue;
-        if (switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_CanLaunch) &&
-            switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsGameCardInserted) &&
-            !switchu::ns::viewHasFlag(fl, switchu::ns::AppViewFlag_IsDownloading)) {
-            return tid;
-        }
+        if (isRetail(tid) && (isSdLaunchable(fl) || isCardLaunchable(fl))) return tid;
     }
     return 0;
 }
@@ -2517,9 +2594,18 @@ static uint64_t findFullRamDonorTitleId() {
                 return tid;
             }
         }
-        // Absolute last resort: first installed 0100... title if view query failed
+        // Absolute last resort: first installed 0100... base title if view query failed
         for (s32 i = 0; i < count; ++i) {
-            if ((records[i].id >> 48) == 0x0100ULL) return records[i].id;
+            const uint64_t tid = records[i].id;
+            if ((tid >> 48) == 0x0100ULL && (tid & 0xFFFULL) == 0ULL &&
+                !isKnownBadDonorTitle(tid) && !g_failedDonorTids.count(tid)) {
+                return tid;
+            }
+        }
+        for (s32 i = 0; i < count; ++i) {
+            if ((records[i].id >> 48) == 0x0100ULL && (records[i].id & 0xFFFULL) == 0ULL) {
+                return records[i].id;
+            }
         }
     }
     return 0;
@@ -4448,12 +4534,14 @@ static bool handleAction(daemon::SystemAction& action) {
                 return true;
             }
             g_fullRamHomebrewDonorId = donor;
+            g_fullRamLaunchStartTick = armGetSystemTick();
             switchu::daemon::presence::detail::g_activeDonorTid.store(donor, std::memory_order_release);
-            rc = daemon::app::launch(donor, action.uid);
+            rc = daemon::app::launch(donor, action.uid, /*touchNsRecord=*/false);
             recordOperationResult(action.requestId,
                                   smi::SystemMessage::LaunchHomebrewFullRam, rc, donor);
             if (R_FAILED(rc)) {
-                switchu::FileLog::log("[homebrew-fullram] launch FAIL donor=0x%016lX rc=0x%X",
+                g_failedDonorTids.insert(donor);
+                switchu::FileLog::log("[homebrew-fullram] launch FAIL donor=0x%016lX rc=0x%X (blacklisted)",
                                       donor, rc);
                 clearFullRamHomebrewEcs("launch-fail");
                 launchMenuWithRetry(smi::MenuStartMode::AppletReturn, "fullram-launch-fail");
@@ -4518,11 +4606,12 @@ static bool handleAction(daemon::SystemAction& action) {
                         Result rc = daemon::registerExternalContent(donor, loaderPath);
                         if (R_SUCCEEDED(rc)) {
                             g_fullRamHomebrewDonorId = donor;
+                            g_fullRamLaunchStartTick = armGetSystemTick();
                             switchu::daemon::presence::detail::g_activeDonorTid.store(donor, std::memory_order_release);
                             AccountUid uid = resolveDefaultLaunchUid();
                             switchu::FileLog::log("[action] Full-RAM launch donor=0x%016lX loader=%s directHb=%d uidValid=%d",
                                                   donor, loaderPath, isDirectHbmenu ? 1 : 0, accountUidIsValid(&uid) ? 1 : 0);
-                            rc = daemon::app::launch(donor, uid);
+                            rc = daemon::app::launch(donor, uid, /*touchNsRecord=*/false);
                             if (R_SUCCEEDED(rc)) {
                                 g_systemHasForeground = false;
                                 recordOperationResult(action.requestId,
@@ -4531,6 +4620,7 @@ static bool handleAction(daemon::SystemAction& action) {
                                 switchu::daemon::presence::notifyStateChanged(true);
                                 return true;
                             }
+                            g_failedDonorTids.insert(donor);
                             clearFullRamHomebrewEcs("chrysalis-hb-args-fail");
                         } else {
                             // Also removes stale active_fullram.txt and restores chainloader state.
@@ -5095,6 +5185,24 @@ static void mainLoop() {
 
     if (daemon::app::checkFinished()) {
         switchu::FileLog::log("[main] app exited");
+        if (g_fullRamHomebrewDonorId != 0) {
+            const auto snap = daemon::app::session().snapshot();
+            const uint64_t nowTick = armGetSystemTick();
+            const uint64_t runMs = (g_fullRamLaunchStartTick && nowTick >= g_fullRamLaunchStartTick)
+                ? (armTicksToNs(nowTick - g_fullRamLaunchStartTick) / 1'000'000ULL)
+                : 0ULL;
+            std::error_code chEc;
+            const bool chainedRan =
+                std::filesystem::exists("sdmc:/config/ChrysalisNX/hbl_chained.txt", chEc) && !chEc;
+            if (snap.lastExitReason != AppletApplicationExitReason_Normal &&
+                runMs < 5000ULL && !chainedRan) {
+                g_failedDonorTids.insert(g_fullRamHomebrewDonorId);
+                switchu::FileLog::log(
+                    "[homebrew-fullram] blacklisting bad donor=0x%016lX reason=%d runtime=%lums",
+                    g_fullRamHomebrewDonorId, static_cast<int>(snap.lastExitReason),
+                    static_cast<unsigned long>(runMs));
+            }
+        }
         g_pendingHomeNeedFreshFg = false;
         clearFullRamHomebrewEcs("app-exit");
         restoreNormalPerformance("app-exit");

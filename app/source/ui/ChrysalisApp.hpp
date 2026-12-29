@@ -386,6 +386,7 @@ private:
     VideoPlayer             m_videoPlayer;
     std::unique_ptr<nxui::Texture> m_videoTex[3];
     int                     m_videoTexAt = -1;
+    int                     m_videoRingCap = 3;
     std::vector<uint8_t>    m_videoFrameBuf;
     bool                    m_snapshotsVideoOpen = false;
     bool                    m_videoPausedYtMusic = false;

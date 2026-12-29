@@ -123,6 +123,7 @@ public:
     std::vector<LibraryEntry*> buildView(const std::string& folderId, const Config& cfg,
                                          const std::string& searchFilter = "",
                                          const std::unordered_map<uint64_t, uint64_t>* playSecByTid = nullptr);
+    static void applyLastPlayedOrder(std::vector<LibraryEntry*>& games, const Config& cfg);
     std::string folderTitleForId(const std::string& folderId, const Config* cfg = nullptr) const;
     bool isRetroEntry(const LibraryEntry& e) const;
     static std::string displayTitle(const LibraryEntry& e, const Config& cfg);

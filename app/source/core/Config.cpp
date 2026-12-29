@@ -434,6 +434,19 @@ void Config::load() {
                     if (st > 0) out.gameStatus[k] = static_cast<uint8_t>(st);
                 }
             }
+            if (auto it = j.find("recent_launches"); it != j.end() && it->is_object()) {
+                size_t loaded = 0;
+                for (const auto& [k, v] : it->items()) {
+                    if (k.empty() || loaded >= 256u) continue;
+                    if (v.is_number_unsigned()) {
+                        const uint64_t ts = v.get<uint64_t>();
+                        if (ts > 0) { out.recentLaunches[k] = ts; ++loaded; }
+                    } else if (v.is_number_integer()) {
+                        const int64_t ts = v.get<int64_t>();
+                        if (ts > 0) { out.recentLaunches[k] = static_cast<uint64_t>(ts); ++loaded; }
+                    }
+                }
+            }
             return true;
         } catch (...) {
             return false;
@@ -654,6 +667,14 @@ static std::string serializeConfigJson(const Config& self) {
     }
     j["game_status"] = gsObj;
 
+    nlohmann::json rlObj = nlohmann::json::object();
+    for (const auto& [k, ts] : self.recentLaunches) {
+        if (!k.empty() && ts > 0) {
+            rlObj[k] = ts;
+        }
+    }
+    j["recent_launches"] = rlObj;
+
     try {
         return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     } catch (...) {
@@ -758,6 +779,37 @@ void Config::setGameStatus(const std::string& key, uint8_t status) {
         gameStatus[key] = clamped;
     }
     save();
+}
+
+uint64_t Config::lastLaunchOrder(const std::string& key) const {
+    auto it = recentLaunches.find(key);
+    return (it != recentLaunches.end()) ? it->second : 0ULL;
+}
+
+void Config::recordRecentLaunch(const std::string& key, uint64_t nowUtc) {
+    if (key.empty()) return;
+    uint64_t maxVal = 0;
+    for (const auto& [k, ts] : recentLaunches) {
+        if (ts > maxVal) maxVal = ts;
+    }
+    const uint64_t stamp = (nowUtc > maxVal) ? nowUtc : (maxVal + 1ULL);
+    recentLaunches[key] = stamp;
+
+    constexpr size_t kMaxRecentEntries = 128u;
+    if (recentLaunches.size() > kMaxRecentEntries) {
+        std::vector<std::pair<uint64_t, std::string>> ranked;
+        ranked.reserve(recentLaunches.size());
+        for (const auto& [k, ts] : recentLaunches) {
+            ranked.emplace_back(ts, k);
+        }
+        std::nth_element(ranked.begin(),
+                         ranked.begin() + static_cast<std::ptrdiff_t>(kMaxRecentEntries),
+                         ranked.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (size_t i = kMaxRecentEntries; i < ranked.size(); ++i) {
+            recentLaunches.erase(ranked[i].second);
+        }
+    }
 }
 
 const char* Config::gameStatusLabel(uint8_t status) {

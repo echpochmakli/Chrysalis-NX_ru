@@ -522,7 +522,10 @@ void VideoPlayer::run(Source src) {
         AVCodecContext* c = avcodec_alloc_context3(codec);
         if (!c) return nullptr;
         avcodec_parameters_to_context(c, fmt->streams[index]->codecpar);
-        c->thread_count = 1; // Keep decode pinned on worker cores 1/2 (matches CardsNX!)
+        c->thread_count = 1; // Keep decode on our 512 KiB worker thread (cores 1/2) — avoids 128 KiB pthread stack overflow!
+        if (index == vi) {
+            c->flags2 |= AV_CODEC_FLAG2_FAST;
+        }
         if (avcodec_open2(c, codec, nullptr) < 0) avcodec_free_context(&c);
         return c;
     };
@@ -568,21 +571,20 @@ void VideoPlayer::run(Source src) {
     AVFrame* aFrame = av_frame_alloc();
     std::deque<AVPacket*> videoQueue;
     const AVRational vtb = fmt->streams[vi]->time_base;
-    const AVRational atb = (ai >= 0) ? fmt->streams[ai]->time_base : AVRational{1, 1};
     bool demuxEof = false;
     bool videoFlushed = false;
     bool audioFlushed = false;
-    bool needSeedClock = true;
-    bool needPreviewFrame = false;
+    bool hasPresentedFrame = false;
+    int consecutiveDrops = 0;
 
     auto seedClock = [&](double ptsSec) {
         std::lock_guard<std::mutex> lk(m_stateMu);
         const uint64_t t = nowNs();
         m_base.store(ptsSec);
+        m_pos.store(static_cast<float>(ptsSec));
         m_heard.store(0);
         m_wallStart.store(t, std::memory_order_release);
         m_pausedAtNs.store(m_paused.load() ? t : 0, std::memory_order_release);
-        needSeedClock = false;
     };
 
     auto clearVideoQueue = [&]() {
@@ -605,9 +607,6 @@ void VideoPlayer::run(Source src) {
         if (!ac || !swr) return;
         if (avcodec_send_packet(ac, pkt) < 0) return;
         while (!m_stop.load() && avcodec_receive_frame(ac, aFrame) == 0) {
-            if (needSeedClock && aFrame->best_effort_timestamp != AV_NOPTS_VALUE) {
-                seedClock(std::max(0.0, aFrame->best_effort_timestamp * av_q2d(atb)));
-            }
             const int cap = swr_get_out_samples(swr, aFrame->nb_samples);
             if (cap > 0) {
                 const size_t need = static_cast<size_t>(cap) * 2u;
@@ -657,26 +656,9 @@ void VideoPlayer::run(Source src) {
         }
     };
 
-    // Pre-buffer initial audio chunk BEFORE enabling audio consumption so audio clock starts cleanly!
-    {
-        std::lock_guard<std::mutex> lk(m_stateMu);
-        const uint64_t t = nowNs();
-        m_base.store(0.0);
-        m_heard.store(0);
-        m_wallStart.store(t, std::memory_order_release);
-        m_pausedAtNs.store(m_paused.load() ? t : 0, std::memory_order_release);
-    }
-    pumpAudioAhead();
-    if (m_rate.load(std::memory_order_relaxed) > 0 && m_hooked.load(std::memory_order_acquire)) {
-        m_audioReady.store(true, std::memory_order_seq_cst);
-    }
-
-    auto presentFrame = [&](AVFrame* f, bool previewOnly) {
+    auto presentFrame = [&](AVFrame* f, bool previewOnly) -> double {
         const double pts = (f->best_effort_timestamp == AV_NOPTS_VALUE)
             ? clockSec() : std::max(0.0, f->best_effort_timestamp * av_q2d(vtb));
-        if (needSeedClock) {
-            seedClock(pts);
-        }
         if (!previewOnly) {
             while (!m_stop.load() && !m_seekWanted.load() && (m_paused.load() || clockSec() + 0.005 < pts)) {
                 if (m_paused.load()) {
@@ -691,18 +673,32 @@ void VideoPlayer::run(Source src) {
                 if (m_rate.load(std::memory_order_relaxed) > 0 && demuxEof && queuedAudioFrames() == 0) break;
                 const double remMs = (pts - clockSec()) * 1000.0;
                 if (remMs <= 2.0) break;
-                const int waitMs = std::clamp(static_cast<int>(remMs - 1.0), 1, 15);
+                const int waitMs = std::clamp(static_cast<int>(remMs - 1.0), 1, 8);
                 std::unique_lock<std::mutex> lk(m_stateMu);
                 m_stateCv.wait_for(lk, std::chrono::milliseconds(waitMs), [&]() {
                     return m_stop.load() || m_seekWanted.load() || m_paused.load();
                 });
             }
-            if (m_stop.load() || m_seekWanted.load()) return;
-            if (clockSec() > pts + 0.12) return; // Late frame: drop to stay locked to audio (CardsNX!)
+            if (m_stop.load() || m_seekWanted.load()) return pts;
+
+            // Dynamic catch-up: shed non-reference frames inside H.264 decode if lagging,
+            // and cap consecutive drops so video can NEVER go black/frozen while audio plays!
+            const double lag = clockSec() - pts;
+            if (lag > 0.16) {
+                vc->skip_frame = AVDISCARD_NONREF;
+                vc->skip_loop_filter = AVDISCARD_NONREF;
+            } else if (lag < 0.05) {
+                vc->skip_frame = AVDISCARD_DEFAULT;
+                vc->skip_loop_filter = AVDISCARD_DEFAULT;
+            }
+            if (hasPresentedFrame && lag > 0.14 && consecutiveDrops < 3) {
+                ++consecutiveDrops;
+                return pts;
+            }
         }
 
         int outW = f->width, outH = f->height;
-        if (outW <= 0 || outH <= 0) return;
+        if (outW <= 0 || outH <= 0) return pts;
         if (outW > kMaxW || outH > kMaxH) {
             const double k = std::min(static_cast<double>(kMaxW) / outW, static_cast<double>(kMaxH) / outH);
             outW = static_cast<int>(outW * k) & ~1;
@@ -711,8 +707,8 @@ void VideoPlayer::run(Source src) {
         const bool same = (outW == f->width && outH == f->height);
         sws = sws_getCachedContext(sws, f->width, f->height, static_cast<AVPixelFormat>(f->format),
                                    outW, outH, AV_PIX_FMT_RGBA,
-                                   same ? SWS_POINT : SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!sws) return;
+                                   same ? SWS_POINT : SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+        if (!sws) return pts;
         rgba.resize(static_cast<size_t>(outW) * outH * 4u);
         uint8_t* dst[1] = {rgba.data()};
         const int lines[1] = {outW * 4};
@@ -724,20 +720,96 @@ void VideoPlayer::run(Source src) {
             m_h = outH;
             m_fresh = true;
         }
+        hasPresentedFrame = true;
+        consecutiveDrops = 0;
         m_pos.store(static_cast<float>(pts));
+        return pts;
+    };
+
+    // Decode & publish the first video frame BEFORE starting audio consumption so H.264
+    // B-frame reorder priming (has_b_frames=5 on Switch captures) never puts audio ahead
+    // of frame 0 or triggers a blank-video drop spiral!
+    auto primeFirstVideoFrame = [&](double fallbackPts) -> double {
+        double primedPts = fallbackPts;
+        bool gotFrame = false;
+        const size_t maxPrimeAudioFrames = static_cast<size_t>(kAudioRingSamples / 4u); // Leave >2s ring headroom while m_audioReady=false
+
+        auto tryReceiveOne = [&]() -> bool {
+            if (avcodec_receive_frame(vc, vFrame) == 0) {
+                primedPts = presentFrame(vFrame, true);
+                av_frame_unref(vFrame);
+                gotFrame = true;
+                return true;
+            }
+            return false;
+        };
+
+        while (!m_stop.load() && !m_seekWanted.load() && !gotFrame) {
+            if (!videoQueue.empty()) {
+                AVPacket* vp = videoQueue.front();
+                videoQueue.pop_front();
+                int sret = avcodec_send_packet(vc, vp);
+                if (sret == AVERROR(EAGAIN)) {
+                    tryReceiveOne();
+                    if (!gotFrame && !m_stop.load() && !m_seekWanted.load())
+                        sret = avcodec_send_packet(vc, vp);
+                }
+                if (!gotFrame && sret == 0) tryReceiveOne();
+                av_packet_free(&vp);
+                continue;
+            }
+            if (!demuxEof) {
+                const int r = av_read_frame(fmt, readPkt);
+                if (r < 0) {
+                    demuxEof = true;
+                    if (!audioFlushed && queuedAudioFrames() < maxPrimeAudioFrames) {
+                        audioFlushed = true;
+                        decodeAudioPacket(nullptr);
+                    }
+                    continue;
+                }
+                if (readPkt->stream_index == ai) {
+                    if (queuedAudioFrames() < maxPrimeAudioFrames) {
+                        decodeAudioPacket(readPkt);
+                    }
+                } else if (readPkt->stream_index == vi) {
+                    int sret = avcodec_send_packet(vc, readPkt);
+                    if (sret == AVERROR(EAGAIN)) {
+                        tryReceiveOne();
+                        if (!gotFrame && !m_stop.load() && !m_seekWanted.load())
+                            sret = avcodec_send_packet(vc, readPkt);
+                    }
+                    if (!gotFrame && sret == 0) tryReceiveOne();
+                }
+                av_packet_unref(readPkt);
+                continue;
+            }
+            if (!videoFlushed) {
+                videoFlushed = true;
+                avcodec_send_packet(vc, nullptr);
+                tryReceiveOne();
+            }
+            break;
+        }
+        return primedPts;
     };
 
     auto drainVideo = [&]() {
         while (!m_stop.load() && !m_seekWanted.load() && avcodec_receive_frame(vc, vFrame) == 0) {
-            const bool preview = needPreviewFrame;
-            presentFrame(vFrame, preview);
+            presentFrame(vFrame, false);
             av_frame_unref(vFrame);
-            if (preview) {
-                needPreviewFrame = false;
-                break;
-            }
         }
     };
+
+    // Pre-buffer initial audio AND prime video frame 0 BEFORE enabling audio consumption!
+    seedClock(0.0);
+    pumpAudioAhead();
+    const double startPts = primeFirstVideoFrame(0.0);
+    seedClock(startPts);
+    if (m_rate.load(std::memory_order_relaxed) > 0 && m_hooked.load(std::memory_order_acquire) &&
+        !m_stop.load()) {
+        m_audioReady.store(true, std::memory_order_seq_cst);
+    }
 
     while (!m_stop.load()) {
         if (m_seekWanted.exchange(false)) {
@@ -754,31 +826,26 @@ void VideoPlayer::run(Source src) {
             av_seek_frame(fmt, -1, static_cast<int64_t>(target * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
             clearVideoQueue();
             avcodec_flush_buffers(vc);
+            vc->skip_frame = AVDISCARD_DEFAULT;
+            vc->skip_loop_filter = AVDISCARD_DEFAULT;
             if (ac) avcodec_flush_buffers(ac);
             flushSwr();
             demuxEof = false;
             videoFlushed = false;
             audioFlushed = false;
-            needSeedClock = true;
-            needPreviewFrame = m_paused.load();
+            consecutiveDrops = 0;
             m_ended.store(false);
-            {
-                std::lock_guard<std::mutex> lk(m_stateMu);
-                const uint64_t t = nowNs();
-                m_base.store(target);
-                m_pos.store(static_cast<float>(target));
-                m_heard.store(0);
-                m_wallStart.store(t, std::memory_order_release);
-                m_pausedAtNs.store(m_paused.load() ? t : 0, std::memory_order_release);
-            }
+            seedClock(target);
             pumpAudioAhead();
+            const double seekPts = primeFirstVideoFrame(target);
+            seedClock(seekPts);
             if (m_rate.load(std::memory_order_relaxed) > 0 && m_hooked.load(std::memory_order_acquire) &&
                 !m_stop.load()) {
                 m_audioReady.store(true, std::memory_order_seq_cst);
             }
             continue;
         }
-        if (m_paused.load() && !needPreviewFrame) {
+        if (m_paused.load()) {
             std::unique_lock<std::mutex> lk(m_stateMu);
             m_stateCv.wait(lk, [&]() {
                 return m_stop.load() || m_seekWanted.load() || !m_paused.load();
@@ -831,7 +898,6 @@ void VideoPlayer::run(Source src) {
             videoFlushed = true;
             avcodec_send_packet(vc, nullptr);
             drainVideo();
-            needPreviewFrame = false;
             continue;
         }
 

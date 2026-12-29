@@ -1137,7 +1137,9 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
     const auto* playPtr = playSecByTid.empty() ? nullptr : &playSecByTid;
 
     auto sortCategoryGames = [&](std::vector<LibraryEntry*>& list) {
-        if (m_cfg.sortMode == SortMode::Alphabetical) {
+        if (m_cfg.sortMode == SortMode::LastPlayed) {
+            LibraryManager::applyLastPlayedOrder(list, m_cfg);
+        } else if (m_cfg.sortMode == SortMode::Alphabetical) {
             std::stable_sort(list.begin(), list.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
                 return toLowerAscii(LibraryManager::displayTitle(*a, m_cfg)) <
                        toLowerAscii(LibraryManager::displayTitle(*b, m_cfg));
@@ -1588,6 +1590,7 @@ void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountU
         if (DaemonBridge::isQLaunchBuild() && isEntrySuspended(entry)) {
             m_audio.play(SoundId::Launch);
             if (m_daemon.resumeApplication()) {
+                m_cfg.recordRecentLaunch(entry.key, chrysalis::clock::nowUtcSec());
                 app().requestExit();
             }
             return;
@@ -1605,16 +1608,18 @@ void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountU
             // If a DIFFERENT game or Full-RAM homebrew is currently suspended, confirm before closing it!
             if (m_daemon.hasSuspendedApp() && !isEntrySuspended(entry)) {
                 uint64_t tid = entry.titleId;
+                std::string key = entry.key;
                 std::string tname = LibraryManager::displayTitle(entry, m_cfg);
                 std::string curName = suspendedDisplayName();
                 openConfirmModal(
                     "Close Current Software?",
                     curName + " is currently suspended. Close it and start " + tname + "?",
                     "Close & Start", true,
-                    [this, tid, uid]() {
+                    [this, tid, uid, key]() {
                         m_daemon.clearFullRamLaunch();
                         m_audio.play(SoundId::Launch);
                         if (m_daemon.launchApplication(tid, uid)) {
+                            m_cfg.recordRecentLaunch(key, chrysalis::clock::nowUtcSec());
                             app().requestExit();
                         } else {
                             showToast("Failed to send launch command to daemon", 2.6f);
@@ -1625,6 +1630,7 @@ void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountU
             m_daemon.clearFullRamLaunch();
             m_audio.play(SoundId::Launch);
             if (m_daemon.launchApplication(entry.titleId, uid)) {
+                m_cfg.recordRecentLaunch(entry.key, chrysalis::clock::nowUtcSec());
                 app().requestExit();
             } else {
                 showToast("Failed to send launch command to daemon", 2.6f);
@@ -1637,7 +1643,10 @@ void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountU
     if (entry.kind == EntryKind::TicoRom && DaemonBridge::isQLaunchBuild()) {
         if (isEntrySuspended(entry)) {
             m_audio.play(SoundId::Launch);
-            if (m_daemon.resumeApplication()) app().requestExit();
+            if (m_daemon.resumeApplication()) {
+                m_cfg.recordRecentLaunch(entry.key, chrysalis::clock::nowUtcSec());
+                app().requestExit();
+            }
             return;
         }
         if (entry.nroPath.empty()) {
@@ -1653,6 +1662,7 @@ void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountU
             m_daemon.recordFullRamLaunch(key, safeTitle);
             m_audio.play(SoundId::Launch);
             if (m_daemon.launchHomebrewWithArgs(nro, argv, true)) {
+                m_cfg.recordRecentLaunch(key, chrysalis::clock::nowUtcSec());
                 app().requestExit();
             } else {
                 m_daemon.clearFullRamLaunch();
@@ -1728,6 +1738,9 @@ void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountU
     bool shouldExit = false;
     std::string msg = m_lib.launchEntry(entry, shouldExit);
     if (shouldExit) {
+        if (entry.kind == EntryKind::SwitchTitle || entry.kind == EntryKind::TicoRom) {
+            m_cfg.recordRecentLaunch(entry.key, chrysalis::clock::nowUtcSec());
+        }
         prepareSafePowerAction();
         m_discord.beginShutdown();
         m_audio.play(SoundId::Launch);
@@ -1747,10 +1760,12 @@ void ChrysalisApp::closeSnapshotsVideo() {
     m_videoPlayer.close();
     m_snapshotsVideoOpen = false;
     if (wasOpen) {
+        app().gpu().waitForTextureUploads();
         app().gpu().waitIdle(); // Ensure deko3d finishes reading in-flight video textures before freeing!
     }
     for (auto& tex : m_videoTex) tex.reset();
     m_videoTexAt = -1;
+    m_videoRingCap = 3;
     m_videoFrameBuf.clear();
     m_videoFrameBuf.shrink_to_fit();
     if (m_videoPausedYtMusic) {
@@ -2733,21 +2748,64 @@ void ChrysalisApp::onUpdate(float dt) {
     if (m_snapshotsVideoOpen && m_videoPlayer.isOpen()) {
         int vw = 0, vh = 0;
         if (m_videoPlayer.takeFrame(m_videoFrameBuf, vw, vh) && vw > 0 && vh > 0) {
-            m_videoTexAt = (m_videoTexAt + 1) % 3;
-            auto& tex = m_videoTex[m_videoTexAt];
+            const bool isFirstFrame = (m_videoTexAt < 0);
+            const int ringCap = std::clamp(m_videoRingCap, 1, 3);
+            const int nextSlot = (m_videoTexAt < 0) ? 0 : ((m_videoTexAt + 1) % ringCap);
+            int usedSlot = nextSlot;
+            auto& tex = m_videoTex[nextSlot];
             bool ok = false;
             if (tex && tex->valid() && tex->width() == vw && tex->height() == vh) {
+                if (ringCap == 1) {
+                    gpu.waitForTextureUploads();
+                    gpu.waitIdle();
+                }
                 ok = gpu.uploadTexture(tex->image(), m_videoFrameBuf.data(),
                                        static_cast<uint32_t>(m_videoFrameBuf.size()),
                                        static_cast<uint32_t>(vw), static_cast<uint32_t>(vh));
             } else {
-                tex = std::make_unique<nxui::Texture>();
-                ok = tex->loadFromPixels(gpu, ren, m_videoFrameBuf.data(), vw, vh);
+                auto fresh = std::make_unique<nxui::Texture>();
+                ok = fresh->loadFromPixels(gpu, ren, m_videoFrameBuf.data(), vw, vh);
+                if (!ok && m_videoTexAt < 0) {
+                    // Tight VRAM recovery on first frame: free cached full-res Album shots & reclaim retired GPU blocks.
+                    m_album.trimTextures();
+                    gpu.waitForTextureUploads();
+                    gpu.waitIdle();
+                    gpu.pumpRetiredImageMemory(true);
+                    ren.reclaimReleasedTextureSlotsAfterIdle();
+                    ok = fresh->loadFromPixels(gpu, ren, m_videoFrameBuf.data(), vw, vh);
+                }
+                if (ok) {
+                    tex = std::move(fresh);
+                } else if (m_videoTexAt >= 0 && m_videoTex[m_videoTexAt] &&
+                           m_videoTex[m_videoTexAt]->valid() &&
+                           m_videoTex[m_videoTexAt]->width() == vw &&
+                           m_videoTex[m_videoTexAt]->height() == vh) {
+                    // VRAM too tight for 3 ring slots (e.g. heavy suspended game): latch ring cap and reuse active slot.
+                    if (nextSlot > 0) m_videoRingCap = std::min(m_videoRingCap, nextSlot);
+                    gpu.waitForTextureUploads();
+                    gpu.waitIdle();
+                    usedSlot = m_videoTexAt;
+                    ok = gpu.uploadTexture(m_videoTex[usedSlot]->image(), m_videoFrameBuf.data(),
+                                           static_cast<uint32_t>(m_videoFrameBuf.size()),
+                                           static_cast<uint32_t>(vw), static_cast<uint32_t>(vh));
+                }
             }
-            if (!ok) tex.reset();
+            if (ok) {
+                m_videoTexAt = usedSlot;
+                app().requestRedraw();
+                if (isFirstFrame) {
+                    SteamGridDbClient::logDiag("[video] first frame ok %dx%d slot=%d desc=%d",
+                                               vw, vh, usedSlot,
+                                               m_videoTex[usedSlot] ? m_videoTex[usedSlot]->descriptorSlot() : -1);
+                }
+            } else if (isFirstFrame) {
+                SteamGridDbClient::logDiag("[video] first frame upload FAIL %dx%d bytes=%u",
+                                           vw, vh, static_cast<unsigned>(m_videoFrameBuf.size()));
+            }
         }
         if (m_videoPlayer.hasFailed()) {
             const std::string err = m_videoPlayer.lastError();
+            SteamGridDbClient::logDiag("[video] decoder failed: %s", err.c_str());
             closeSnapshotsVideo();
             showToast(err.empty() ? "Unable to play video clip" : err, 2.8f);
         }
@@ -4142,6 +4200,7 @@ void ChrysalisApp::handleSnapshotsInput(const NavDirs& nav, float dt) {
             m_audioStartTriggered = true;
             m_audio.ensureReadyNow();
             closeSnapshotsVideo();
+            m_album.trimTextures(); // Free cached full-res 1280x720 screenshots before allocating video ring!
             const auto ytNow = m_ytMusic.nowPlayingSummary();
             if (ytNow.playing && !ytNow.paused) {
                 m_ytMusic.setPaused(true);
@@ -4157,6 +4216,8 @@ void ChrysalisApp::handleSnapshotsInput(const NavDirs& nav, float dt) {
                 std::string vp = m_album.resolveVideoPath(m_snapshotsIndex);
                 if (!vp.empty()) opened = m_videoPlayer.open(vp);
             }
+            SteamGridDbClient::logDiag("[video] open idx=%d capsa=%d opened=%d",
+                                       m_snapshotsIndex, cur.useCapsa ? 1 : 0, opened ? 1 : 0);
             if (opened) {
                 const LibraryEntry* ge = m_lib.findByTitleId(cur.titleId);
                 m_snapshotsVideoTitle = ge ? LibraryManager::displayTitle(*ge, m_cfg) : "Switch Video Clip";
@@ -6600,8 +6661,14 @@ void ChrysalisApp::renderSnapshots(nxui::Renderer& ren) {
 
     if (m_snapshotsFullscreen && hasShot) {
         ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color::black());
-        if (const auto* tex = m_album.getTexture(m_snapshotsIndex, true)) {
+        if (const auto* tex = m_album.getTexture(m_snapshotsIndex, !curShot.isVideo)) {
             draw::drawTextureContain(ren, tex, {0.f, 0.f, kScreenW, kScreenH}, false);
+        }
+        if (curShot.isVideo) {
+            const nxui::Vec2 c{kScreenW * 0.5f, kScreenH * 0.5f};
+            ren.drawCircle(c, 42.f, nxui::Color(0x121620CCu));
+            ren.drawRoundedRectOutline({c.x - 42.f, c.y - 42.f, 84.f, 84.f}, pal.accentMint, 42.f, 2.5f);
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPlay, c, nxui::Color::white(), 44.f);
         }
         // Subtle top-left back pill matching touch hitbox (M6)
         const nxui::Rect bp{24.f, 22.f, 98.f, 40.f};
@@ -6611,7 +6678,8 @@ void ChrysalisApp::renderSnapshots(nxui::Renderer& ren) {
 
         std::string info = gameTitle + "  •  " + curShot.dateLabel +
                            (curShot.timeLabel.empty() ? "" : (" " + curShot.timeLabel)) +
-                           "  (" + std::to_string(m_snapshotsIndex + 1) + "/" + std::to_string(n) + ")  •  X: Delete";
+                           "  (" + std::to_string(m_snapshotsIndex + 1) + "/" + std::to_string(n) + ")" +
+                           (curShot.isVideo ? "  •  A: Play  •  X: Delete" : "  •  X: Delete");
         nxui::Vec2 sz = m_fonts.body.measure(info);
         const float w = std::min(960.f, sz.x + 44.f);
         const nxui::Rect pill{(kScreenW - w) * 0.5f, kScreenH - 64.f, w, 44.f};

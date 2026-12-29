@@ -37,7 +37,7 @@ public:
     ApplicationSession(const ApplicationSession&) = delete;
     ApplicationSession& operator=(const ApplicationSession&) = delete;
 
-    Result launch(std::uint64_t titleId, AccountUid uid);
+    Result launch(std::uint64_t titleId, AccountUid uid, bool touchNsRecord = true);
     Result resume();
     Result terminate();
     // 1.5-style close: RequestExit on the calling thread. Used by Fast Close
@@ -86,7 +86,7 @@ bool hasForeground();
 std::uint64_t suspendedTitleId();
 SessionSnapshot snapshot();
 Event* stateChangedEvent();
-Result launch(std::uint64_t titleId, AccountUid uid);
+Result launch(std::uint64_t titleId, AccountUid uid, bool touchNsRecord = true);
 Result resume();
 Result terminate();
 Result terminateInPlace();

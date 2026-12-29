@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b> · <b>v2.2.0</b></i><br/>
+  <i>Displayed on-console as <b>Chrysalis</b> · Official project &amp; repository: <b>Chrysalis-NX</b> · <b>v2.2.1</b></i><br/>
   <i>Visually inspired primarily by <b>Cocoon</b> (independent clean-room Switch implementation — zero shared code or assets), built with gratitude to <b>SwitchU</b>, <b>CardsNX / HomeNX</b>, <b>HeliumNX</b>, <b>Sphaira</b>, <b>uLaunch</b>, <b>Switube</b>, <b>SwitchCord</b> &amp; <b>Tico</b>.</i>
 </p>
 
@@ -34,6 +34,12 @@
 | ![Chrysalis System Settings](assets/screenshots/settings.jpg) | ![Chrysalis Snapshots Gallery](assets/screenshots/snapshots-gallery.jpg) |
 
 ---
+
+## What's New in v2.2.1
+
+- **Fixed Full-RAM Homebrew Crashes (`reason=5`)** — Reworked QLaunch Full-RAM donor selection to stop penalizing Horizon's `NeedsUpdate` flag (which previously skipped installed retail games and forced modded/video titles like YouTube as donors). Now prefers clean unmodded SD/NAND base games, skips streaming apps & `atmosphere/contents/<tid>/exefs*` mods, defaults Full-RAM launches to 39-bit `loader_app_39bit` (1023 handles, matching stock Atmosphère `hbl.nsp`), avoids bumping the borrowed donor game in `Last Played`, and automatically blacklists any bad donor that crashes early.
+- **Fixed Snapshots Video Player Blank Video** — Primes and displays video frame 0 before starting audio consumption (eliminating the H.264 B-frame reorder drop spiral where audio played without video), enables `AV_CODEC_FLAG2_FAST` + dynamic `AVDISCARD_NONREF` catch-up with a consecutive-drop cap so playback stays smooth and can never go blank, hardens the 3-texture deko3d ring under tight VRAM, and adds a Play badge on fullscreen video previews.
+- **Tico ROMs in Last Played** — When **Include Ports / Retro / ROMs on Home** is enabled, launching a Tico ROM now bubbles it cleanly into **Sort: Last Played** (and **Jump Back In**) alongside Switch titles without putting standalone homebrew apps on the Home menu or bumping borrowed Full-RAM donor titles.
 
 ## What's New in v2.2.0
 
@@ -123,8 +129,8 @@ cd Chrysalis-NX
 # Build all Switch binaries inside the devkitPro Switch container (Podman or Docker):
 podman run --rm -v "$PWD":/work:Z -w /work ghcr.io/autorunhq/switch-dev:2026.10.05 ./build.sh
 
-# Package drop-in SD card release ZIP (dist/Chrysalis-NX-v2.2.0.zip):
-./scripts/package_release.sh 2.2.0
+# Package drop-in SD card release ZIP (dist/Chrysalis-NX-v2.2.1.zip):
+./scripts/package_release.sh 2.2.1
 ```
 
 ---

@@ -392,7 +392,7 @@ Result ApplicationSession::stopCurrent(std::uint64_t gracefulTimeoutNs,
     return 0;
 }
 
-Result ApplicationSession::launch(std::uint64_t titleId, AccountUid uid) {
+Result ApplicationSession::launch(std::uint64_t titleId, AccountUid uid, bool touchNsRecord) {
     reapRetiredWorkers();
 
     if (activeApp()) {
@@ -408,13 +408,15 @@ Result ApplicationSession::launch(std::uint64_t titleId, AccountUid uid) {
     m_lastResult = 0;
     m_lastExitReason = AppletApplicationExitReason_Normal;
     switchu::FileLog::log(
-        "[app] session=%lu launch title=0x%016lX uid_valid=%d",
+        "[app] session=%lu launch title=0x%016lX uid_valid=%d touch=%d",
         static_cast<unsigned long>(m_sessionId), titleId,
-        accountUidIsValid(&uid) ? 1 : 0);
+        accountUidIsValid(&uid) ? 1 : 0, touchNsRecord ? 1 : 0);
 
-    const Result touchRc = nsTouchApplication(titleId);
-    if (R_FAILED(touchRc))
-        switchu::FileLog::log("[app] nsTouchApplication non-fatal rc=0x%X", touchRc);
+    if (touchNsRecord) {
+        const Result touchRc = nsTouchApplication(titleId);
+        if (R_FAILED(touchRc))
+            switchu::FileLog::log("[app] nsTouchApplication non-fatal rc=0x%X", touchRc);
+    }
 
     const LaunchMetadata metadata = ensureApplicationSaveData(titleId, uid);
     switchu::FileLog::log(
@@ -577,7 +579,9 @@ bool hasForeground() { return session().hasForeground(); }
 std::uint64_t suspendedTitleId() { return session().suspendedTitleId(); }
 SessionSnapshot snapshot() { return session().snapshot(); }
 Event* stateChangedEvent() { return session().stateChangedEvent(); }
-Result launch(std::uint64_t titleId, AccountUid uid) { return session().launch(titleId, uid); }
+Result launch(std::uint64_t titleId, AccountUid uid, bool touchNsRecord) {
+    return session().launch(titleId, uid, touchNsRecord);
+}
 Result resume() { return session().resume(); }
 Result terminate() { return session().terminate(); }
 Result terminateInPlace() { return session().terminateInPlace(); }

@@ -18,7 +18,7 @@
 ## Showcase
 
 <p align="center">
-  <img src="assets/screenshots/hero-home.jpg" alt="Chrysalis Hero + Shelf Home Menu" width="100%" />
+  <img src="assets/screenshots/hero-shelf.jpg" alt="Chrysalis Hero + Shelf Home Menu" width="100%" />
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 
 | Full Squircle Grid | Cinema Cover Flow |
 | :---: | :---: |
-| ![Chrysalis Full Squircle Grid](assets/screenshots/grid-home.jpg) | ![Chrysalis Cinema Cover Flow](assets/screenshots/cover-flow.jpg) |
+| ![Chrysalis Full Squircle Grid](assets/screenshots/full-grid.jpg) | ![Chrysalis Cinema Cover Flow](assets/screenshots/cover-flow.jpg) |
 
 | Console-Branded Folders | First-Time Setup Wizard |
 | :---: | :---: |
@@ -35,7 +35,7 @@
 
 | 5-Part Artwork Studio | Snapshots Media Gallery & Video Player |
 | :---: | :---: |
-| ![Chrysalis 5-Part Artwork Studio](assets/screenshots/artwork-studio.jpg) | ![Chrysalis Snapshots Gallery](assets/screenshots/snapshots-gallery.jpg) |
+| ![Chrysalis 5-Part Artwork Studio](assets/screenshots/artwork-studio.jpg) | ![Chrysalis Snapshots Gallery](assets/screenshots/snapshots.jpg) |
 
 | Game Info & Per-Game Captures | RetroAchievements Progress |
 | :---: | :---: |

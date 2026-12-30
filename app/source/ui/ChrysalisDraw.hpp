@@ -2,6 +2,8 @@
 #include "core/ChrysalisTheme.hpp"
 #include "services/LibraryManager.hpp"
 #include "services/SystemInfo.hpp"
+#include "ui/PlatformBadgeAtlas.hpp"
+#include "ui/UiIconAtlas.hpp"
 #include <nxui/core/Font.hpp>
 #include <nxui/core/Renderer.hpp>
 #include <nxui/core/Texture.hpp>
@@ -21,7 +23,8 @@ struct ChrysalisFonts {
     nxui::Font small;     // 13pt SemiBold
     nxui::Font micro;     // 11pt Bold
     nxui::Font icons;     // 26pt MaterialIcons
-    nxui::Font swGlyphs;  // 22pt switch_icons
+    nxui::Font swGlyphs;  // 22pt PlSharedFontType_NintendoExt (or fallback)
+    bool swGlyphsNative = false;
 };
 
 namespace draw {
@@ -145,9 +148,36 @@ void drawSurface(nxui::Renderer& ren, const nxui::Rect& r, float radius,
                  const ChrysalisPalette& pal, int glassTarget = -1,
                  const nxui::Color* overrideBg = nullptr);
 
-// Signature Chrysalis glowing mint ring around focused tile
+// Signature Chrysalis glowing mint ring around focused tile (with breathing bloom & floor shadow)
 void drawMintGlowRing(nxui::Renderer& ren, const nxui::Rect& r, float radius,
                       float pulseTime, const ChrysalisPalette& pal);
+
+// Brief 240ms diagonal specular glass sheen sweeping across a newly focused tile (0 textures!)
+void drawTileGlossGleam(nxui::Renderer& ren, const nxui::Rect& tileRect, float progress01);
+
+// Horizon OS floating game-title callout bubble with pointer caret above/below focused tile
+void drawFloatingTileCallout(nxui::Renderer& ren, const nxui::Rect& tileRect,
+                             float clampMinX, float clampMaxX, bool flipBelow,
+                             const std::string& title, bool isPlaying,
+                             const ChrysalisPalette& pal, ChrysalisFonts& fonts);
+
+// Console-branded top-center folder header pill ([B] + real console logo + optional title + item count)
+void drawBrandedFolderPill(nxui::Renderer& ren, const std::string& folderId,
+                           const std::string& title, int itemCount,
+                           const ChrysalisPalette& pal, ChrysalisFonts& fonts,
+                           int glassTarget = -1,
+                           float centerX = 640.f, float topY = 18.f);
+
+// Authentic Horizon OS status bar primitives (reusable on HOME top bar, Lock Screen & Settings)
+void drawWifiSignal(nxui::Renderer& ren, float x, float cy,
+                    bool connected, int strength,
+                    const nxui::Color& activeCol, const nxui::Color& mutedCol);
+void drawBatteryGauge(nxui::Renderer& ren, float x, float cy,
+                      int percent, bool charging,
+                      const nxui::Color& fillCol, const nxui::Color& frameCol);
+float drawControllerIcon(nxui::Renderer& ren, float x, float cy,
+                         const SystemStatusSnapshot& status,
+                         const ChrysalisPalette& pal, float scale = 1.0f);
 
 // Subtle amber charge ring while holding A / touch to pick up a tile
 void drawMoveChargeRing(nxui::Renderer& ren, const nxui::Rect& r, float radius, float progress);
@@ -184,6 +214,32 @@ void drawSnapshotsGinghamBg(nxui::Renderer& ren, bool isDark);
 float drawStatPill(nxui::Renderer& ren, float x, float y, float height,
                    const nxui::Color& bgColor, uint32_t glyphCp,
                    const std::string& text, ChrysalisFonts& fonts);
+
+// Platform hero stat pill featuring the real console logo (falls back to gamepad glyph if atlas unloaded)
+float drawPlatformStatPill(nxui::Renderer& ren, float x, float y, float height,
+                           const nxui::Color& bgColor,
+                           const std::string& platformTag, bool isHomebrew, bool isRetro,
+                           const std::string& displayText, ChrysalisFonts& fonts);
+
+// Completion status stat pill matching the exact height & styling of Time Played / Plays / Platform pills
+float measureGameStatusStatPill(uint8_t status, ChrysalisFonts& fonts);
+float drawGameStatusStatPill(nxui::Renderer& ren, float x, float y, float height,
+                             uint8_t status, ChrysalisFonts& fonts);
+
+// Bind/unbind shared non-owning UI sprite atlases & native Switch firmware glyph font.
+// Always clear with nullptr in onDestroy() BEFORE destroying the owning textures/fonts!
+void setPlatformBadgeAtlases(const nxui::Texture* emblemTex,
+                             const nxui::Texture* colorTex,
+                             const nxui::Texture* whiteTex,
+                             int tileStyle, int folderStyle);
+void setDockIconStyle(int style); // 0=Sculpted Glossy, 1=Classic Minimal
+void setUiIconAtlas(const nxui::Texture* tex);
+void setNativeSwitchGlyphFont(nxui::Font* swGlyphs);
+bool hasUiIconAtlas();
+bool drawUiIcon(nxui::Renderer& ren, UiIconId id, const nxui::Rect& dest,
+                const nxui::Color& tint = nxui::Color::white());
+bool drawUiIconContain(nxui::Renderer& ren, UiIconId id, const nxui::Rect& bounds,
+                       const nxui::Color& tint = nxui::Color::white());
 
 // Small [L] / [R] / [A] rounded button keycap badge inside pills
 float drawButtonChip(nxui::Renderer& ren, float x, float centerY,
@@ -327,17 +383,29 @@ struct DockIconSet {
     // 0=Home, 1=Grid, 2=Hero, 3=Snapshots/Camera, 4=Activity, 5=Trophy, 6=Theme, 7=Settings, 8=YouTube Music (3DS Sound)
     std::unique_ptr<nxui::Texture> tex[9];
 };
+struct DockRenderSlot {
+    DockAction           action = DockAction::Home;
+    std::string          label;
+    const nxui::Texture* customIcon = nullptr; // Non-owning per-frame .nro icon when action == HomebrewApp
+};
 struct DockLayout {
     nxui::Rect pillRect;
     nxui::Rect itemRects[8];
 };
 DockLayout computeDockLayout(float screenW, float screenH);
+void drawDockSlotPod(nxui::Renderer& ren, const nxui::Rect& ir,
+                     const DockRenderSlot& slot, bool active,
+                     HomeLayoutMode layoutMode, VisualMode visualMode,
+                     const ChrysalisPalette& pal, ChrysalisFonts& fonts,
+                     bool showUpdateBadge = false,
+                     int overrideDockStyle = -1);
 void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
                     int focusedIdx, bool dockFocused,
                     HomeLayoutMode layoutMode, VisualMode visualMode,
                     const ChrysalisPalette& pal, ChrysalisFonts& fonts, int glassTarget = -1,
                     const DockIconSet* dockIcons = nullptr,
-                    bool settingsBadge = false);
+                    bool settingsBadge = false,
+                    const DockRenderSlot* customSlots = nullptr);
 
 } // namespace draw
 } // namespace chrysalis

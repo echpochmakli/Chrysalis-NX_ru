@@ -494,6 +494,58 @@ void SystemInfo::pollHardware(bool use24Hour) {
         m_status.wifiStrength = 0;
     }
 
+    // Read live Horizon controller style & real Joy-Con / Pro body colors from HID shared memory (0 IPC!)
+    {
+        auto hidColToHex = [](u32 c, uint32_t fallback) -> uint32_t {
+            const uint8_t r = static_cast<uint8_t>(c & 0xFFu);
+            const uint8_t g = static_cast<uint8_t>((c >> 8) & 0xFFu);
+            const uint8_t b = static_cast<uint8_t>((c >> 16) & 0xFFu);
+            const uint8_t a = static_cast<uint8_t>((c >> 24) & 0xFFu);
+            if (a == 0u && r == 0u && g == 0u && b == 0u) return fallback;
+            return (static_cast<uint32_t>(r) << 24) |
+                   (static_cast<uint32_t>(g) << 16) |
+                   (static_cast<uint32_t>(b) << 8)  |
+                   0xFFu;
+        };
+
+        const u32 hhStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
+        const u32 p1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
+        if (hhStyle != 0) {
+            m_status.controllerKind = ControllerKind::Handheld;
+            HidNpadControllerColor cl{}, cr{};
+            if (R_SUCCEEDED(hidGetNpadControllerColorSplit(HidNpadIdType_Handheld, &cl, &cr))) {
+                m_status.ctrlColorLeft  = hidColToHex(cl.main, 0x0AB9E6FFu);
+                m_status.ctrlColorRight = hidColToHex(cr.main, 0xFF3C28FFu);
+            }
+        } else if (p1Style & HidNpadStyleTag_NpadJoyDual) {
+            m_status.controllerKind = ControllerKind::DualJoyCon;
+            HidNpadControllerColor cl{}, cr{};
+            if (R_SUCCEEDED(hidGetNpadControllerColorSplit(HidNpadIdType_No1, &cl, &cr))) {
+                m_status.ctrlColorLeft  = hidColToHex(cl.main, 0x0AB9E6FFu);
+                m_status.ctrlColorRight = hidColToHex(cr.main, 0xFF3C28FFu);
+            }
+        } else if (p1Style & HidNpadStyleTag_NpadFullKey) {
+            m_status.controllerKind = ControllerKind::ProController;
+            HidNpadControllerColor cs{};
+            if (R_SUCCEEDED(hidGetNpadControllerColorSingle(HidNpadIdType_No1, &cs))) {
+                const uint32_t body = hidColToHex(cs.main, 0x4E576AFFu);
+                m_status.ctrlColorLeft  = body;
+                m_status.ctrlColorRight = body;
+            } else {
+                m_status.ctrlColorLeft  = 0x4E576AFFu;
+                m_status.ctrlColorRight = 0x4E576AFFu;
+            }
+        } else if (p1Style & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) {
+            m_status.controllerKind = ControllerKind::SingleJoyCon;
+            HidNpadControllerColor cs{};
+            if (R_SUCCEEDED(hidGetNpadControllerColorSingle(HidNpadIdType_No1, &cs))) {
+                const uint32_t body = hidColToHex(cs.main, 0x0AB9E6FFu);
+                m_status.ctrlColorLeft  = body;
+                m_status.ctrlColorRight = body;
+            }
+        }
+    }
+
     const uint64_t nowPosix = chrysalis::clock::nowUtcSec();
 
     int year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, wday = 0;

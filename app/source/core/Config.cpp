@@ -24,7 +24,10 @@ void ensureDirsOnce() {
     fs::create_directories(Config::kBaseDir, ec);
     fs::create_directories(Config::kThemesDir, ec);
     fs::create_directories(Config::kMusicDir, ec);
+    fs::create_directories(std::string(Config::kMusicDir) + "/consoles", ec);
     fs::create_directories(Config::kSoundsDir, ec);
+    fs::create_directories(std::string(Config::kSoundsDir) + "/consoles/hover", ec);
+    fs::create_directories(std::string(Config::kSoundsDir) + "/consoles/enter", ec);
     fs::create_directories(Config::kSgdbCacheDir, ec);
     fs::create_directories(Config::kRaCacheDir, ec);
 }
@@ -304,6 +307,7 @@ void Config::load() {
             out.heroHighQuality      = readBool(j, "hero_high_quality", out.heroHighQuality);
             out.giftWrapNewInstalls  = readBool(j, "gift_wrap_new_installs", out.giftWrapNewInstalls);
             out.enableSfx            = readBool(j, "enable_sfx", out.enableSfx);
+            out.consoleFolderSounds  = readBool(j, "console_folder_sounds", out.consoleFolderSounds);
             out.enableBgm            = readBool(j, "enable_bgm", out.enableBgm);
             out.sfxVolume            = std::clamp(readFloat(j, "sfx_volume", out.sfxVolume), 0.f, 1.f);
             out.bgmVolume            = std::clamp(readFloat(j, "bgm_volume", out.bgmVolume), 0.f, 1.f);
@@ -328,9 +332,39 @@ void Config::load() {
             out.tactileHaptics       = readBool(j, "tactile_haptics", out.tactileHaptics);
             out.zlZrPageSkip         = readBool(j, "zl_zr_page_skip", out.zlZrPageSkip);
             out.folderPeekIcons      = readBool(j, "folder_peek_icons", out.folderPeekIcons);
+            if (j.contains("folder_cover_style") && j["folder_cover_style"].is_number_integer()) {
+                out.folderCoverStyle = std::clamp(readInt(j, "folder_cover_style", 0), 0, 3);
+                out.folderPeekIcons  = (out.folderCoverStyle == 0);
+            } else {
+                out.folderCoverStyle = out.folderPeekIcons ? 0 : 2;
+            }
             out.showPlatformBadges   = readBool(j, "show_platform_badges", out.showPlatformBadges);
+            out.platformBadgeStyle   = std::clamp(readInt(j, "platform_badge_style", out.platformBadgeStyle), 0, 3);
+            out.dockIconStyle        = std::clamp(readInt(j, "dock_icon_style", out.dockIconStyle), 0, 1);
             out.showGreetingBanner   = readBool(j, "show_greeting_banner", out.showGreetingBanner);
+            // New & upgrading installs without "setup_completed" run the Setup Wizard once
+            // (preserving all existing profile, Discord, layout, and library settings).
+            out.setupCompleted       = readBool(j, "setup_completed", false);
             out.musicService         = std::clamp(readInt(j, "music_service", out.musicService), 0, 1);
+
+            out.dockSlots = defaultDockSlots();
+            if (auto it = j.find("dock_slots"); it != j.end() && it->is_array()) {
+                const size_t n = std::min<size_t>(it->size(), static_cast<size_t>(kDockSlotCount));
+                for (size_t i = 0; i < n; ++i) {
+                    const auto& item = (*it)[i];
+                    if (!item.is_object()) continue;
+                    const int rawAct = readInt(item, "action", static_cast<int>(out.dockSlots[i].action));
+                    const int clampedAct = std::clamp(rawAct, 0, static_cast<int>(DockAction::Count) - 1);
+                    DockSlotConfig slot{};
+                    slot.action  = static_cast<DockAction>(clampedAct);
+                    slot.nroPath = readString(item, "nro_path");
+                    slot.label   = readString(item, "label");
+                    if (slot.action == DockAction::HomebrewApp && slot.nroPath.empty()) {
+                        slot = out.dockSlots[i]; // Never accept an empty homebrew redirect
+                    }
+                    out.dockSlots[i] = std::move(slot);
+                }
+            }
 
             out.activeThemePack      = readString(j, "active_theme_pack", out.activeThemePack);
             out.sgdbApiKey           = readString(j, "sgdb_api_key", out.sgdbApiKey);
@@ -596,6 +630,7 @@ static std::string serializeConfigJson(const Config& self) {
     j["hero_high_quality"]        = self.heroHighQuality;
     j["gift_wrap_new_installs"]   = self.giftWrapNewInstalls;
     j["enable_sfx"]               = self.enableSfx;
+    j["console_folder_sounds"]    = self.consoleFolderSounds;
     j["enable_bgm"]               = self.enableBgm;
     j["sfx_volume"]               = self.sfxVolume;
     j["bgm_volume"]               = self.bgmVolume;
@@ -615,10 +650,26 @@ static std::string serializeConfigJson(const Config& self) {
     j["show_category_pills"]      = self.showCategoryPills;
     j["tactile_haptics"]          = self.tactileHaptics;
     j["zl_zr_page_skip"]          = self.zlZrPageSkip;
-    j["folder_peek_icons"]        = self.folderPeekIcons;
+    j["folder_peek_icons"]        = (self.folderCoverStyle == 0);
+    j["folder_cover_style"]       = std::clamp(self.folderCoverStyle, 0, 3);
     j["show_platform_badges"]     = self.showPlatformBadges;
+    j["platform_badge_style"]     = std::clamp(self.platformBadgeStyle, 0, 3);
+    j["dock_icon_style"]          = std::clamp(self.dockIconStyle, 0, 1);
     j["show_greeting_banner"]     = self.showGreetingBanner;
+    j["setup_completed"]          = self.setupCompleted;
     j["music_service"]            = std::clamp(self.musicService, 0, 1);
+    {
+        nlohmann::json darr = nlohmann::json::array();
+        for (int i = 0; i < Config::kDockSlotCount; ++i) {
+            const auto& sl = self.dockSlots[i];
+            nlohmann::json obj;
+            obj["action"] = std::clamp(static_cast<int>(sl.action), 0, static_cast<int>(DockAction::Count) - 1);
+            if (!sl.nroPath.empty()) obj["nro_path"] = sl.nroPath;
+            if (!sl.label.empty())   obj["label"]    = sl.label;
+            darr.push_back(std::move(obj));
+        }
+        j["dock_slots"] = std::move(darr);
+    }
     j["active_theme_pack"]        = self.activeThemePack;
     j["sgdb_api_key"]             = self.sgdbApiKey;
     j["ra_username"]              = self.raUsername;
@@ -853,6 +904,81 @@ const char* Config::folderPlacementName(int mode) {
         case 1: return "End";
         case 2: return "Hidden";
         default: return "Start";
+    }
+}
+
+const char* Config::folderCoverStyleName(int style) {
+    switch (style) {
+        case 0: return "Game Icons (2x2)";
+        case 1: return "Compact Icon";
+        case 2: return "Full-Color Logo";
+        case 3: return "Minimal White";
+        default: return "Game Icons (2x2)";
+    }
+}
+
+const char* Config::platformBadgeStyleName(int style) {
+    switch (style) {
+        case 0: return "Compact Emblems";
+        case 1: return "Full-Color Logos";
+        case 2: return "Minimal White";
+        case 3: return "Classic Text";
+        default: return "Compact Emblems";
+    }
+}
+
+const char* Config::dockIconStyleName(int style) {
+    return (style == 1) ? "Classic Minimal" : "Sculpted Glossy";
+}
+
+std::array<DockSlotConfig, Config::kDockSlotCount> Config::defaultDockSlots() {
+    return {{
+        {DockAction::Home,        {}, {}},
+        {DockAction::LayoutCycle, {}, {}},
+        {DockAction::Snapshots,   {}, {}},
+        {DockAction::Eshop,       {}, {}},
+        {DockAction::Browser,     {}, {}},
+        {DockAction::Music,       {}, {}},
+        {DockAction::VisualMode,  {}, {}},
+        {DockAction::Settings,    {}, {}},
+    }};
+}
+
+const char* Config::dockActionName(DockAction a) {
+    switch (a) {
+        case DockAction::Home:        return "Home";
+        case DockAction::LayoutCycle: return "Switch Layout";
+        case DockAction::Snapshots:   return "Snapshots";
+        case DockAction::Eshop:       return "Nintendo eShop";
+        case DockAction::Browser:     return "Web Browser";
+        case DockAction::Music:       return "YouTube Music / Spotify";
+        case DockAction::VisualMode:  return "Visual Mode";
+        case DockAction::Settings:    return "Settings";
+        case DockAction::HomebrewApp: return "Homebrew App";
+        case DockAction::PowerMenu:   return "Power Menu";
+        case DockAction::PickForMe:   return "Pick for Me";
+        case DockAction::ActivityLog: return "Activity Log";
+        case DockAction::QuickDrawer: return "Quick Controls";
+        default:                      return "Home";
+    }
+}
+
+const char* Config::dockActionDescription(DockAction a) {
+    switch (a) {
+        case DockAction::Home:        return "Return to root HOME view and clear active folder or filters.";
+        case DockAction::LayoutCycle: return "Cycle between Hero Shelf, Full Grid, Cover Flow & PlayStation Top.";
+        case DockAction::Snapshots:   return "Open Chrysalis Snapshots screenshot & video gallery.";
+        case DockAction::Eshop:       return "Launch Nintendo eShop (or redirect to your favorite store homebrew).";
+        case DockAction::Browser:     return "Launch configured Web Browser (Chromium NX, NetSurf, Brewser, Applet).";
+        case DockAction::Music:       return "Open YouTube Music & Spotify Connect media player overlay.";
+        case DockAction::VisualMode:  return "Toggle Light Porcelain, Dark Slate, and Frosted Glass themes.";
+        case DockAction::Settings:    return "Open Chrysalis Settings (also always available in [R] Quick Drawer).";
+        case DockAction::HomebrewApp: return "Launch a custom Homebrew .nro app directly from the bottom dock.";
+        case DockAction::PowerMenu:   return "Open Sleep, Restart, Power Off & Reboot to Hekate menu.";
+        case DockAction::PickForMe:   return "Launch Pick-for-Me backlog roulette to choose your next game.";
+        case DockAction::ActivityLog: return "Open Playtime & Activity ranking chart.";
+        case DockAction::QuickDrawer: return "Open the [R] Quick Control Center drawer.";
+        default:                      return "";
     }
 }
 

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace chrysalis {
@@ -1507,6 +1508,330 @@ inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int s
 inline std::vector<uint8_t> synthesizeCozyAmbientBgmWav(bool nightVoicing, int sampleRate = 24000) {
     static const std::atomic<bool> kNeverCancel{false};
     return synthesizeCozyAmbientBgmWav(nightVoicing, sampleRate, kNeverCancel);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Clean-Room Main-Console Folder Signature Chimes (Hover = short cue, Enter = chord/jingle)
+// Used automatically as zero-file fallback when no custom SD file exists in
+// sdmc:/switch/ChrysalisNX/sounds/consoles/{hover,enter}/<slug>.(wav|ogg|mp3|flac).
+// ═════════════════════════════════════════════════════════════════════════════
+inline std::vector<uint8_t> synthesizeConsoleChimeWav(const std::string& slug,
+                                                      bool isEnter,
+                                                      int sampleRate = 48000) {
+    using namespace detail::sfx;
+    const int sr = (sampleRate >= 22050 && sampleRate <= 48000) ? sampleRate : 48000;
+
+    // Harmonic templates tuned to iconic hardware eras (100% original clean-room synthesis)
+    constexpr PartialSpec kBell      = {{1.0, 2.0, 3.0, 4.02}, {1.0, 0.36, 0.14, 0.06}, 1.55};
+    constexpr PartialSpec kCrystal   = {{1.0, 2.0, 2.99, 5.01}, {1.0, 0.42, 0.20, 0.10}, 1.35};
+    constexpr PartialSpec kMarimba   = {{1.0, 3.98, 0.0, 0.0}, {1.0, 0.18, 0.0, 0.0}, 2.10};
+    constexpr PartialSpec kSquare8   = {{1.0, 3.0, 5.0, 7.0}, {1.0, 0.33, 0.20, 0.12}, 0.85};
+    constexpr PartialSpec kFmBell    = {{1.0, 2.0, 3.5, 5.0}, {1.0, 0.44, 0.22, 0.10}, 1.40};
+    constexpr PartialSpec kWarmPad   = {{1.0, 2.0, 3.0, 0.0}, {1.0, 0.28, 0.10, 0.0}, 1.85};
+
+    auto addTone = [&](StereoBuffer& b, double st, double f0, double f1, double tauP,
+                       double amp, double atk, double dec, double pan, const PartialSpec& sp) {
+        NoteParams n{};
+        n.startSec  = st;
+        n.fStart    = f0;
+        n.fEnd      = f1;
+        n.tauPitch  = tauP;
+        n.amp       = amp;
+        n.attackSec = atk;
+        n.decaySec  = dec;
+        n.pan       = pan;
+        n.haasMs    = 0.55;
+        n.detuneR   = 0.0022;
+        n.spec      = sp;
+        addNote(b, n);
+    };
+
+    if (slug == "switch") {
+        // Tactile dual Joy-Con slide-snap click!
+        StereoBuffer buf(sr, isEnter ? 0.28 : 0.18);
+        NoiseParams c1{};
+        c1.startSec = 0.002; c1.amp = 0.38; c1.attackSec = 0.0005; c1.decaySec = 0.009;
+        c1.hpHz = 1200.0; c1.lpStartHz = 6500.0; c1.lpEndHz = 2600.0; c1.pan = -0.18; c1.seed = 0x5117C401u;
+        addNoise(buf, c1);
+        addTone(buf, 0.002, 520.0, 310.0, 0.012, 0.34, 0.0006, 0.018, -0.18, kMarimba);
+        if (isEnter) {
+            NoiseParams c2 = c1;
+            c2.startSec = 0.088; c2.amp = 0.44; c2.hpHz = 1800.0; c2.lpStartHz = 8200.0; c2.pan = 0.18; c2.seed = 0x5117C402u;
+            addNoise(buf, c2);
+            addTone(buf, 0.088, 920.0, 640.0, 0.010, 0.38, 0.0006, 0.032, 0.18, kMarimba);
+        }
+        return finalizeSfxWav(buf, 11000.0, 1.10f);
+    }
+
+    if (slug == "hb") {
+        // Cozy bubbly Homebrew pop + gentle ascending chime
+        StereoBuffer buf(sr, isEnter ? 0.42 : 0.22);
+        addTone(buf, 0.004, 340.0, 690.0, 0.022, 0.32, 0.002, 0.045, -0.10, kMarimba);
+        if (isEnter) {
+            addTone(buf, 0.075, 523.25, 880.0, 0.026, 0.28, 0.002, 0.065, 0.12, kBell);
+            addTone(buf, 0.155, 1046.5, 1046.5, 0.0, 0.24, 0.003, 0.110, 0.0, kBell);
+        }
+        return finalizeSfxWav(buf, 8600.0, 1.08f);
+    }
+
+    if (slug == "gb" || slug == "gbc") {
+        // Crisp retro handheld square-wave ping -> classic bright two-note octave ding
+        const bool isColor = (slug == "gbc");
+        StereoBuffer buf(sr, isEnter ? 0.46 : 0.22);
+        const double f1 = isColor ? 1046.50 : 987.77;
+        addTone(buf, 0.004, f1, f1, 0.0, 0.24, 0.001, isEnter ? 0.065 : 0.055, 0.0, kSquare8);
+        if (isEnter) {
+            addTone(buf, 0.082, f1 * 2.0, f1 * 2.0, 0.0, 0.28, 0.001, 0.165, 0.0, kSquare8);
+            if (isColor) {
+                addTone(buf, 0.082, f1 * 1.5, f1 * 1.5, 0.0, 0.16, 0.002, 0.140, 0.14, kBell);
+            }
+        }
+        return finalizeSfxWav(buf, 6400.0, 1.05f);
+    }
+
+    if (slug == "gba") {
+        // Sparkling handheld glassy chime
+        StereoBuffer buf(sr, isEnter ? 0.50 : 0.24);
+        addTone(buf, 0.004, 1174.66, 1174.66, 0.0, 0.28, 0.0015, 0.075, -0.08, kCrystal);
+        if (isEnter) {
+            addTone(buf, 0.072, 1567.98, 1567.98, 0.0, 0.30, 0.0015, 0.175, 0.08, kCrystal);
+            addTone(buf, 0.076, 783.99,  783.99,  0.0, 0.18, 0.004,  0.160, 0.0,  kWarmPad);
+        }
+        return finalizeSfxWav(buf, 9800.0, 1.08f);
+    }
+
+    if (slug == "nds") {
+        // Crisp Nintendo DS dual-tone glass ping
+        StereoBuffer buf(sr, isEnter ? 0.48 : 0.24);
+        addTone(buf, 0.004, 880.0, 880.0, 0.0, 0.28, 0.0015, 0.075, -0.14, kBell);
+        if (isEnter) {
+            addTone(buf, 0.085, 1318.51, 1318.51, 0.0, 0.30, 0.0015, 0.165, 0.14, kBell);
+            addTone(buf, 0.165, 1760.0,  1760.0,  0.0, 0.20, 0.002,  0.130, 0.0,  kCrystal);
+        }
+        return finalizeSfxWav(buf, 9400.0, 1.06f);
+    }
+
+    if (slug == "3ds") {
+        // Shimmering 3DS banner bloom triad
+        StereoBuffer buf(sr, isEnter ? 0.54 : 0.26);
+        addTone(buf, 0.004, 659.25, 659.25, 0.0, 0.26, 0.002, 0.085, -0.16, kCrystal);
+        if (isEnter) {
+            addTone(buf, 0.055, 830.61, 830.61, 0.0, 0.26, 0.002, 0.110, 0.0,  kCrystal);
+            addTone(buf, 0.110, 987.77, 987.77, 0.0, 0.28, 0.002, 0.155, 0.16, kCrystal);
+            addTone(buf, 0.165, 1318.5, 1318.5, 0.0, 0.24, 0.003, 0.165, 0.0,  kBell);
+        }
+        return finalizeSfxWav(buf, 10200.0, 1.08f);
+    }
+
+    if (slug == "gc") {
+        // Bouncy tactile wooden/glass cube percussion sequence
+        StereoBuffer buf(sr, isEnter ? 0.54 : 0.22);
+        addTone(buf, 0.004, 587.33, 587.33, 0.0, 0.32, 0.001, 0.048, -0.20, kMarimba);
+        if (isEnter) {
+            addTone(buf, 0.075, 659.25, 659.25, 0.0, 0.30, 0.001, 0.048, -0.06, kMarimba);
+            addTone(buf, 0.145, 783.99, 783.99, 0.0, 0.32, 0.001, 0.052,  0.10, kMarimba);
+            addTone(buf, 0.225, 1174.66,1174.66,0.0, 0.34, 0.001, 0.140,  0.20, kBell);
+            addTone(buf, 0.225, 293.66, 293.66, 0.0, 0.24, 0.002, 0.135,  0.0,  kWarmPad);
+        }
+        return finalizeSfxWav(buf, 8800.0, 1.10f);
+    }
+
+    if (slug == "wii") {
+        // Breezy, airy Wii Channel porcelain bell chime
+        StereoBuffer buf(sr, isEnter ? 0.56 : 0.26);
+        addTone(buf, 0.004, 783.99, 783.99, 0.0, 0.26, 0.003, 0.105, -0.10, kBell);
+        if (isEnter) {
+            addTone(buf, 0.080, 987.77, 987.77, 0.0, 0.26, 0.003, 0.125, 0.10, kBell);
+            addTone(buf, 0.165, 1174.66,1174.66,0.0, 0.28, 0.004, 0.175, 0.0,  kCrystal);
+            addTone(buf, 0.165, 587.33, 587.33, 0.0, 0.16, 0.008, 0.180, 0.0,  kWarmPad);
+        }
+        return finalizeSfxWav(buf, 9200.0, 1.05f);
+    }
+
+    if (slug == "nes" || slug == "snes" || slug == "n64") {
+        StereoBuffer buf(sr, isEnter ? 0.48 : 0.22);
+        const PartialSpec& sp = (slug == "nes") ? kSquare8 : (slug == "snes" ? kBell : kMarimba);
+        const double root = (slug == "nes") ? 523.25 : (slug == "snes" ? 587.33 : 440.0);
+        addTone(buf, 0.004, root, root, 0.0, 0.26, 0.0015, 0.060, -0.12, sp);
+        if (isEnter) {
+            addTone(buf, 0.072, root * 1.25, root * 1.25, 0.0, 0.26, 0.0015, 0.070, 0.0, sp);
+            addTone(buf, 0.144, root * 1.50, root * 1.50, 0.0, 0.28, 0.0015, 0.095, 0.12, sp);
+            addTone(buf, 0.215, root * 2.00, root * 2.00, 0.0, 0.26, 0.002,  0.130, 0.0,  sp);
+        }
+        return finalizeSfxWav(buf, (slug == "nes") ? 6200.0 : 8800.0, 1.08f);
+    }
+
+    if (slug == "psx" || slug == "ps2" || slug == "psp") {
+        // Atmospheric Sony crystalline ambient swell
+        StereoBuffer buf(sr, isEnter ? 0.62 : 0.26);
+        const double base = (slug == "ps2") ? 220.0 : (slug == "psx" ? 261.63 : 329.63);
+        addTone(buf, 0.004, base * 2.0, base * 2.0, 0.0, 0.24, 0.006, 0.095, -0.14, kCrystal);
+        if (isEnter) {
+            addTone(buf, 0.015, base,        base,        0.0, 0.26, 0.028, 0.240,  0.0,  kWarmPad);
+            addTone(buf, 0.035, base * 1.5,  base * 1.5,  0.0, 0.22, 0.024, 0.220, -0.22, kCrystal);
+            addTone(buf, 0.060, base * 2.25, base * 2.25, 0.0, 0.20, 0.020, 0.210,  0.22, kCrystal);
+        }
+        return finalizeSfxWav(buf, 9600.0, 1.06f);
+    }
+
+    if (slug == "dreamcast" || slug == "genesis" || slug == "saturn") {
+        // Sega watery swirl (Dreamcast) / punchy FM-bell (Genesis/Saturn)
+        StereoBuffer buf(sr, isEnter ? 0.54 : 0.24);
+        if (slug == "dreamcast") {
+            addTone(buf, 0.004, 493.88, 783.99, 0.045, 0.28, 0.004, 0.085, -0.15, kCrystal);
+            if (isEnter) {
+                addTone(buf, 0.085, 783.99, 1046.5, 0.040, 0.28, 0.004, 0.145, 0.15, kCrystal);
+                addTone(buf, 0.180, 1318.5, 1318.5, 0.0,   0.26, 0.005, 0.175, 0.0,  kBell);
+            }
+        } else {
+            const double f0 = (slug == "genesis") ? 440.0 : 523.25;
+            addTone(buf, 0.004, f0, f0, 0.0, 0.28, 0.0015, 0.080, -0.12, kFmBell);
+            if (isEnter) {
+                addTone(buf, 0.095, f0 * 1.25, f0 * 1.25, 0.0, 0.28, 0.002, 0.150,  0.12, kFmBell);
+                addTone(buf, 0.095, f0 * 1.50, f0 * 1.50, 0.0, 0.22, 0.003, 0.155, -0.12, kFmBell);
+            }
+        }
+        return finalizeSfxWav(buf, 9200.0, 1.08f);
+    }
+
+    return {};
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Clean-Room Retro Nintendo OOBE Setup Loop (Wii U / 3DS / DSi Shop vibe!)
+// 16-second seamless wrapped stereo loop: warm Rhodes maj9 chords, bouncy
+// marimba pulse, and delicate celesta melody. 100% original synthesis.
+// ═════════════════════════════════════════════════════════════════════════════
+inline std::vector<uint8_t> synthesizeSetupBgmWav(int sampleRate,
+                                                  const std::atomic<bool>& cancel) {
+    using namespace detail::sfx;
+    const int sr = (sampleRate >= 22050 && sampleRate <= 48000) ? sampleRate : 24000;
+    constexpr double kDur = 16.0; // 4 bars at 60 BPM (16 beats = 4s/bar, seamless wrap!)
+    StereoBuffer buf(sr, kDur);
+
+    constexpr PartialSpec kRhodes  = {{1.0, 2.0, 3.0, 4.0},   {1.0, 0.30, 0.10, 0.04}, 1.75};
+    constexpr PartialSpec kMarimba = {{1.0, 3.98, 0.0, 0.0},  {1.0, 0.16, 0.0,  0.0},  2.20};
+    constexpr PartialSpec kCelesta = {{1.0, 2.0, 3.01, 4.98}, {1.0, 0.40, 0.16, 0.06}, 1.50};
+
+    // 4-bar bright nostalgic progression: Fmaj9 -> Em7 -> Dm9 -> G13 (classic Wii U / 3DS OOBE warmth!)
+    struct Chord { double t; double hz[4]; };
+    constexpr Chord kChords[4] = {
+        { 0.0, {174.61, 220.00, 261.63, 329.63}}, // Fmaj7
+        { 4.0, {164.81, 196.00, 246.94, 293.66}}, // Em7
+        { 8.0, {146.83, 220.00, 261.63, 329.63}}, // Dm9
+        {12.0, {196.00, 246.94, 293.66, 329.63}}, // G6/9
+    };
+
+    for (const auto& ch : kChords) {
+        if (cancel.load(std::memory_order_relaxed)) return {};
+        for (int k = 0; k < 4; ++k) {
+            NoteParams n{};
+            n.startSec  = ch.t + static_cast<double>(k) * 0.055;
+            n.fStart    = ch.hz[k];
+            n.fEnd      = ch.hz[k];
+            n.amp       = 0.115;
+            n.attackSec = 0.060;
+            n.decaySec  = 2.10;
+            n.pan       = -0.32 + static_cast<double>(k) * 0.21;
+            n.haasMs    = 0.95;
+            n.detuneR   = 0.0022;
+            n.spec      = kRhodes;
+            addNote(buf, n, /*wrap=*/true);
+        }
+    }
+
+    // Playful Wii/DSi-style marimba pulse (gentle eighth/quarter bounce)
+    constexpr double kBass[16] = {
+        174.61, 261.63, 220.00, 261.63,
+        164.81, 246.94, 196.00, 246.94,
+        146.83, 220.00, 174.61, 220.00,
+        196.00, 293.66, 246.94, 261.63,
+    };
+    for (int i = 0; i < 16; ++i) {
+        if (cancel.load(std::memory_order_relaxed)) return {};
+        NoteParams n{};
+        n.startSec  = static_cast<double>(i) * 1.0 + 0.02;
+        n.fStart    = kBass[i];
+        n.fEnd      = kBass[i];
+        n.amp       = (i % 2 == 0) ? 0.135 : 0.095;
+        n.attackSec = 0.004;
+        n.decaySec  = 0.26;
+        n.pan       = (i % 2 == 0) ? -0.14 : 0.14;
+        n.haasMs    = 0.5;
+        n.spec      = kMarimba;
+        addNote(buf, n, /*wrap=*/true);
+    }
+
+    // Sparkling Nintendo-plaza celesta melody
+    struct MelNote { double t; double hz; double amp; double dec; double pan; };
+    constexpr MelNote kMel[] = {
+        { 0.50, 659.25, 0.090, 0.48, -0.22}, // E5
+        { 1.00, 783.99, 0.095, 0.52,  0.10}, // G5
+        { 1.50, 880.00, 0.100, 0.62,  0.26}, // A5
+        { 2.50, 783.99, 0.088, 0.55, -0.10}, // G5
+        { 3.00, 659.25, 0.085, 0.60,  0.18}, // E5
+        { 4.50, 587.33, 0.090, 0.48, -0.20}, // D5
+        { 5.00, 659.25, 0.092, 0.52,  0.12}, // E5
+        { 5.50, 783.99, 0.098, 0.65,  0.24}, // G5
+        { 7.00, 587.33, 0.084, 0.58, -0.12}, // D5
+        { 8.50, 523.25, 0.092, 0.50, -0.24}, // C5
+        { 9.00, 659.25, 0.095, 0.52,  0.08}, // E5
+        { 9.50, 880.00, 0.102, 0.66,  0.28}, // A5
+        {10.50, 783.99, 0.090, 0.54, -0.06}, // G5
+        {11.25, 659.25, 0.085, 0.52,  0.16}, // E5
+        {12.50, 587.33, 0.092, 0.50, -0.18}, // D5
+        {13.00, 659.25, 0.095, 0.52,  0.08}, // E5
+        {13.50, 783.99, 0.100, 0.60,  0.22}, // G5
+        {14.50,1046.50, 0.098, 0.85,  0.00}, // C6
+    };
+    for (const auto& m : kMel) {
+        if (cancel.load(std::memory_order_relaxed)) return {};
+        NoteParams n{};
+        n.startSec  = m.t;
+        n.fStart    = m.hz;
+        n.fEnd      = m.hz;
+        n.amp       = m.amp;
+        n.attackSec = 0.005;
+        n.decaySec  = m.dec;
+        n.pan       = m.pan;
+        n.haasMs    = 0.8;
+        n.detuneR   = 0.0018;
+        n.spec      = kCelesta;
+        addNote(buf, n, /*wrap=*/true);
+    }
+
+    if (cancel.load(std::memory_order_relaxed)) return {};
+
+    // Seamless 2-pass warmth LPF + DC blocker (exact loop continuity at frame 0 == frame N!)
+    const double invSr   = 1.0 / static_cast<double>(buf.sr);
+    const double lpAlpha = 1.0 - std::exp(-kTwoPi * 3200.0 * invSr);
+    double lpL = 0.0, lpR = 0.0;
+    double dcInL = 0.0, dcOutL = 0.0;
+    double dcInR = 0.0, dcOutR = 0.0;
+
+    std::vector<uint8_t> wav = allocateWavBuffer(buf.sr, buf.frames);
+    uint8_t* pcm = wav.data() + 44u;
+    constexpr float kDrive = 1.08f;
+    const float invTanhDrive = 1.0f / std::tanh(kDrive);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < buf.frames; ++i) {
+            if ((i & 4095u) == 4095u && cancel.load(std::memory_order_relaxed)) return {};
+            lpL += lpAlpha * (static_cast<double>(buf.left[i])  - lpL);
+            lpR += lpAlpha * (static_cast<double>(buf.right[i]) - lpR);
+            dcOutL = lpL - dcInL + 0.9985 * dcOutL; dcInL = lpL;
+            dcOutR = lpR - dcInR + 0.9985 * dcOutR; dcInR = lpR;
+            if (pass == 1) {
+                const float sL = std::tanh(static_cast<float>(dcOutL) * kDrive) * invTanhDrive;
+                const float sR = std::tanh(static_cast<float>(dcOutR) * kDrive) * invTanhDrive;
+                const int16_t qL = static_cast<int16_t>(std::lround(clampf(sL, -0.94f, 0.94f) * 32767.0f));
+                const int16_t qR = static_cast<int16_t>(std::lround(clampf(sR, -0.94f, 0.94f) * 32767.0f));
+                writeLe16(pcm + i * 4u + 0u, static_cast<uint16_t>(qL));
+                writeLe16(pcm + i * 4u + 2u, static_cast<uint16_t>(qR));
+            }
+        }
+    }
+    return wav;
 }
 
 } // namespace chrysalis

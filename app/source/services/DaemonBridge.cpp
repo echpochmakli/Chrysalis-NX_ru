@@ -374,6 +374,11 @@ bool DaemonBridge::setBluetoothAudioDiscovering(bool enable) {
                : switchu::smi::SystemMessage::StopAudioDiscovery));
 }
 
+bool DaemonBridge::setBluetoothGamepadPairing(bool enable) {
+    return sendRawCommand(enable ? kChrysalisCmdStartGamepadPairing
+                                 : kChrysalisCmdStopGamepadPairing);
+}
+
 bool DaemonBridge::setManualDateTime(uint32_t year, uint32_t month, uint32_t day,
                                      uint32_t hour, uint32_t minute) {
     switchu::smi::ManualDateTimeArgs args{year, month, day, hour, minute};

@@ -74,6 +74,10 @@ enum class SetId : int {
     CategoryPills,
     FolderPeekIcons,
     PlatformBadges,
+    PlatformBadgeStyle,
+    DockIconStyle,
+    CustomizeDock,
+    RunSetupWizard,
     GreetingBanner,
     ZlZrPageSkip,
     NowPlayingPill,
@@ -103,6 +107,7 @@ enum class SetId : int {
     // Tab 1: Controllers
     CtrlTester = 200,
     FindControllers,
+    PairWirelessCtrl,
     GripOrder,
     KeyRemap,
     TactileHaptics,
@@ -134,6 +139,7 @@ enum class SetId : int {
     SfxPack,
     AmbientBgmMode,
     UiSfxToggle,
+    ConsoleFolderSounds,
     UiSfxVol,
     HomeBgmToggle,
     HomeBgmVol,
@@ -511,10 +517,14 @@ bool ChrysalisApp::hasActiveCriticalSdWrite() const {
 }
 
 bool ChrysalisApp::syncExternalConfigAfterMtp(bool restartServices) {
+    if (restartServices) {
+        m_audio.rescanConsoleAudioAsync();
+    }
     if (!m_cfg.reloadIfChangedOnDisk()) return false;
     if (restartServices) {
         m_theme.scanPacks();
         m_theme.apply(m_cfg.visualMode, m_cfg.activeThemePack, app().gpu(), app().renderer());
+        reloadPlatformBadgeAtlas();
         updateDynamicAccent(1.0f);
         m_heroBlurCacheValid = false;
         ++m_heroReloadGen;
@@ -549,6 +559,12 @@ void ChrysalisApp::prepareForSleep() {
     if (m_sysSet.btAudioDiscovering && DaemonBridge::isQLaunchBuild()) {
         m_daemon.setBluetoothAudioDiscovering(false);
         m_sysSet.btAudioDiscovering = false;
+        invalidateSettingsRowsCache();
+    }
+    if (m_sysSet.btGamepadPairing && DaemonBridge::isQLaunchBuild()) {
+        m_daemon.setBluetoothGamepadPairing(false);
+        m_sysSet.btGamepadPairing = false;
+        invalidateSettingsRowsCache();
     }
     m_mtp.stop();
     syncExternalConfigAfterMtp(false);
@@ -635,6 +651,12 @@ bool ChrysalisApp::prepareSafePowerAction() {
     if (m_sysSet.btAudioDiscovering && DaemonBridge::isQLaunchBuild()) {
         m_daemon.setBluetoothAudioDiscovering(false);
         m_sysSet.btAudioDiscovering = false;
+        invalidateSettingsRowsCache();
+    }
+    if (m_sysSet.btGamepadPairing && DaemonBridge::isQLaunchBuild()) {
+        m_daemon.setBluetoothGamepadPairing(false);
+        m_sysSet.btGamepadPairing = false;
+        invalidateSettingsRowsCache();
     }
     m_companion.stop();
     m_hbUpdater.cancel();
@@ -1009,12 +1031,39 @@ static std::vector<SettingRow> buildTabSettingsRows(
         addToggle(SetId::CategoryPills, "Home & Navigation", "Category Filter Pills", cfg.showCategoryPills,
                   "Show the iiSU quick-filter pill bar (All / Switch / Retro / Homebrew / Favorites / Playing / Backlog) on HOME.",
                   draw::icon::kFilter);
-        addToggle(SetId::FolderPeekIcons, "Home & Navigation", "2x2 Folder Peek Icons", cfg.folderPeekIcons,
-                  "Preview up to 4 contained game icons inside a frosted Wii U / 3DS pocket on folder tiles.",
-                  draw::icon::kFolder);
+        addCycle(SetId::FolderPeekIcons, "Home & Navigation", "Folder Cover Icon",
+                 Config::folderCoverStyleName(cfg.folderCoverStyle),
+                 "Standalone folder cover choice: 2x2 Game Icons, Compact Console Icon, Full-Color HD Logo, or Minimal White.",
+                 draw::icon::kFolder);
         addToggle(SetId::PlatformBadges, "Home & Navigation", "Platform Micro-Badges", cfg.showPlatformBadges,
-                  "Show crisp iiSU-style top-left system badges (Switch, GBA, DS, 3DS, GC, SNES, HB) on game tiles.",
+                  "Show crisp top-left console logo badges (Switch, Homebrew & all 34 Tico retro systems) on game tiles.",
                   draw::icon::kGamepad);
+        addCycle(SetId::PlatformBadgeStyle, "Home & Navigation", "Platform Logo Style",
+                 Config::platformBadgeStyleName(cfg.platformBadgeStyle),
+                 "Compact Emblems (compact tile icons + HD white Switch / color retro headers), Full-Color HD, Minimal White, or Classic Text.",
+                 draw::icon::kPalette);
+        addCycle(SetId::DockIconStyle, "Home & Navigation", "Bottom Dock Icons",
+                 Config::dockIconStyleName(cfg.dockIconStyle),
+                 "Switch between the new Sculpted Glossy 3DS/Wii U pods and the classic minimal Chrysalis dock icons.",
+                 draw::icon::kSparkle);
+        {
+            const auto defSlots = Config::defaultDockSlots();
+            int customCount = 0;
+            for (int i = 0; i < Config::kDockSlotCount; ++i) {
+                if (cfg.dockSlots[i].action != defSlots[i].action ||
+                    cfg.dockSlots[i].nroPath != defSlots[i].nroPath) {
+                    ++customCount;
+                }
+            }
+            addAction(SetId::CustomizeDock, "Home & Navigation", "Customize Bottom Dock",
+                      customCount > 0 ? (std::to_string(customCount) + " Custom (Edit)") : "Edit 8 Buttons",
+                      "Redirect any of the 8 bottom dock buttons to a Homebrew .nro app, swap their order, or assign actions.",
+                      draw::icon::kApps, customCount > 0);
+        }
+        addAction(SetId::RunSetupWizard, "Home & Navigation", "First-Time Setup Wizard",
+                  "Launch Setup",
+                  "Re-run the clean Nintendo-style welcome setup (Profile, Discord, Layout, ROMs, Audio & Extras).",
+                  draw::icon::kSparkle);
         addToggle(SetId::GreetingBanner, "Home & Navigation", "Boot & Wake Greeting Pill", cfg.showGreetingBanner,
                   "Show a brief time-of-day welcome pill with battery & title count on boot and wake from sleep.",
                   draw::icon::kSun);
@@ -1144,8 +1193,12 @@ static std::vector<SettingRow> buildTabSettingsRows(
         addAction(SetId::FindControllers, "Testing & Pairing", "Find Controllers", "Pulse Rumble 3x",
                   "Send 3 HD Rumble locator pulses to all currently paired wireless controllers.",
                   draw::icon::kVibration);
+        addAction(SetId::PairWirelessCtrl, "Testing & Pairing", "Pair Wireless Controller (SYNC)",
+                  ss.btGamepadPairing ? "Pairing... Hold SYNC (Tap to Stop)" : "Start 30s BT Pairing",
+                  "Put Bluetooth directly into gamepad pairing mode (btm:sys) — hold SYNC on official, 3rd-party, or MissionControl pads.",
+                  draw::icon::kBluetooth, ss.btGamepadPairing);
         addAction(SetId::GripOrder, "Testing & Pairing", "Change Grip / Order", "Controller Applet",
-                  "Launch Horizon OS Controller Support to pair or reorder Joy-Con and Pro Controllers.",
+                  "Launch Horizon OS Controller Support to disconnect, pair, or reorder Joy-Con and Pro Controllers.",
                   draw::icon::kGroup);
         addAction(SetId::KeyRemap, "Testing & Pairing", "Change Button Mapping", "Key Remapping",
                   "Open Horizon OS system button remapping presets.",
@@ -1256,6 +1309,9 @@ static std::vector<SettingRow> buildTabSettingsRows(
         addToggle(SetId::UiSfxToggle, "Audio & Sound Packs", "UI Sound Effects", cfg.enableSfx,
                   "Enable or mute Chrysalis menu navigation & button sound effects.",
                   draw::icon::kVolume);
+        addToggle(SetId::ConsoleFolderSounds, "Audio & Sound Packs", "Console Folder Sounds", cfg.consoleFolderSounds,
+                  "Play main-console hover/enter chimes (and custom sounds/consoles/ or music/consoles/ files from SD).",
+                  draw::icon::kRetro);
         addSlider(SetId::UiSfxVol, "Audio & Sound Packs", "SFX Volume", cfg.sfxVolume, sfxBuf,
                   "Adjust menu SFX loudness independently of BGM and YouTube Music.",
                   draw::icon::kVolume);
@@ -1697,6 +1753,11 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_ctrlRumbleTimer = 0.f;
             sendVibPulse(0, 0.f);
         }
+        if (m_sysSet.btGamepadPairing && DaemonBridge::isQLaunchBuild()) {
+            m_daemon.setBluetoothGamepadPairing(false);
+            m_sysSet.btGamepadPairing = false;
+            invalidateSettingsRowsCache();
+        }
         m_settingsOpen = false;
         m_cfg.save();
         m_audio.play(SoundId::Back);
@@ -1706,6 +1767,11 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         if (m_ctrlRumbleTimer > 0.f) {
             m_ctrlRumbleTimer = 0.f;
             sendVibPulse(0, 0.f);
+        }
+        if (m_sysSet.btGamepadPairing && DaemonBridge::isQLaunchBuild()) {
+            m_daemon.setBluetoothGamepadPairing(false);
+            m_sysSet.btGamepadPairing = false;
+            invalidateSettingsRowsCache();
         }
         m_settingsOpen = false;
         m_cfg.save();
@@ -1995,8 +2061,10 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             return;
         case SetId::FolderPeekIcons:
-            m_cfg.folderPeekIcons = !m_cfg.folderPeekIcons;
-            m_audio.play(m_cfg.folderPeekIcons ? SoundId::ToggleOn : SoundId::ToggleOff);
+            m_cfg.folderCoverStyle = (m_cfg.folderCoverStyle + step + 4) % 4;
+            m_cfg.folderPeekIcons = (m_cfg.folderCoverStyle == 0);
+            reloadPlatformBadgeAtlas();
+            m_audio.play(SoundId::Select);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
             return;
@@ -2005,6 +2073,31 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(m_cfg.showPlatformBadges ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
+            return;
+        case SetId::PlatformBadgeStyle: {
+            m_cfg.platformBadgeStyle = (m_cfg.platformBadgeStyle + step + 4) % 4;
+            reloadPlatformBadgeAtlas();
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            showToast(std::string("Platform Logos: ") + Config::platformBadgeStyleName(m_cfg.platformBadgeStyle), 1.8f);
+            return;
+        }
+        case SetId::DockIconStyle:
+            m_cfg.dockIconStyle = (m_cfg.dockIconStyle == 0) ? 1 : 0;
+            draw::setDockIconStyle(m_cfg.dockIconStyle);
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            showToast(std::string("Bottom Dock Icons: ") + Config::dockIconStyleName(m_cfg.dockIconStyle), 1.8f);
+            return;
+        case SetId::CustomizeDock:
+            if (!pressA) return;
+            openDockEditorModal();
+            return;
+        case SetId::RunSetupWizard:
+            if (!pressA) return;
+            openSetupWizard(true);
             return;
         case SetId::GreetingBanner:
             m_cfg.showGreetingBanner = !m_cfg.showGreetingBanner;
@@ -2302,9 +2395,49 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 }
             }
             return;
+        case SetId::PairWirelessCtrl: {
+            if (!pressA) return;
+            if (!DaemonBridge::isQLaunchBuild()) {
+                showToast("Direct SYNC pairing requires QLaunch mode — use Change Grip / Order", 2.8f);
+                m_audio.play(SoundId::Back);
+                return;
+            }
+            const bool wantOn = !m_sysSet.btGamepadPairing;
+            if (wantOn) {
+                bool btOn = m_sysSet.btEnabled;
+                if (R_SUCCEEDED(setsysGetBluetoothEnableFlag(&btOn)))
+                    m_sysSet.btEnabled = btOn;
+                if (!btOn) {
+                    showToast("Bluetooth is off — enable Bluetooth in Internet & BT first", 2.8f);
+                    m_audio.play(SoundId::Back);
+                    return;
+                }
+            }
+            if (m_daemon.setBluetoothGamepadPairing(wantOn)) {
+                m_sysSet.btGamepadPairing = wantOn;
+                if (wantOn) m_sysSet.btAudioDiscovering = false;
+                showToast(wantOn
+                              ? "Hold SYNC on your controller (30s)... Tap again to stop"
+                              : "Wireless controller pairing stopped", 3.2f);
+                m_audio.play(wantOn ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
+            } else {
+                showToast("Failed to toggle Bluetooth gamepad pairing", 2.4f);
+                m_audio.play(SoundId::Back);
+            }
+            return;
+        }
         case SetId::GripOrder: {
             if (!pressA) return;
             if (DaemonBridge::isQLaunchBuild()) {
+                if (m_sysSet.btGamepadPairing) {
+                    m_daemon.setBluetoothGamepadPairing(false);
+                    m_sysSet.btGamepadPairing = false;
+                }
+                if (m_sysSet.btAudioDiscovering) {
+                    m_daemon.setBluetoothAudioDiscovering(false);
+                    m_sysSet.btAudioDiscovering = false;
+                }
                 m_audio.play(SoundId::Select);
                 if (m_daemon.launchControllers()) app().requestExit();
                 else showToast("Failed to launch Controllers applet", 2.4f);
@@ -2318,8 +2451,8 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             }
             HidLaControllerSupportArg arg{};
             hidLaCreateControllerSupportArg(&arg);
-            arg.hdr.player_count_max = 4;
-            arg.hdr.enable_take_over_connection = 1;
+            arg.hdr.player_count_max = 8;
+            arg.hdr.enable_take_over_connection = 0;
             HidLaControllerSupportResultInfo res{};
             Result rc = hidLaShowControllerSupport(&res, &arg);
             refreshSystemSettingsCache();
@@ -2433,6 +2566,16 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         }
         case SetId::BtToggle: {
             bool nv = !m_sysSet.btEnabled;
+            if (!nv && DaemonBridge::isQLaunchBuild()) {
+                if (m_sysSet.btGamepadPairing) {
+                    m_daemon.setBluetoothGamepadPairing(false);
+                    m_sysSet.btGamepadPairing = false;
+                }
+                if (m_sysSet.btAudioDiscovering) {
+                    m_daemon.setBluetoothAudioDiscovering(false);
+                    m_sysSet.btAudioDiscovering = false;
+                }
+            }
             if (R_SUCCEEDED(setsysSetBluetoothEnableFlag(nv))) {
                 m_sysSet.btEnabled = nv;
                 showToast(nv ? "Bluetooth Enabled" : "Bluetooth Disabled", 1.8f);
@@ -2447,6 +2590,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 const bool wantOn = !m_sysSet.btAudioDiscovering;
                 if (m_daemon.setBluetoothAudioDiscovering(wantOn)) {
                     m_sysSet.btAudioDiscovering = wantOn;
+                    if (wantOn) m_sysSet.btGamepadPairing = false;
                     showToast(m_sysSet.btAudioDiscovering
                                   ? "Bluetooth Audio discovery active — put headphones in pairing mode"
                                   : "Bluetooth Audio discovery stopped", 2.6f);
@@ -2463,6 +2607,16 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::AirplaneToggle: {
             bool airplaneOn = (!m_sysSet.wifiEnabled && !m_sysSet.btEnabled);
             bool enableRadios = airplaneOn;
+            if (!enableRadios && DaemonBridge::isQLaunchBuild()) {
+                if (m_sysSet.btGamepadPairing) {
+                    m_daemon.setBluetoothGamepadPairing(false);
+                    m_sysSet.btGamepadPairing = false;
+                }
+                if (m_sysSet.btAudioDiscovering) {
+                    m_daemon.setBluetoothAudioDiscovering(false);
+                    m_sysSet.btAudioDiscovering = false;
+                }
+            }
             const Result rcWifi = setsysSetWirelessLanEnableFlag(enableRadios);
             const Result rcBt   = setsysSetBluetoothEnableFlag(enableRadios);
             if (R_SUCCEEDED(rcWifi)) m_sysSet.wifiEnabled = enableRadios;
@@ -2613,6 +2767,18 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.enableSfx = !m_cfg.enableSfx;
             m_audio.setVolumes(m_cfg.enableSfx, m_cfg.sfxVolume, m_cfg.enableBgm, m_cfg.bgmVolume);
             m_audio.play(m_cfg.enableSfx ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            return;
+        case SetId::ConsoleFolderSounds:
+            m_cfg.consoleFolderSounds = !m_cfg.consoleFolderSounds;
+            if (!m_cfg.consoleFolderSounds) {
+                m_audio.stopConsoleSfx();
+                m_audio.setConsoleFolderBgm("");
+                m_consoleBgmActiveSlug.clear();
+                m_consoleHoverTimer = 0.f;
+            }
+            m_audio.play(m_cfg.consoleFolderSounds ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
             return;
@@ -3047,8 +3213,19 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
         ty += tabH;
     }
 
-    ren.drawText("L / R : Tabs   •   Y : Search   •   B : Close",
-                 {rail.x + 20.f, rail.bottom() - 30.f}, &m_fonts.micro, pal.textMuted);
+    // Native Switch button hint footer at bottom of Settings sidebar
+    {
+        float fx = rail.x + 14.f;
+        const float fy = rail.bottom() - 26.f;
+        fx += draw::drawButtonChip(ren, fx, fy, "L/R", pal, m_fonts) + 4.f;
+        ren.drawText("Tabs", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
+        fx += m_fonts.micro.measure("Tabs").x + 10.f;
+        fx += draw::drawButtonChip(ren, fx, fy, "Y", pal, m_fonts) + 4.f;
+        ren.drawText("Search", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
+        fx += m_fonts.micro.measure("Search").x + 10.f;
+        fx += draw::drawButtonChip(ren, fx, fy, "B", pal, m_fonts) + 4.f;
+        ren.drawText("Close", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
+    }
 
     // ── Right Content Pane ───────────────────────────────────────────────────
     const nxui::Rect pane{rail.right() + 18.f, frame.y + 16.f, frame.width - rail.width - 34.f, frame.height - 32.f};
@@ -3081,8 +3258,10 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
         ren.drawCircle(s_searchClearRect.center(), 11.f, pal.accentMint.withAlpha(0.24f));
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kClose, s_searchClearRect.center(), pal.accentMint, 14.f);
     } else {
-        ren.drawText("Y  Search all settings...",
-                     {m_settingsSearchRect.x + 38.f, m_settingsSearchRect.center().y - 8.f},
+        const float cw = draw::drawButtonChip(ren, m_settingsSearchRect.x + 34.f,
+                                              m_settingsSearchRect.center().y, "Y", pal, m_fonts);
+        ren.drawText("Search settings...",
+                     {m_settingsSearchRect.x + 40.f + cw, m_settingsSearchRect.center().y - 8.f},
                      &m_fonts.small, pal.textMuted);
     }
 
@@ -3090,13 +3269,12 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
 
     float listTopY = pane.y + 74.f;
 
-    // Context Summary Header Cards on Tabs 1, 5 (Segmented Storage!), and 6 (when not searching)
+    // Context Summary Header Cards on Tabs 1 (Live Colored Switch/Joy-Con Graphic!), 5 (Segmented Storage!), and 6
     if (!searching && m_settingsTab == 1) {
-        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 68.f};
+        const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 70.f};
         draw::drawSectionCard(ren, m_fonts.micro, m_theme, card, nullptr);
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGamepad,
-                                {card.x + 32.f, card.center().y}, pal.accentMint, 26.f);
-        ren.drawText(m_sysSet.controllerSummary, {card.x + 58.f, card.y + 12.f}, &m_fonts.heading, pal.textPrimary);
+        draw::drawControllerIcon(ren, card.x + 18.f, card.center().y, m_sys.status(), pal, 1.38f);
+        ren.drawText(m_sysSet.controllerSummary, {card.x + 68.f, card.y + 13.f}, &m_fonts.heading, pal.textPrimary);
         std::string battLine;
         if (m_sysSet.joyLeftBatt >= 0 || m_sysSet.joyRightBatt >= 0) {
             battLine = "Joy-Con (L): " + battBarsText(m_sysSet.joyLeftBatt, m_sysSet.joyLeftChg) +
@@ -3107,8 +3285,8 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
             battLine = "Console Battery: " + std::to_string(m_sys.status().batteryPercent) + "%" +
                        (m_sys.status().charging ? " (Charging)" : "");
         }
-        ren.drawText(battLine, {card.x + 58.f, card.y + 40.f}, &m_fonts.small, pal.textSecondary);
-        listTopY += 78.f;
+        ren.drawText(battLine, {card.x + 68.f, card.y + 41.f}, &m_fonts.small, pal.textSecondary);
+        listTopY += 80.f;
     } else if (!searching && m_settingsTab == 5) {
         // Upgraded Multi-Segment Wii U / Switch Storage Breakdown Card
         const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 152.f};
@@ -3990,9 +4168,9 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
         ren.drawText(tagBuf, {tr.x + 13.f, tr.y + 7.f}, &m_fonts.small, pal.textSecondary);
 
         const uint8_t gst = m_cfg.getGameStatus(ent.key);
-        if (gst > 0 && ent.kind != EntryKind::Folder) {
-            const float bw = m_fonts.micro.measure(Config::gameStatusLabel(gst)).x + 30.f;
-            draw::drawGameStatusBadge(ren, m_fonts.micro, tr.x - bw - 10.f, area.y + 30.f, gst, false);
+        if (gst >= 1 && gst <= 5 && ent.kind != EntryKind::Folder) {
+            const float bw = draw::measureGameStatusStatPill(gst, m_fonts);
+            draw::drawGameStatusStatPill(ren, tr.x - bw - 10.f, area.y + 25.f, 32.f, gst, m_fonts);
         }
     }
 
@@ -4085,9 +4263,9 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
                      {rr.x + 52.f, rr.y + 28.f}, &m_fonts.micro, pal.textMuted);
 
         if (opts[i].act == ManageAct::GameStatus) {
-            if (curStatus > 0) {
-                const float bw = m_fonts.micro.measure(Config::gameStatusLabel(curStatus)).x + 30.f;
-                draw::drawGameStatusBadge(ren, m_fonts.micro, rr.right() - bw - 16.f, rr.center().y - 11.f, curStatus, false);
+            if (curStatus >= 1 && curStatus <= 5) {
+                const float bw = draw::measureGameStatusStatPill(curStatus, m_fonts);
+                draw::drawGameStatusStatPill(ren, rr.right() - bw - 16.f, rr.center().y - 14.f, 28.f, curStatus, m_fonts);
             } else {
                 const std::string noneLbl = foc ? "<  None  >" : "None";
                 nxui::Vec2 nsz = m_fonts.small.measure(noneLbl);

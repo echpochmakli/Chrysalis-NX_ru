@@ -140,6 +140,10 @@ public:
         auto it = m_byKey.find(key);
         return (it != m_byKey.end()) ? it->second : nullptr;
     }
+    LibraryEntry* findMutableByKey(const std::string& key) {
+        auto it = m_byKey.find(key);
+        return (it != m_byKey.end()) ? it->second : nullptr;
+    }
     const LibraryEntry* findByTitleId(uint64_t tid) const;
     const std::vector<std::unique_ptr<LibraryEntry>>& allItems() const { return m_items; }
     std::vector<ArtTarget> allArtTargets() const;

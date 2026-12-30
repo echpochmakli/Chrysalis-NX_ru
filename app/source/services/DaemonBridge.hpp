@@ -12,6 +12,8 @@ inline constexpr uint32_t kChrysalisCmdRebootToHekate        = 47;
 inline constexpr uint32_t kChrysalisCmdLaunchHomebrewWithArgs = 48;
 inline constexpr uint32_t kChrysalisCmdLaunchShop            = 49;
 inline constexpr uint32_t kChrysalisCmdLaunchWebBrowser      = 50;
+inline constexpr uint32_t kChrysalisCmdStartGamepadPairing   = 51;
+inline constexpr uint32_t kChrysalisCmdStopGamepadPairing    = 52;
 
 struct LaunchHomebrewWithArgsPayload {
     char path[0x300];
@@ -71,6 +73,7 @@ public:
     // Hardware & Power (AutoRCM-safe reboot + Reboot to Hekate + daemon-owned lbl & btm:sys)
     bool setBrightness(float b);
     bool setBluetoothAudioDiscovering(bool enable);
+    bool setBluetoothGamepadPairing(bool enable);
     bool setManualDateTime(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t minute);
     bool setPosixNetworkTime(uint64_t posixUtc);
     // Thread-safe static helper for SystemInfo::syncClockFromHttps() under QLaunch (M-02).

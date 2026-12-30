@@ -657,25 +657,62 @@ struct SystemMeta {
 };
 
 SystemMeta metaForTicoSystem(const std::string& sys) {
-    if (sys == "nds")     return {"Nintendo DS",  0xFF6B8BFFu, 0xE2456EFFu, 0xE338u}; // Coral pink
-    if (sys == "3ds")     return {"Nintendo 3DS", 0xFF7B54FFu, 0xE55039FFu, 0xEA28u}; // Sunset coral-red
-    if (sys == "gba")     return {"Game Boy Adv", 0x7A68F8FFu, 0x5846DCFFu, 0xE338u}; // Indigo
-    if (sys == "gbc" || sys == "gb")
-                          return {"Game Boy",     0xFFD04DFFu, 0xEE9F1CFFu, 0xE338u}; // Butter gold
-    if (sys == "psp")     return {"PSP",          0x4BA6F8FFu, 0x2A7CE2FFu, 0xEA28u}; // Sky blue
+    if (sys == "nds")        return {"Nintendo DS",      0xFF6B8BFFu, 0xE2456EFFu, 0xE338u};
+    if (sys == "3ds" || sys == "n3ds")
+                             return {"Nintendo 3DS",     0xFF6C62FFu, 0xE03C46FFu, 0xEA28u};
+    if (sys == "gba")        return {"Game Boy Adv",     0x7A68F8FFu, 0x5846DCFFu, 0xE338u};
+    if (sys == "gbc")        return {"Game Boy Color",   0xFFB940FFu, 0xDF8818FFu, 0xE338u};
+    if (sys == "gb")         return {"Game Boy",         0x727E94FFu, 0x4E5A70FFu, 0xE338u};
+    if (sys == "virtualboy" || sys == "vb")
+                             return {"Virtual Boy",      0xE83846FFu, 0xB81E2AFFu, 0xE338u};
+    if (sys == "psp")        return {"PSP",              0x4BA6F8FFu, 0x2A7CE2FFu, 0xEA28u};
     if (sys == "psx" || sys == "ps1")
-                          return {"PlayStation",  0x667892FFu, 0x45566EFFu, 0xEA28u}; // Steel blue
-    if (sys == "ps2")     return {"PlayStation 2",0x3D6CF8FFu, 0x2246C4FFu, 0xEA28u}; // Cobalt
-    if (sys == "n64")     return {"Nintendo 64",  0x36D98BFFu, 0x1BAE68FFu, 0xEA28u}; // Emerald
-    if (sys == "snes")    return {"SNES",         0x9B72F8FFu, 0x744CD8FFu, 0xEA28u}; // Lavender
-    if (sys == "nes")     return {"NES",          0xF05E68FFu, 0xC93844FFu, 0xE338u}; // Retro red
+                             return {"PlayStation",      0x667892FFu, 0x45566EFFu, 0xEA28u};
+    if (sys == "ps2")        return {"PlayStation 2",    0x3D6CF8FFu, 0x2246C4FFu, 0xEA28u};
+    if (sys == "n64")        return {"Nintendo 64",      0x36D98BFFu, 0x1BAE68FFu, 0xEA28u};
+    if (sys == "snes" || sys == "sfc")
+                             return {"SNES",             0x9B72F8FFu, 0x744CD8FFu, 0xEA28u};
+    if (sys == "nes" || sys == "fc")
+                             return {"NES",              0xF05E68FFu, 0xC93844FFu, 0xE338u};
     if (sys == "gc" || sys == "gamecube")
-                          return {"GameCube",     0x7E5CEEFFu, 0x5B39CCFFu, 0xEA28u}; // Cube purple
-    if (sys == "wii")     return {"Wii",          0x58C6F8FFu, 0x329ED8FFu, 0xEA28u}; // Wii cyan
+                             return {"GameCube",         0x7E5CEEFFu, 0x5B39CCFFu, 0xEA28u};
+    if (sys == "wii")        return {"Wii",              0x58C6F8FFu, 0x329ED8FFu, 0xEA28u};
     if (sys == "dc" || sys == "dreamcast")
-                          return {"Dreamcast",    0xFF9F48FFu, 0xEE7220FFu, 0xEA28u}; // Dreamcast orange
-    if (sys == "md" || sys == "genesis")
-                          return {"Genesis / MD", 0x4A5B78FFu, 0x2E3C52FFu, 0xEA28u}; // Slate
+                             return {"Dreamcast",        0xFF9F48FFu, 0xEE7220FFu, 0xEA28u};
+    if (sys == "saturn")     return {"Sega Saturn",      0x487AE0FFu, 0x2856B4FFu, 0xEA28u};
+    if (sys == "genesis")    return {"Sega Genesis",     0x4A72C8FFu, 0x2A4E9EFFu, 0xEA28u};
+    if (sys == "md" || sys == "megadrive")
+                             return {"Mega Drive",       0x4A72C8FFu, 0x2A4E9EFFu, 0xEA28u};
+    if (sys == "mastersystem" || sys == "sms")
+                             return {"Master System",    0x4870C2FFu, 0x2A4C96FFu, 0xEA28u};
+    if (sys == "segacd" || sys == "megacd")
+                             return {"Sega CD",          0x5274A4FFu, 0x32507CFFu, 0xEA28u};
+    if (sys == "sega32x" || sys == "32x")
+                             return {"Sega 32X",         0x567AB8FFu, 0x36548CFFu, 0xEA28u};
+    if (sys == "gamegear" || sys == "gg")
+                             return {"Game Gear",        0x3C86E4FFu, 0x2060B8FFu, 0xE338u};
+    if (sys == "sg-1000" || sys == "sg1000")
+                             return {"SG-1000",          0x4C7CC0FFu, 0x2E5A98FFu, 0xEA28u};
+    if (sys == "naomi")      return {"Sega NAOMI",       0xF27638FFu, 0xCE5218FFu, 0xEA28u};
+    if (sys == "atomiswave") return {"Atomiswave",       0x36B086FFu, 0x1E8260FFu, 0xEA28u};
+    if (sys == "fbneo" || sys == "fba")
+                             return {"FinalBurn Neo",    0xF29434FFu, 0xCC6E14FFu, 0xEA28u};
+    if (sys == "arcade" || sys == "mame")
+                             return {"Arcade",           0xF0A032FFu, 0xCC7A14FFu, 0xEA28u};
+    if (sys == "atari2600" || sys == "2600")
+                             return {"Atari 2600",       0xE64C42FFu, 0xB82C24FFu, 0xEA28u};
+    if (sys == "wonderswan" || sys == "ws")
+                             return {"WonderSwan",       0xE8587AFFu, 0xBE3454FFu, 0xE338u};
+    if (sys == "wonderswancolor" || sys == "wsc")
+                             return {"WonderSwan Color", 0xE8587AFFu, 0xBE3454FFu, 0xE338u};
+    if (sys == "msx" || sys == "msx2")
+                             return {"MSX",              0x5888D8FFu, 0x3662AEFFu, 0xEA28u};
+    if (sys == "colecovision" || sys == "coleco")
+                             return {"ColecoVision",     0xE25448FFu, 0xB43026FFu, 0xEA28u};
+    if (sys == "pcengine" || sys == "pce" || sys == "tg16")
+                             return {"PC Engine",        0xE85446FFu, 0xBC3226FFu, 0xEA28u};
+    if (sys == "neogeo" || sys == "ng")
+                             return {"Neo Geo",          0xE6B236FFu, 0xBC8A18FFu, 0xEA28u};
     return {nullptr, 0x2CE0A6FFu, 0x16B882FFu, 0xE338u};
 }
 

@@ -28,6 +28,8 @@ enum class MenuMessage : uint32_t {
     OperationModeChanged  = 13,
     // PlayGuard / stock pctl play-timer lockout. payload: 0=info, 1=force Lock.
     ParentalLock          = 14,
+    // Daemon btm:sys gamepad pairing update. payload: 0=stopped/timeout, 1=paired, 2=failed (app_id=rc).
+    GamepadPairingStatus  = 15,
 };
 
 enum class SystemMessage : uint32_t {

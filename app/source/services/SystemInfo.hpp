@@ -43,12 +43,22 @@ struct PlayStatSummary {
     uint64_t lastPlayedTimestamp = 0;
 };
 
+enum class ControllerKind : uint8_t {
+    Handheld = 0,
+    DualJoyCon = 1,
+    ProController = 2,
+    SingleJoyCon = 3,
+};
+
 struct SystemStatusSnapshot {
     int batteryPercent = 100;
     bool charging = false;
     bool wifiConnected = false;
     int wifiStrength = 0; // 0..3
     bool isDocked = false;
+    ControllerKind controllerKind = ControllerKind::Handheld;
+    uint32_t ctrlColorLeft  = 0x0AB9E6FFu; // Real Joy-Con / Pro body color (0xRRGGBBAA)
+    uint32_t ctrlColorRight = 0xFF3C28FFu; // Real Joy-Con R body color (0xRRGGBBAA)
     int localHour = 12;
     int localMinute = 0;
     int localYear = 2026;

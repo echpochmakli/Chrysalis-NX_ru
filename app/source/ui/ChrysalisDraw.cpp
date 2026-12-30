@@ -9,6 +9,13 @@
 namespace chrysalis::draw {
 
 namespace {
+const nxui::Texture* s_badgeAtlases[3]  = {nullptr, nullptr, nullptr}; // 0=Emblem, 1=Full-Color HD, 2=Minimal White HD
+int                  s_badgeStyle       = 0;  // 0=Compact Emblems (default), 1=Full-Color Logos, 2=Minimal White, 3=Classic Text
+int                  s_folderBadgeStyle = -1; // -1=inherit/peek, 0=Compact, 1=Full-Color HD, 2=Minimal White HD
+int                  s_dockIconStyle    = 0;  // 0=Sculpted Glossy (New), 1=Classic Minimal (Old)
+const nxui::Texture* s_uiAtlas          = nullptr;
+nxui::Font*          s_swGlyphFont      = nullptr;
+
 struct CachedGlyph {
     std::string utf8Str;
     nxui::Vec2 sz{};
@@ -127,9 +134,16 @@ std::string toUpperAscii(const std::string& in) {
 }
 
 struct PlatformBadgeStyle {
-    std::string label;
-    nxui::Color color;
+    std::string    label;
+    nxui::Color    color;
+    PlatformLogoId logoId = PlatformLogoId::None;
 };
+
+PlatformBadgeStyle makeBadge(const char* lbl, PlatformLogoId id) {
+    const uint8_t idx = static_cast<uint8_t>(id);
+    const uint32_t col = (idx < 36u) ? kPlatformBadgeColors[idx] : 0x8C5AE8FFu;
+    return {lbl, nxui::Color(col), id};
+}
 
 PlatformBadgeStyle resolvePlatformBadge(const std::string& platformTag,
                                         bool isHomebrew, bool isRetro) {
@@ -142,63 +156,200 @@ PlatformBadgeStyle resolvePlatformBadge(const std::string& platformTag,
     }
 
     if (isHomebrew || up == "HB" || up == "HOMEBREW" || up == "NRO") {
-        return {"HB", nxui::Color(0x1EC98EFFu)};
+        return makeBadge("HB", PlatformLogoId::Homebrew);
     }
     if (up == "3DS" || up == "NINTENDO3DS" || up == "N3DS" || up == "CITRA") {
-        return {"3DS", nxui::Color(0x16B8B0FFu)};
+        return makeBadge("3DS", PlatformLogoId::N3ds);
     }
     if (up == "DS" || up == "NDS" || up == "NINTENDODS" || up == "DSI") {
-        return {"DS", nxui::Color(0xF26B5BFFu)};
+        return makeBadge("DS", PlatformLogoId::Nds);
     }
-    if (up == "GC" || up == "GCN" || up == "GAMECUBE" || up == "NGC") {
-        return {"GC", nxui::Color(0x5B5CE6FFu)};
+    if (up == "GC" || up == "GCN" || up == "GAMECUBE" || up == "NGC" || up == "NINTENDOGAMECUBE") {
+        return makeBadge("GC", PlatformLogoId::GameCube);
     }
-    if (up == "WII" || up == "WIIU") {
-        return {up == "WIIU" ? "WIIU" : "WII", nxui::Color(0x5B5CE6FFu)};
+    if (up == "WIIU") {
+        return {"WIIU", nxui::Color(0x269AD8FFu), PlatformLogoId::None};
     }
-    if (up == "GBA" || up == "GAMEBOYADVANCE") {
-        return {"GBA", nxui::Color(0xE69620FFu)};
+    if (up == "WII" || up == "NINTENDOWII") {
+        return makeBadge("WII", PlatformLogoId::Wii);
+    }
+    if (up == "GBA" || up == "GAMEBOYADVANCE" || up == "GAMEBOYADV") {
+        return makeBadge("GBA", PlatformLogoId::Gba);
     }
     if (up == "GBC" || up == "GAMEBOYCOLOR") {
-        return {"GBC", nxui::Color(0xE69620FFu)};
+        return makeBadge("GBC", PlatformLogoId::GameBoyColor);
     }
     if (up == "GB" || up == "GAMEBOY") {
-        return {"GB", nxui::Color(0xE69620FFu)};
+        return makeBadge("GB", PlatformLogoId::GameBoy);
     }
-    if (up == "SNES" || up == "SFC" || up == "SUPERNINTENDO" || up == "SUPERNES") {
-        return {"SNES", nxui::Color(0x8C5AE8FFu)};
+    if (up == "VB" || up == "VIRTUALBOY") {
+        return makeBadge("VB", PlatformLogoId::VirtualBoy);
+    }
+    if (up == "SNES" || up == "SFC" || up == "SUPERNINTENDO" || up == "SUPERNES" || up == "SUPERFAMICOM") {
+        return makeBadge("SNES", PlatformLogoId::Snes);
     }
     if (up == "N64" || up == "NINTENDO64") {
-        return {"N64", nxui::Color(0x8C5AE8FFu)};
+        return makeBadge("N64", PlatformLogoId::N64);
     }
     if (up == "NES" || up == "FC" || up == "FAMICOM" || up == "NINTENDOENTERTAINMENTSYSTEM") {
-        return {"NES", nxui::Color(0x8C5AE8FFu)};
+        return makeBadge("NES", PlatformLogoId::Nes);
     }
     if (up == "PS2" || up == "PLAYSTATION2") {
-        return {"PS2", nxui::Color(0x4C6CA8FFu)};
+        return makeBadge("PS2", PlatformLogoId::Ps2);
     }
     if (up == "PSP" || up == "PLAYSTATIONPORTABLE") {
-        return {"PSP", nxui::Color(0x4C6CA8FFu)};
+        return makeBadge("PSP", PlatformLogoId::Psp);
     }
     if (up == "PS1" || up == "PSX" || up == "PLAYSTATION") {
-        return {"PS1", nxui::Color(0x4C6CA8FFu)};
+        return makeBadge("PS1", PlatformLogoId::Psx);
     }
-    if (up == "DC" || up == "DREAMCAST") {
-        return {"DC", nxui::Color(0x358AE6FFu)};
+    if (up == "DC" || up == "DREAMCAST" || up == "SEGADREAMCAST") {
+        return makeBadge("DC", PlatformLogoId::Dreamcast);
     }
-    if (up == "GEN" || up == "GENESIS" || up == "MD" || up == "MEGADRIVE" || up == "SEGA") {
-        return {"MD", nxui::Color(0x358AE6FFu)};
+    if (up == "SATURN" || up == "SAT" || up == "SEGASATURN") {
+        return makeBadge("SAT", PlatformLogoId::Saturn);
+    }
+    if (up == "MASTERSYSTEM" || up == "SMS" || up == "SEGAMASTERSYSTEM") {
+        return makeBadge("SMS", PlatformLogoId::MasterSystem);
+    }
+    if (up == "GEN" || up == "GENESIS" || up == "SEGAGENESIS") {
+        return makeBadge("GEN", PlatformLogoId::Genesis);
+    }
+    if (up == "MD" || up == "MEGADRIVE" || up == "SEGAMEGADRIVE" || up == "GENESISMD" || up == "SEGA") {
+        return makeBadge("MD", PlatformLogoId::MegaDrive);
+    }
+    if (up == "SEGACD" || up == "SCD" || up == "MEGACD") {
+        return makeBadge("SCD", PlatformLogoId::SegaCd);
+    }
+    if (up == "SEGA32X" || up == "32X") {
+        return makeBadge("32X", PlatformLogoId::Sega32x);
+    }
+    if (up == "GAMEGEAR" || up == "GG" || up == "SEGAGAMEGEAR") {
+        return makeBadge("GG", PlatformLogoId::GameGear);
+    }
+    if (up == "SG1000" || up == "SEGASG1000") {
+        return makeBadge("SG1K", PlatformLogoId::Sg1000);
+    }
+    if (up == "NAOMI" || up == "SEGANAOMI") {
+        return makeBadge("NAOM", PlatformLogoId::Naomi);
+    }
+    if (up == "ATOMISWAVE" || up == "AW") {
+        return makeBadge("ATOM", PlatformLogoId::Atomiswave);
+    }
+    if (up == "FBNEO" || up == "FBN" || up == "FBA" || up == "FINALBURNNEO") {
+        return makeBadge("FBN", PlatformLogoId::FbNeo);
+    }
+    if (up == "ARCADE" || up == "MAME") {
+        return makeBadge("ARC", PlatformLogoId::Arcade);
+    }
+    if (up == "ATARI2600" || up == "2600" || up == "ATARI") {
+        return makeBadge("2600", PlatformLogoId::Atari2600);
+    }
+    if (up == "WONDERSWANCOLOR" || up == "WSC") {
+        return makeBadge("WSC", PlatformLogoId::WonderSwanColor);
+    }
+    if (up == "WONDERSWAN" || up == "WS") {
+        return makeBadge("WS", PlatformLogoId::WonderSwan);
+    }
+    if (up == "MSX" || up == "MSX2") {
+        return makeBadge("MSX", PlatformLogoId::Msx);
+    }
+    if (up == "COLECOVISION" || up == "COLECO") {
+        return makeBadge("COL", PlatformLogoId::ColecoVision);
+    }
+    if (up == "PCENGINE" || up == "PCE" || up == "TG16" || up == "TURBOGRAFX16" || up == "TURBOGRAFX") {
+        return makeBadge("PCE", PlatformLogoId::PcEngine);
+    }
+    if (up == "NEOGEO" || up == "NG" || up == "SNKNEOGEO") {
+        return makeBadge("NG", PlatformLogoId::NeoGeo);
     }
     if (up == "NS" || up == "SWITCH" || up == "NINTENDOSWITCH" || up == "NX" ||
         (!isRetro && up.empty())) {
-        return {"NS", nxui::Color(0xE63B4CFFu)};
+        return makeBadge("NS", PlatformLogoId::Switch);
     }
     if (isRetro) {
         std::string tag = up.empty() ? "RET" : up.substr(0, std::min<size_t>(up.size(), 4));
-        return {tag, nxui::Color(0x8C5AE8FFu)};
+        return {tag, nxui::Color(0x8C5AE8FFu), PlatformLogoId::None};
     }
     std::string tag = up.substr(0, std::min<size_t>(up.size(), 4));
-    return {tag.empty() ? "NS" : tag, nxui::Color(0xE63B4CFFu)};
+    return {tag.empty() ? "NS" : tag, nxui::Color(0xE6303EFFu), PlatformLogoId::None};
+}
+
+const PlatformBadgeSprite* spriteForAtlas(PlatformLogoId id, int atlasIdx, const nxui::Texture*& outAtlas) {
+    outAtlas = nullptr;
+    const uint8_t idx = static_cast<uint8_t>(id);
+    if (idx >= 36u || atlasIdx < 0 || atlasIdx > 2) return nullptr;
+    const nxui::Texture* tex = s_badgeAtlases[atlasIdx];
+    if (!tex || !tex->valid()) return nullptr;
+    outAtlas = tex;
+    switch (atlasIdx) {
+        case 0:  return &kBadgeRectsEmblem[idx];
+        case 1:  return &kBadgeRectsColor[idx];
+        case 2:  return &kBadgeRectsWhite[idx];
+        default: return nullptr;
+    }
+}
+
+const PlatformBadgeSprite* activePlatformSprite(PlatformLogoId id, const nxui::Texture*& outAtlas) {
+    return spriteForAtlas(id, s_badgeStyle, outAtlas);
+}
+
+// Hero bar & Top-Middle Folder Headers: ALWAYS clean standalone HD Logo ONLY (zero compact-icon+text!).
+// Default Style 0 (Compact Emblems): White HD Switch logo (cleanest on Nintendo Red) + Full-Color HD for all other consoles!
+const PlatformBadgeSprite* activeHeaderLogoSprite(PlatformLogoId id, const nxui::Texture*& outAtlas) {
+    outAtlas = nullptr;
+    if (s_badgeStyle == 3) return nullptr; // Classic Text mode
+    int targetAtlas = 1; // Full-Color HD
+    if (s_badgeStyle == 2) {
+        targetAtlas = 2; // Minimal White HD
+    } else if (s_badgeStyle == 0) {
+        targetAtlas = (id == PlatformLogoId::Switch) ? 2 : 1;
+    }
+    if (const PlatformBadgeSprite* sp = spriteForAtlas(id, targetAtlas, outAtlas)) {
+        return sp;
+    }
+    return spriteForAtlas(id, s_badgeStyle, outAtlas);
+}
+
+const PlatformBadgeSprite* activeFolderCoverSprite(PlatformLogoId id, const nxui::Texture*& outAtlas) {
+    if (s_folderBadgeStyle >= 0 && s_folderBadgeStyle <= 2) {
+        if (const PlatformBadgeSprite* sp = spriteForAtlas(id, s_folderBadgeStyle, outAtlas)) {
+            return sp;
+        }
+    }
+    return activePlatformSprite(id, outAtlas);
+}
+
+PlatformLogoId resolveFolderLogoId(const std::string& folderId) {
+    if (folderId == "switch") return PlatformLogoId::Switch;
+    if (folderId == "hb")     return PlatformLogoId::Homebrew;
+    if (folderId.rfind("tico:", 0) == 0) {
+        return resolvePlatformBadge(folderId.substr(5), false, true).logoId;
+    }
+    return PlatformLogoId::None;
+}
+
+// Verified PlSharedFontType_NintendoExt PUA codepoints (matching Horizon OS / Sphaira)
+int resolveSwitchButtonGlyphs(std::string_view label, uint32_t outCp[2]) {
+    if (label == "A")     { outCp[0] = 0xE0E0u; return 1; }
+    if (label == "B")     { outCp[0] = 0xE0E1u; return 1; }
+    if (label == "X")     { outCp[0] = 0xE0E2u; return 1; }
+    if (label == "Y")     { outCp[0] = 0xE0E3u; return 1; }
+    if (label == "L")     { outCp[0] = 0xE0E4u; return 1; }
+    if (label == "R")     { outCp[0] = 0xE0E5u; return 1; }
+    if (label == "ZL")    { outCp[0] = 0xE0E6u; return 1; }
+    if (label == "ZR")    { outCp[0] = 0xE0E7u; return 1; }
+    if (label == "SL")    { outCp[0] = 0xE0E8u; return 1; }
+    if (label == "SR")    { outCp[0] = 0xE0E9u; return 1; }
+    if (label == "D-Pad") { outCp[0] = 0xE0EAu; return 1; }
+    if (label == "+")     { outCp[0] = 0xE0EFu; return 1; }
+    if (label == "-")     { outCp[0] = 0xE0F0u; return 1; }
+    if (label == "LS")    { outCp[0] = 0xE101u; return 1; }
+    if (label == "RS")    { outCp[0] = 0xE102u; return 1; }
+    if (label == "L3")    { outCp[0] = 0xE104u; return 1; }
+    if (label == "R3")    { outCp[0] = 0xE105u; return 1; }
+    if (label == "L/R")   { outCp[0] = 0xE0E4u; outCp[1] = 0xE0E5u; return 2; }
+    return 0;
 }
 
 struct StatusBadgeMetrics {
@@ -277,9 +428,11 @@ void drawGlyphCentered(nxui::Renderer& ren, nxui::Font& font, uint32_t cp,
                        nxui::Vec2 center, const nxui::Color& color, float pxSize) {
     if (!font.valid() || cp == 0 || pxSize < 4.f) return;
     auto& gc = glyphCache();
-    const uint64_t key = (static_cast<uint64_t>(font.revision() & 0xFFFFu) << 48)
-                       | (static_cast<uint64_t>(static_cast<uint32_t>(font.ptSize()) & 0xFFFFu) << 32)
-                       | static_cast<uint64_t>(cp);
+    const uint64_t fontPtrHash = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&font)) * 11400714819323198485ULL;
+    const uint64_t key = (fontPtrHash & 0xFFFF000000000000ULL)
+                       ^ (static_cast<uint64_t>(font.revision() & 0xFFFFu) << 36)
+                       ^ (static_cast<uint64_t>(static_cast<uint32_t>(font.ptSize()) & 0xFFFu) << 24)
+                       ^ static_cast<uint64_t>(cp & 0xFFFFFFu);
     auto it = gc.find(key);
     if (it == gc.end()) {
         if (gc.size() > 256) gc.clear();
@@ -458,11 +611,345 @@ void drawSurface(nxui::Renderer& ren, const nxui::Rect& r, float radius,
 
 void drawMintGlowRing(nxui::Renderer& ren, const nxui::Rect& r, float radius,
                       float pulseTime, const ChrysalisPalette& pal) {
-    const float breath = 0.85f + 0.15f * std::sin(pulseTime * 3.8f);
-    // Multi-layer soft Chrysalis mint bloom
-    ren.drawRoundedRectOutline(r.expanded(7.f), pal.accentMint.withAlpha(0.14f * breath), radius + 7.f, 5.f);
-    ren.drawRoundedRectOutline(r.expanded(4.f), pal.accentMint.withAlpha(0.32f * breath), radius + 4.f, 4.f);
-    ren.drawRoundedRectOutline(r.expanded(1.5f), pal.accentMint, radius + 1.5f, 4.5f);
+    const float breath = 0.82f + 0.18f * std::sin(pulseTime * 3.8f);
+    // Soft grounded floor reflection/ambient shadow cast beneath lifted tile
+    const float floorPad = std::max(8.f, r.width * 0.08f);
+    ren.drawRoundedRect({r.x + floorPad, r.bottom() - 2.f, r.width - floorPad * 2.f, 11.f},
+                        nxui::Color(0.f, 0.f, 0.f, pal.isDark ? 0.34f : 0.16f), 5.5f);
+    ren.drawRoundedRect({r.x + floorPad * 1.4f, r.bottom() + 1.f, r.width - floorPad * 2.8f, 7.f},
+                        pal.accentMint.withAlpha(0.20f * breath), 3.5f);
+
+    // Multi-layer breathing Horizon / Cocoon luminous focus halo + crisp inner specular rim
+    ren.drawRoundedRectOutline(r.expanded(7.5f), pal.accentMint.withAlpha(0.14f * breath), radius + 7.5f, 5.f);
+    ren.drawRoundedRectOutline(r.expanded(4.2f), pal.accentMint.withAlpha(0.34f * breath), radius + 4.2f, 4.f);
+    ren.drawRoundedRectOutline(r.expanded(1.5f), pal.accentMint, radius + 1.5f, 4.2f);
+    ren.drawRoundedRectOutline(r.expanded(0.4f), nxui::Color(1.f, 1.f, 1.f, 0.32f * breath), radius + 0.4f, 1.2f);
+}
+
+void drawTileGlossGleam(nxui::Renderer& ren, const nxui::Rect& tileRect, float progress01) {
+    const float t = std::clamp(progress01, 0.f, 1.f);
+    if (t <= 0.01f || t >= 0.99f) return;
+    const float pad = std::max(4.f, tileRect.width * 0.045f);
+    const nxui::Rect inner = tileRect.shrunk(pad);
+    if (inner.width < 12.f || inner.height < 12.f) return;
+
+    const float env = std::sin(t * 3.14159265f);
+    const float bandW = std::max(26.f, inner.width * 0.32f);
+    const float skew  = inner.height * 0.42f;
+    const float sweepX = inner.x - bandW - skew + t * (inner.width + bandW * 2.f + skew * 1.4f);
+
+    const nxui::Vec2 p0{sweepX + skew, inner.y};
+    const nxui::Vec2 p1{sweepX + skew + bandW, inner.y};
+    const nxui::Vec2 p2{sweepX + bandW, inner.bottom()};
+    const nxui::Vec2 p3{sweepX, inner.bottom()};
+
+    ren.pushClipRect(inner);
+    const nxui::Color col(1.f, 1.f, 1.f, 0.24f * env);
+    ren.drawTriangle(p0, p1, p2, col);
+    ren.drawTriangle(p0, p2, p3, col);
+    ren.popClipRect();
+}
+
+void drawFloatingTileCallout(nxui::Renderer& ren, const nxui::Rect& tileRect,
+                             float clampMinX, float clampMaxX, bool flipBelow,
+                             const std::string& title, bool isPlaying,
+                             const ChrysalisPalette& pal, ChrysalisFonts& fonts) {
+    if (title.empty()) return;
+    const float maxOuterW = std::max(120.f, std::min(340.f, clampMaxX - clampMinX));
+    const std::string suffix = isPlaying ? "  •  Resume" : "";
+    const float sufW = isPlaying ? fonts.micro.measure(suffix).x : 0.f;
+    const std::string fitTitle = ellipsize(title, fonts.small, std::max(72.f, maxOuterW - 28.f - sufW));
+    const nxui::Vec2 tsz = fonts.small.measure(fitTitle);
+
+    const float pillW = std::min(maxOuterW, tsz.x + sufW + 26.f);
+    const float pillH = 30.f;
+    const float caretH = 6.f;
+    const float pillX = std::clamp(tileRect.center().x - pillW * 0.5f,
+                                   clampMinX, std::max(clampMinX, clampMaxX - pillW));
+    const float pillY = flipBelow ? (tileRect.bottom() + caretH + 6.f)
+                                  : (tileRect.y - pillH - caretH - 6.f);
+    const nxui::Rect pill{pillX, pillY, pillW, pillH};
+
+    const nxui::Color bg  = pal.isDark ? nxui::Color(0x131722F0u) : nxui::Color(0xFFFFFFF4u);
+    const nxui::Color rim = pal.accentMint.withAlpha(pal.isDark ? 0.80f : 0.72f);
+
+    drawShadow(ren, pill, pillH * 0.5f, pal.isDark ? 0.34f : 0.18f);
+    ren.drawRoundedRect(pill, bg, pillH * 0.5f);
+    ren.drawRoundedRectOutline(pill, rim, pillH * 0.5f, 1.3f);
+
+    // Crisp matching triangle caret pointing right at focused tile center
+    const float cx = std::clamp(tileRect.center().x, pill.x + 16.f, pill.right() - 16.f);
+    if (flipBelow) {
+        ren.drawTriangle({cx, pill.y - caretH}, {cx - 6.5f, pill.y + 0.5f}, {cx + 6.5f, pill.y + 0.5f}, rim);
+        ren.drawTriangle({cx, pill.y - caretH + 1.6f}, {cx - 5.2f, pill.y + 1.f}, {cx + 5.2f, pill.y + 1.f}, bg);
+    } else {
+        ren.drawTriangle({cx, pill.bottom() + caretH}, {cx - 6.5f, pill.bottom() - 0.5f}, {cx + 6.5f, pill.bottom() - 0.5f}, rim);
+        ren.drawTriangle({cx, pill.bottom() + caretH - 1.6f}, {cx - 5.2f, pill.bottom() - 1.f}, {cx + 5.2f, pill.bottom() - 1.f}, bg);
+    }
+
+    const float contentX = pill.center().x - (tsz.x + sufW) * 0.5f;
+    ren.drawText(fitTitle, {contentX, pill.center().y - tsz.y * 0.5f - 0.5f}, &fonts.small, pal.textPrimary);
+    if (isPlaying) {
+        const nxui::Vec2 ssz = fonts.micro.measure(suffix);
+        ren.drawText(suffix, {contentX + tsz.x, pill.center().y - ssz.y * 0.5f - 0.5f}, &fonts.micro, pal.accentMint);
+    }
+}
+
+void drawBrandedFolderPill(nxui::Renderer& ren, const std::string& folderId,
+                           const std::string& title, int itemCount,
+                           const ChrysalisPalette& pal, ChrysalisFonts& fonts,
+                           int glassTarget, float centerX, float topY) {
+    // Resolve console logo & signature accent color for console/Switch/Homebrew folders
+    std::string pTag;
+    bool isHb = false;
+    bool isRetro = false;
+    uint32_t fallbackGlyph = icon::kFolder;
+    nxui::Color accent = pal.accentMint;
+
+    if (folderId == "switch") {
+        pTag = "NS";
+        fallbackGlyph = icon::kGamepad;
+    } else if (folderId == "hb") {
+        pTag = "HB";
+        isHb = true;
+        fallbackGlyph = icon::kCode;
+    } else if (folderId.rfind("tico:", 0) == 0) {
+        pTag = folderId.substr(5);
+        isRetro = true;
+        fallbackGlyph = icon::kRetro;
+    } else if (folderId == "fav") {
+        fallbackGlyph = icon::kFavorite;
+        accent = nxui::Color(0xFF5A7EFFu);
+    } else if (folderId == "hidden") {
+        fallbackGlyph = icon::kHide;
+        accent = pal.textSecondary;
+    }
+
+    const nxui::Texture* logoAtlas = nullptr;
+    const PlatformBadgeSprite* sp = nullptr;
+    if (!pTag.empty()) {
+        const PlatformBadgeStyle st = resolvePlatformBadge(pTag, isHb, isRetro);
+        accent = st.color;
+        sp = activeHeaderLogoSprite(st.logoId, logoAtlas);
+    }
+
+    const std::string cntStr = std::to_string(std::max(0, itemCount));
+    const nxui::Vec2 cntSz = fonts.micro.measure(cntStr);
+    const float cntW = std::max(26.f, cntSz.x + 14.f);
+
+    // ALWAYS standalone crisp HD console logo ONLY (no redundant text title next to logo!)
+    // Style 0 (Compact default): White Switch HD + Full-Color HD for all other consoles!
+    // Style 1: Full-Color HD | Style 2: Minimal White HD | Style 3 / non-console folders: text header.
+    const bool hasLogoTex = (sp && sp->w > 0 && sp->h > 0 && logoAtlas && logoAtlas->valid());
+    if (hasLogoTex) {
+        const float aspect = static_cast<float>(sp->w) / static_cast<float>(sp->h);
+        const float maxH = (aspect < 1.55f) ? 28.f : 24.f;
+        const float maxW = (aspect < 1.55f) ? 34.f : 154.f;
+        const float logoW = std::min(maxW, maxH * aspect);
+        const float logoH = logoW / aspect;
+        const bool boxedOnLight = !pal.isDark;
+        const float innerPadX = boxedOnLight ? 10.f : 0.f;
+        const float logoSlotW = logoW + innerPadX * 2.f;
+
+        const float chipEst = 28.f;
+        const float pillW = std::min(340.f, 12.f + chipEst + 12.f + logoSlotW + 12.f + cntW + 12.f);
+        const nxui::Rect pill{centerX - pillW * 0.5f, topY, pillW, 46.f};
+        drawSurface(ren, pill, 23.f, pal, glassTarget);
+        ren.drawRoundedRectOutline(pill, accent.withAlpha(0.76f), 23.f, 1.5f);
+
+        float cx = pill.x + 12.f;
+        const float cy = pill.center().y;
+        cx += drawButtonChip(ren, cx, cy, "B", pal, fonts) + 12.f;
+
+        const float slotRight = pill.right() - cntW - 22.f;
+        const float slotMidX  = (cx + slotRight) * 0.5f;
+        const nxui::Rect dst{
+            std::round(slotMidX - logoW * 0.5f),
+            std::round(cy - logoH * 0.5f),
+            logoW, logoH
+        };
+        if (boxedOnLight) {
+            const nxui::Rect plate{
+                dst.x - innerPadX,
+                pill.y + 6.f,
+                logoW + innerPadX * 2.f,
+                pill.height - 12.f
+            };
+            const nxui::Color plateBg = (sp->bgMode == 0) ? nxui::Color(0x131722E6u) : accent;
+            ren.drawRoundedRect(plate, plateBg, plate.height * 0.5f);
+            ren.drawRoundedRectOutline(plate, nxui::Color(1.f, 1.f, 1.f, 0.28f), plate.height * 0.5f, 1.f);
+        }
+        const nxui::Rect src{
+            static_cast<float>(sp->x), static_cast<float>(sp->y),
+            static_cast<float>(sp->w), static_cast<float>(sp->h)
+        };
+        ren.drawTextureSub(logoAtlas, src, dst, nxui::Color::white());
+
+        const nxui::Rect cntPill{pill.right() - cntW - 10.f, cy - 11.f, cntW, 22.f};
+        ren.drawRoundedRect(cntPill, accent.withAlpha(pal.isDark ? 0.28f : 0.18f), 11.f);
+        ren.drawRoundedRectOutline(cntPill, accent.withAlpha(0.65f), 11.f, 1.f);
+        ren.drawText(cntStr, {cntPill.center().x - cntSz.x * 0.5f, cntPill.center().y - cntSz.y * 0.5f - 0.5f},
+                     &fonts.micro, pal.isDark ? nxui::Color::white() : accent.darker(0.65f));
+        return;
+    }
+
+    // Classic Text style OR non-console folder (Favorites / Hidden / Custom): clean glyph + folder name
+    const std::string fitTitle = ellipsize(title, fonts.body, 250.f);
+    const nxui::Vec2 tsz = fonts.body.measure(fitTitle);
+
+    const float chipEst = 28.f;
+    const float pillW = std::min(460.f, 12.f + chipEst + 10.f + 26.f + tsz.x + 12.f + cntW + 12.f);
+    const nxui::Rect pill{centerX - pillW * 0.5f, topY, pillW, 46.f};
+    drawSurface(ren, pill, 23.f, pal, glassTarget);
+    ren.drawRoundedRectOutline(pill, accent.withAlpha(0.72f), 23.f, 1.5f);
+
+    float cx = pill.x + 12.f;
+    const float cy = pill.center().y;
+    cx += drawButtonChip(ren, cx, cy, "B", pal, fonts) + 10.f;
+    drawGlyphCentered(ren, fonts.icons, fallbackGlyph, {cx + 9.f, cy}, accent, 20.f);
+    cx += 26.f;
+
+    const float textMaxW = std::max(40.f, pill.right() - cntW - 22.f - cx);
+    const std::string drawnTitle = ellipsize(title, fonts.body, textMaxW);
+    const nxui::Vec2 dsz = fonts.body.measure(drawnTitle);
+    ren.drawText(drawnTitle, {cx, cy - dsz.y * 0.5f - 0.5f}, &fonts.body, pal.textPrimary);
+
+    const nxui::Rect cntPill{pill.right() - cntW - 10.f, cy - 11.f, cntW, 22.f};
+    ren.drawRoundedRect(cntPill, accent.withAlpha(pal.isDark ? 0.28f : 0.18f), 11.f);
+    ren.drawRoundedRectOutline(cntPill, accent.withAlpha(0.65f), 11.f, 1.f);
+    ren.drawText(cntStr, {cntPill.center().x - cntSz.x * 0.5f, cntPill.center().y - cntSz.y * 0.5f - 0.5f},
+                 &fonts.micro, pal.isDark ? nxui::Color::white() : accent.darker(0.65f));
+}
+
+// Authentic stepped Wi-Fi signal strength meter (driven by live nifm wifiStrength 0..3)
+void drawWifiSignal(nxui::Renderer& ren, float x, float cy,
+                    bool connected, int strength,
+                    const nxui::Color& activeCol, const nxui::Color& mutedCol) {
+    constexpr float kBarW = 3.2f;
+    constexpr float kGap  = 2.2f;
+    constexpr float kHeights[4] = {5.0f, 8.5f, 12.0f, 15.5f};
+    const float baseY = cy + 7.5f;
+    const int activeBars = connected ? (std::clamp(strength, 0, 3) + 1) : 0;
+
+    for (int i = 0; i < 4; ++i) {
+        const float bh = kHeights[i];
+        const float bx = x + static_cast<float>(i) * (kBarW + kGap);
+        const nxui::Color col = (i < activeBars) ? activeCol : mutedCol.withAlpha(0.28f);
+        ren.drawRoundedRect({bx, baseY - bh, kBarW, bh}, col, kBarW * 0.45f);
+    }
+    if (!connected) {
+        ren.drawLine({x + 1.f, baseY - 14.5f}, {x + 18.5f, baseY - 0.5f},
+                     mutedCol.withAlpha(0.85f), 1.8f);
+    }
+}
+
+// Authentic Horizon OS-style live proportional horizontal battery gauge + charging bolt
+void drawBatteryGauge(nxui::Renderer& ren, float x, float cy,
+                      int percent, bool charging,
+                      const nxui::Color& fillCol, const nxui::Color& frameCol) {
+    const float bodyW = 24.f;
+    const float bodyH = 13.f;
+    const float bx = x;
+    const float by = cy - bodyH * 0.5f;
+    const nxui::Rect body{bx, by, bodyW, bodyH};
+
+    ren.drawRoundedRect(body, nxui::Color(0.f, 0.f, 0.f, 0.16f), 3.4f);
+
+    const float frac = std::clamp(static_cast<float>(percent) / 100.f, 0.f, 1.f);
+    const float pad = 2.2f;
+    const float maxInnerW = bodyW - pad * 2.f;
+    const float fillW = (percent > 0) ? std::max(2.2f, maxInnerW * frac) : 0.f;
+    if (fillW > 0.f) {
+        ren.drawRoundedRect({bx + pad, by + pad, fillW, bodyH - pad * 2.f}, fillCol, 1.6f);
+    }
+
+    ren.drawRoundedRectOutline(body, frameCol, 3.4f, 1.45f);
+    ren.drawRoundedRect({body.right() + 0.8f, cy - 3.0f, 2.4f, 6.0f}, frameCol, 1.1f);
+
+    if (charging) {
+        const float lx = body.center().x;
+        const float ly = body.center().y;
+        const nxui::Color boltBg(0x10141ED8u);
+        ren.drawTriangle({lx + 1.2f, ly - 5.2f}, {lx - 3.8f, ly + 0.8f}, {lx + 0.4f, ly + 0.8f}, boltBg);
+        ren.drawTriangle({lx - 1.2f, ly + 5.2f}, {lx + 3.8f, ly - 0.8f}, {lx - 0.4f, ly - 0.8f}, boltBg);
+        ren.drawTriangle({lx + 0.9f, ly - 4.4f}, {lx - 2.9f, ly + 0.4f}, {lx + 0.3f, ly + 0.4f}, nxui::Color::white());
+        ren.drawTriangle({lx - 0.9f, ly + 4.4f}, {lx + 2.9f, ly - 0.4f}, {lx - 0.3f, ly - 0.4f}, nxui::Color::white());
+    }
+}
+
+// Authentic Horizon OS live Switch Handheld / Dual Joy-Con / Pro Controller silhouette with real Joy-Con colors!
+float drawControllerIcon(nxui::Renderer& ren, float x, float cy,
+                         const SystemStatusSnapshot& status,
+                         const ChrysalisPalette& pal, float scale) {
+    const float s = std::clamp(scale, 0.7f, 2.0f);
+    const nxui::Color colL(status.ctrlColorLeft);
+    const nxui::Color colR(status.ctrlColorRight);
+    const nxui::Color rim = pal.isDark ? nxui::Color(1.f, 1.f, 1.f, 0.55f)
+                                       : nxui::Color(0.14f, 0.18f, 0.26f, 0.52f);
+    const nxui::Color darkDot(0x141822E6u);
+
+    switch (status.controllerKind) {
+        case ControllerKind::Handheld: {
+            // Left Joy-Con + Center Switch tablet screen + Right Joy-Con
+            const float jw = 6.2f * s, jh = 15.2f * s;
+            const float sw = 13.6f * s, sh = 14.4f * s;
+            const float yTop = cy - jh * 0.5f;
+            const nxui::Rect jcL{x, yTop, jw, jh};
+            const nxui::Rect scr{x + jw + 0.8f * s, cy - sh * 0.5f, sw, sh};
+            const nxui::Rect jcR{scr.right() + 0.8f * s, yTop, jw, jh};
+
+            ren.drawRoundedRect(jcL, colL, 2.8f * s);
+            ren.drawRoundedRect(jcR, colR, 2.8f * s);
+            ren.drawRoundedRect(scr, pal.isDark ? nxui::Color(0x1C2230FFu) : nxui::Color(0x283040FFu), 1.6f * s);
+            ren.drawRoundedRect(scr.shrunk(1.4f * s), nxui::Color(0x101520FFu), 0.9f * s);
+            ren.drawRoundedRectOutline(jcL, rim, 2.8f * s, 0.85f * s);
+            ren.drawRoundedRectOutline(jcR, rim, 2.8f * s, 0.85f * s);
+            // Tiny thumbsticks on Joy-Con L (top) and Joy-Con R (lower)
+            ren.drawCircle({jcL.center().x, jcL.y + 4.4f * s}, 1.35f * s, darkDot);
+            ren.drawCircle({jcR.center().x, jcR.bottom() - 4.8f * s}, 1.35f * s, darkDot);
+            return jcR.right() - x;
+        }
+        case ControllerKind::DualJoyCon: {
+            // Detached L & R Joy-Cons side-by-side in real colors
+            const float jw = 7.4f * s, jh = 15.6f * s, gap = 4.2f * s;
+            const nxui::Rect jcL{x + 3.f * s, cy - jh * 0.5f, jw, jh};
+            const nxui::Rect jcR{jcL.right() + gap, cy - jh * 0.5f, jw, jh};
+            ren.drawRoundedRect(jcL, colL, 3.2f * s);
+            ren.drawRoundedRect(jcR, colR, 3.2f * s);
+            ren.drawRoundedRectOutline(jcL, rim, 3.2f * s, 0.9f * s);
+            ren.drawRoundedRectOutline(jcR, rim, 3.2f * s, 0.9f * s);
+            ren.drawCircle({jcL.center().x, jcL.y + 4.5f * s}, 1.5f * s, darkDot);
+            ren.drawCircle({jcR.center().x, jcR.bottom() - 5.0f * s}, 1.5f * s, darkDot);
+            return 25.f * s;
+        }
+        case ControllerKind::ProController: {
+            // Iconic Switch Pro Controller silhouette
+            const float w = 24.f * s, h = 15.f * s;
+            const nxui::Rect body{x + 1.f * s, cy - h * 0.5f, w, h * 0.72f};
+            const nxui::Rect gripL{x + 1.5f * s, cy - 1.5f * s, 6.2f * s, 9.0f * s};
+            const nxui::Rect gripR{x + w - 5.7f * s, cy - 1.5f * s, 6.2f * s, 9.0f * s};
+            ren.drawRoundedRect(gripL, colL, 3.0f * s);
+            ren.drawRoundedRect(gripR, colL, 3.0f * s);
+            ren.drawRoundedRect(body, colL, 5.2f * s);
+            ren.drawRoundedRectOutline(body, rim, 5.2f * s, 0.9f * s);
+            ren.drawCircle({body.x + 6.4f * s, body.y + 4.8f * s}, 1.7f * s, darkDot);
+            ren.drawCircle({body.right() - 7.8f * s, body.y + 7.2f * s}, 1.5f * s, darkDot);
+            ren.drawCircle({body.right() - 5.2f * s, body.y + 4.2f * s}, 1.2f * s, nxui::Color(1.f, 1.f, 1.f, 0.85f));
+            return 26.f * s;
+        }
+        case ControllerKind::SingleJoyCon:
+        default: {
+            // Horizontal single Joy-Con capsule
+            const float w = 22.f * s, h = 10.6f * s;
+            const nxui::Rect jc{x + 2.f * s, cy - h * 0.5f, w, h};
+            ren.drawRoundedRect(jc, colL, 5.0f * s);
+            ren.drawRoundedRectOutline(jc, rim, 5.0f * s, 0.9f * s);
+            ren.drawCircle({jc.x + 6.2f * s, jc.center().y}, 1.8f * s, darkDot);
+            ren.drawCircle({jc.right() - 6.0f * s, jc.center().y - 1.8f * s}, 1.0f * s, darkDot);
+            ren.drawCircle({jc.right() - 6.0f * s, jc.center().y + 1.8f * s}, 1.0f * s, darkDot);
+            return 26.f * s;
+        }
+    }
 }
 
 void drawMoveChargeRing(nxui::Renderer& ren, const nxui::Rect& r, float radius, float progress) {
@@ -593,7 +1080,7 @@ void drawChrysalisPatternBg(nxui::Renderer& ren, const ChrysalisPalette& pal, fl
     // Subtle Chrysalis signature geometric tiles drifting gently (24 tiles vs 77 = 70% less GPU overdraw!)
     const nxui::Color tileCol = pal.isDark
         ? pal.accentMint.withAlpha(0.045f)
-        : pal.accentMint.withAlpha(0.08f);
+        : pal.accentMint.withAlpha(0.075f);
     const float drift = std::fmod(time * 8.f, 240.f);
     for (int row = 0; row < 4; ++row) {
         for (int col = -1; col < 6; ++col) {
@@ -601,6 +1088,31 @@ void drawChrysalisPatternBg(nxui::Renderer& ren, const ChrysalisPalette& pal, fl
             float y = row * 195.f + 18.f;
             ren.drawRoundedRect({x, y, 148.f, 122.f}, tileCol, 28.f);
         }
+    }
+
+    // Wii U / Cocoon serene drifting glass bokeh light orbs (9 deterministic orbs, 0 allocations, <0.05ms!)
+    struct BokehSpec { float bx, by, r, sx, sy, ph; int tint; };
+    static constexpr BokehSpec kBokeh[9] = {
+        { 140.f, 140.f, 74.f, 0.21f, 0.17f, 0.0f, 0},
+        { 420.f, 520.f, 96.f, 0.16f, 0.23f, 1.1f, 1},
+        { 710.f, 180.f, 82.f, 0.19f, 0.14f, 2.3f, 2},
+        {1040.f, 130.f, 90.f, 0.14f, 0.20f, 3.4f, 0},
+        {1160.f, 470.f, 78.f, 0.22f, 0.15f, 4.2f, 1},
+        { 260.f, 350.f, 54.f, 0.27f, 0.19f, 5.0f, 2},
+        { 610.f, 610.f, 66.f, 0.18f, 0.25f, 0.8f, 0},
+        { 890.f, 390.f, 62.f, 0.24f, 0.16f, 2.9f, 1},
+        { 510.f, 290.f, 48.f, 0.20f, 0.22f, 4.6f, 2},
+    };
+    const nxui::Color c0 = pal.accentMint;
+    const nxui::Color c1 = pal.isDark ? nxui::Color(0x529CF8FFu) : nxui::Color(0x74C8FFFFu);
+    const nxui::Color c2 = pal.isDark ? nxui::Color(0xA688FFFFu) : nxui::Color(0xFFFFFFFFu);
+    const float baseAlpha = pal.isDark ? 0.055f : 0.085f;
+    for (const auto& b : kBokeh) {
+        const float ox = b.bx + std::sin(time * b.sx + b.ph) * 26.f;
+        const float oy = b.by + std::cos(time * b.sy + b.ph * 0.7f) * 18.f;
+        const nxui::Color c = (b.tint == 0) ? c0 : ((b.tint == 1) ? c1 : c2);
+        ren.drawCircle({ox, oy}, b.r, c.withAlpha(baseAlpha * 0.55f));
+        ren.drawCircle({ox - b.r * 0.14f, oy - b.r * 0.14f}, b.r * 0.52f, c.withAlpha(baseAlpha));
     }
 }
 
@@ -651,8 +1163,182 @@ float drawStatPill(nxui::Renderer& ren, float x, float y, float height,
     return w;
 }
 
+void setPlatformBadgeAtlases(const nxui::Texture* emblemTex,
+                             const nxui::Texture* colorTex,
+                             const nxui::Texture* whiteTex,
+                             int tileStyle, int folderStyle) {
+    s_badgeAtlases[0]  = (emblemTex && emblemTex->valid()) ? emblemTex : nullptr;
+    s_badgeAtlases[1]  = (colorTex  && colorTex->valid())  ? colorTex  : nullptr;
+    s_badgeAtlases[2]  = (whiteTex  && whiteTex->valid())  ? whiteTex  : nullptr;
+    s_badgeStyle       = std::clamp(tileStyle, 0, 3);
+    s_folderBadgeStyle = (folderStyle >= 0 && folderStyle <= 2) ? folderStyle : -1;
+}
+
+void setDockIconStyle(int style) {
+    s_dockIconStyle = (style == 1) ? 1 : 0;
+}
+
+void setUiIconAtlas(const nxui::Texture* tex) {
+    s_uiAtlas = (tex && tex->valid()) ? tex : nullptr;
+}
+
+void setNativeSwitchGlyphFont(nxui::Font* swGlyphs) {
+    s_swGlyphFont = (swGlyphs && swGlyphs->valid()) ? swGlyphs : nullptr;
+}
+
+bool hasUiIconAtlas() {
+    return s_uiAtlas && s_uiAtlas->valid();
+}
+
+bool drawUiIcon(nxui::Renderer& ren, UiIconId id, const nxui::Rect& dest,
+                const nxui::Color& tint) {
+    if (!s_uiAtlas || !s_uiAtlas->valid()) return false;
+    const uint8_t idx = static_cast<uint8_t>(id);
+    if (idx >= static_cast<uint8_t>(UiIconId::Count)) return false;
+    const UiIconSprite& sp = kUiIconRects[idx];
+    const nxui::Rect src{
+        static_cast<float>(sp.x), static_cast<float>(sp.y),
+        static_cast<float>(sp.w), static_cast<float>(sp.h)
+    };
+    ren.drawTextureSub(s_uiAtlas, src, dest, tint);
+    return true;
+}
+
+bool drawUiIconContain(nxui::Renderer& ren, UiIconId id, const nxui::Rect& bounds,
+                       const nxui::Color& tint) {
+    if (!s_uiAtlas || !s_uiAtlas->valid()) return false;
+    const uint8_t idx = static_cast<uint8_t>(id);
+    if (idx >= static_cast<uint8_t>(UiIconId::Count)) return false;
+    const UiIconSprite& sp = kUiIconRects[idx];
+    if (sp.w == 0 || sp.h == 0) return false;
+    const float sc = std::min(bounds.width / static_cast<float>(sp.w),
+                              bounds.height / static_cast<float>(sp.h));
+    const float dw = static_cast<float>(sp.w) * sc;
+    const float dh = static_cast<float>(sp.h) * sc;
+    const nxui::Rect dest{
+        bounds.center().x - dw * 0.5f,
+        bounds.center().y - dh * 0.5f,
+        dw, dh
+    };
+    const nxui::Rect src{
+        static_cast<float>(sp.x), static_cast<float>(sp.y),
+        static_cast<float>(sp.w), static_cast<float>(sp.h)
+    };
+    ren.drawTextureSub(s_uiAtlas, src, dest, tint);
+    return true;
+}
+
+float drawPlatformStatPill(nxui::Renderer& ren, float x, float y, float height,
+                           const nxui::Color& bgColor,
+                           const std::string& platformTag, bool isHomebrew, bool isRetro,
+                           const std::string& displayText, ChrysalisFonts& fonts) {
+    const PlatformBadgeStyle st = resolvePlatformBadge(platformTag, isHomebrew, isRetro);
+    const nxui::Texture* logoAtlas = nullptr;
+    const PlatformBadgeSprite* sp = activeHeaderLogoSprite(st.logoId, logoAtlas);
+    if (!sp || !logoAtlas || !logoAtlas->valid() || sp->w == 0 || sp->h == 0) {
+        return drawStatPill(ren, x, y, height, bgColor, icon::kGamepad, displayText, fonts);
+    }
+
+    // ALWAYS standalone crisp HD logo ONLY (zero redundant text next to logo!).
+    // Style 0 (default): pure white Switch HD logo on Nintendo Red + Full-Color HD for all other consoles!
+    const float aspect = static_cast<float>(sp->w) / static_cast<float>(sp->h);
+    const float rad = height * 0.5f;
+    const nxui::Color pillCol = (st.logoId != PlatformLogoId::None) ? st.color : bgColor;
+
+    const float maxLogoH = (aspect < 1.55f) ? std::min(24.f, height - 10.f) : std::min(21.f, height - 12.f);
+    const float maxLogoW = (aspect < 1.55f) ? 28.f : 112.f;
+    const float logoW = std::min(maxLogoW, maxLogoH * aspect);
+    const float logoH = logoW / aspect;
+    const float w = std::max(58.f, std::ceil(logoW + 26.f));
+
+    drawShadow(ren, {x, y, w, height}, rad, 0.22f);
+    if (sp->bgMode == 0) {
+        ren.drawRoundedRect({x, y, w, height}, nxui::Color(0x131722E8u), rad);
+        ren.drawRoundedRectOutline({x, y, w, height}, pillCol.withAlpha(0.86f), rad, 1.4f);
+    } else {
+        ren.drawRoundedRect({x, y, w, height}, pillCol, rad);
+        ren.drawRoundedRectOutline({x, y, w, height}, nxui::Color(1.f, 1.f, 1.f, 0.36f), rad, 1.1f);
+    }
+
+    const nxui::Rect src{
+        static_cast<float>(sp->x), static_cast<float>(sp->y),
+        static_cast<float>(sp->w), static_cast<float>(sp->h)
+    };
+    const nxui::Rect dst{
+        std::round(x + (w - logoW) * 0.5f),
+        std::round(y + (height - logoH) * 0.5f),
+        logoW, logoH
+    };
+    ren.drawTextureSub(logoAtlas, src, dst, nxui::Color::white());
+    return w;
+}
+
+float measureGameStatusStatPill(uint8_t status, ChrysalisFonts& fonts) {
+    const char* label = nullptr;
+    switch (status) {
+        case 1: label = "Playing"; break;
+        case 2: label = "Backlog"; break;
+        case 3: label = "Beaten";  break;
+        case 4: label = "100%";    break;
+        case 5: label = "Dropped"; break;
+        default: return 0.f;
+    }
+    const nxui::Vec2 tSz = fonts.small.measure(label);
+    return 12.f + 20.f + 6.f + tSz.x + 14.f;
+}
+
+float drawGameStatusStatPill(nxui::Renderer& ren, float x, float y, float height,
+                             uint8_t status, ChrysalisFonts& fonts) {
+    const char* label = nullptr;
+    uint32_t glyph = 0;
+    nxui::Color bg{};
+    switch (status) {
+        case 1: label = "Playing"; glyph = icon::kPlay;        bg = nxui::Color(0x12BD96FFu); break;
+        case 2: label = "Backlog"; glyph = icon::kBookmark;    bg = nxui::Color(0xE28B1AFFu); break;
+        case 3: label = "Beaten";  glyph = icon::kCheckCircle; bg = nxui::Color(0x22B862FFu); break;
+        case 4: label = "100%";    glyph = icon::kTrophy;      bg = nxui::Color(0xD8980EFFu); break;
+        case 5: label = "Dropped"; glyph = icon::kClose;       bg = nxui::Color(0xC45B6AFFu); break;
+        default: return 0.f;
+    }
+    return drawStatPill(ren, x, y, height, bg, glyph, label, fonts);
+}
+
+// Measure rendered width of a native NintendoExt glyph at target pxSize; returns 0 if unavailable.
+float measureSwitchGlyphWidth(nxui::Font& swFont, uint32_t cp, float pxSize) {
+    if (!swFont.valid() || cp == 0 || pxSize < 4.f) return 0.f;
+    const nxui::Vec2 sz = swFont.measure(utf8(cp));
+    if (sz.x < 1.f || sz.y < 1.f) return 0.f;
+    const float sc = std::clamp(pxSize / sz.y, 0.25f, 3.0f);
+    return sz.x * sc;
+}
+
 float drawButtonChip(nxui::Renderer& ren, float x, float centerY,
                      const std::string& label, const ChrysalisPalette& pal, ChrysalisFonts& fonts) {
+    uint32_t cps[2] = {};
+    const int nCp = (fonts.swGlyphsNative && fonts.swGlyphs.valid())
+        ? resolveSwitchButtonGlyphs(label, cps)
+        : 0;
+    if (nCp > 0) {
+        const float glyphPx = 21.f;
+        const float w0 = measureSwitchGlyphWidth(fonts.swGlyphs, cps[0], glyphPx);
+        const float w1 = (nCp == 2) ? measureSwitchGlyphWidth(fonts.swGlyphs, cps[1], glyphPx) : 0.f;
+        if (w0 >= 4.f && (nCp == 1 || w1 >= 4.f)) {
+            const float gap = (nCp == 2) ? 3.f : 0.f;
+            const float w = std::ceil(std::max(22.f, w0 + gap + w1));
+            const nxui::Color glyphCol = pal.isDark
+                ? nxui::Color(0xEEF4FFEBu)
+                : nxui::Color(0x2B3345EBu);
+            if (nCp == 1) {
+                drawGlyphCentered(ren, fonts.swGlyphs, cps[0], {x + w * 0.5f, centerY - 0.5f}, glyphCol, glyphPx);
+            } else {
+                const float startX = x + (w - (w0 + gap + w1)) * 0.5f;
+                drawGlyphCentered(ren, fonts.swGlyphs, cps[0], {startX + w0 * 0.5f, centerY - 0.5f}, glyphCol, glyphPx);
+                drawGlyphCentered(ren, fonts.swGlyphs, cps[1], {startX + w0 + gap + w1 * 0.5f, centerY - 0.5f}, glyphCol, glyphPx);
+            }
+            return w;
+        }
+    }
+
     nxui::Vec2 sz = fonts.micro.measure(label);
     const float w = std::max(24.f, sz.x + 12.f);
     const float h = 20.f;
@@ -676,28 +1362,33 @@ void drawChrysalisFolder(nxui::Renderer& ren, const nxui::Rect& r,
         drawShadow(ren, r, rad, pal.isDark ? 0.30f : 0.16f);
     }
 
-    // Back folder tab sticking up on top-left (exact Chrysalis preview1.webp / glassgrid.png!)
+    // Back folder tab sticking up on top-left (exact 3DS/Wii U/Cocoon layered folder depth!)
     const float tabH = r.height * 0.22f;
     const float tabW = r.width * 0.44f;
-    const nxui::Color tabColor = entry.folderColorTop.lighter(1.12f);
+    const nxui::Color tabColor = entry.folderColorTop.lighter(1.14f);
     const nxui::Rect tabRect{r.x + 1.f, r.y, tabW, tabH + rad};
     ren.drawRoundedRect(tabRect, tabColor, rad * 0.65f);
     drawSurfaceTopSpecular(ren, {tabRect.x, tabRect.y, tabRect.width, tabH},
-                           rad * 0.65f, pal, 0.26f, 0.12f, 1.5f);
+                           rad * 0.65f, pal, 0.30f, 0.14f, 1.6f);
 
-    // Main folder body slightly lower than tab top
+    // Main folder body slightly lower than tab top with crisp crease shadow separating tab & body
     const float bodyY = r.y + r.height * 0.11f;
     const float bodyH = r.height - r.height * 0.11f;
     const nxui::Rect body{r.x, bodyY, r.width, bodyH};
+    ren.drawRoundedRect({body.x + 2.f, body.y - 1.5f, body.width - 4.f, 7.f},
+                        nxui::Color(0.f, 0.f, 0.f, 0.18f), 3.f);
 
-    // Subtle pastel-to-rich vertical gradient inside squircle
+    // Rich tactile vertical gradient inside folder squircle
     ren.drawRoundedRect(body, entry.folderColorTop, rad);
-    ren.drawRoundedRect({body.x, body.y + body.height * 0.48f, body.width, body.height * 0.52f},
-                        entry.folderColorBot.withAlpha(0.55f), rad);
-    // Subtle top specular highlight on Light/Glass only + soft inner bevel
-    drawSurfaceTopSpecular(ren, body, rad, pal, 0.28f, 0.14f, 1.6f);
-    ren.drawRoundedRectOutline(body.shrunk(1.f), nxui::Color(1.f, 1.f, 1.f, 0.38f),
+    ren.drawRoundedRect({body.x, body.y + body.height * 0.46f, body.width, body.height * 0.54f},
+                        entry.folderColorBot.withAlpha(0.58f), rad);
+    drawSurfaceTopSpecular(ren, body, rad, pal, 0.30f, 0.14f, 1.7f);
+    ren.drawRoundedRectOutline(body.shrunk(1.f), nxui::Color(1.f, 1.f, 1.f, 0.40f),
                                std::max(4.f, rad - 1.f), 1.5f);
+
+    const PlatformLogoId folderLogo = resolveFolderLogoId(entry.folderId);
+    const nxui::Texture* folderBadgeAtlas = nullptr;
+    const PlatformBadgeSprite* folderSp = activePlatformSprite(folderLogo, folderBadgeAtlas);
 
     // Collect up to 4 valid mini-thumbnail textures for Wii U / 3DS 2x2 folder peek
     const nxui::Texture* validPeek[4] = {};
@@ -720,8 +1411,11 @@ void drawChrysalisFolder(nxui::Renderer& ren, const nxui::Rect& r,
             std::max(16.f, body.height - insetTop - insetBot)
         };
         const float pocketRad = std::max(6.f, rad * 0.58f);
-        ren.drawRoundedRect(pocket, nxui::Color(0.05f, 0.08f, 0.12f, 0.24f), pocketRad);
-        ren.drawRoundedRectOutline(pocket, nxui::Color(1.f, 1.f, 1.f, 0.30f), pocketRad, 1.f);
+        // Subtle inner pocket depth shadow at top edge + dark recessed bay
+        ren.drawRoundedRect(pocket, nxui::Color(0.04f, 0.07f, 0.12f, 0.28f), pocketRad);
+        ren.drawRoundedRect({pocket.x, pocket.y, pocket.width, std::min(10.f, pocket.height * 0.18f)},
+                            nxui::Color(0.f, 0.f, 0.f, 0.14f), pocketRad);
+        ren.drawRoundedRectOutline(pocket, nxui::Color(1.f, 1.f, 1.f, 0.28f), pocketRad, 1.f);
 
         const float pad = std::max(4.f, pocket.width * 0.055f);
         const float gap = std::max(4.f, pocket.width * 0.055f);
@@ -742,8 +1436,8 @@ void drawChrysalisFolder(nxui::Renderer& ren, const nxui::Rect& r,
                 cellSize, cellSize
             };
             if (i < peekCount) {
-                ren.drawRoundedRect({cell.x, cell.y + 1.5f, cell.width, cell.height},
-                                    nxui::Color(0.f, 0.f, 0.f, 0.24f), miniRad);
+                ren.drawRoundedRect({cell.x, cell.y + 1.8f, cell.width, cell.height},
+                                    nxui::Color(0.f, 0.f, 0.f, 0.28f), miniRad);
                 drawTextureCoverRounded(ren, validPeek[i], cell, miniRad);
                 ren.drawRoundedRectOutline(cell, nxui::Color(1.f, 1.f, 1.f, 0.36f), miniRad, 1.f);
             } else {
@@ -752,11 +1446,48 @@ void drawChrysalisFolder(nxui::Renderer& ren, const nxui::Rect& r,
             }
         }
 
-        // Sleek bottom-right mini folder-glyph + item-count badge pill
+        // Tactile translucent front-flap lip hugging the lower edge of the folder sleeve
+        const float lipH = std::max(12.f, body.height * 0.16f);
+        const nxui::Rect frontLip{body.x + 1.5f, body.bottom() - lipH, body.width - 3.f, lipH};
+        ren.drawRoundedRect(frontLip, entry.folderColorBot.withAlpha(0.42f), std::max(4.f, rad - 1.5f));
+        ren.drawLine({frontLip.x + rad * 0.55f, frontLip.y + 0.5f},
+                     {frontLip.right() - rad * 0.55f, frontLip.y + 0.5f},
+                     nxui::Color(1.f, 1.f, 1.f, 0.30f), 1.1f);
+
+        // Bottom-right badge pill: real console logo (for Switch/HB/Tico folders) + item count!
         const bool hasCount = entry.folderItemCount > 0;
         const std::string cnt = hasCount ? std::to_string(entry.folderItemCount) : "";
         const nxui::Vec2 cSz = hasCount ? fonts.micro.measure(cnt) : nxui::Vec2{0.f, 0.f};
-        const float bh = 21.f;
+        const float bh = 22.f;
+
+        if (folderSp && folderBadgeAtlas && folderBadgeAtlas->valid() && folderSp->w > 0 && folderSp->h > 0) {
+            const float aspect = static_cast<float>(folderSp->w) / static_cast<float>(folderSp->h);
+            const float maxLH = (aspect < 1.55f) ? 14.5f : 12.5f;
+            const float maxLW = (aspect < 1.55f) ? 16.f : std::min(40.f, std::max(22.f, body.width * 0.34f));
+            const float lw = std::min(maxLW, maxLH * aspect);
+            const float lh = lw / aspect;
+            const float bw = hasCount
+                ? std::max(40.f, 8.f + lw + 6.f + cSz.x + 8.f)
+                : std::max(24.f, lw + 12.f);
+            const nxui::Rect pill{body.right() - bw - 6.f, body.bottom() - bh - 6.f, bw, bh};
+            ren.drawRoundedRect({pill.x, pill.y + 1.5f, pill.width, pill.height},
+                                nxui::Color(0.f, 0.f, 0.f, 0.34f), bh * 0.5f);
+            ren.drawRoundedRect(pill, nxui::Color(0x101520E4u), bh * 0.5f);
+            ren.drawRoundedRectOutline(pill, nxui::Color(1.f, 1.f, 1.f, 0.38f), bh * 0.5f, 1.1f);
+            const nxui::Rect src{
+                static_cast<float>(folderSp->x), static_cast<float>(folderSp->y),
+                static_cast<float>(folderSp->w), static_cast<float>(folderSp->h)
+            };
+            const float lx = hasCount ? (pill.x + 8.f) : (pill.center().x - lw * 0.5f);
+            const float ly = pill.center().y - lh * 0.5f;
+            ren.drawTextureSub(folderBadgeAtlas, src, {std::round(lx), std::round(ly), lw, lh}, nxui::Color::white());
+            if (hasCount) {
+                ren.drawText(cnt, {lx + lw + 6.f, pill.center().y - cSz.y * 0.5f - 0.5f},
+                             &fonts.micro, nxui::Color::white());
+            }
+            return;
+        }
+
         const float bw = hasCount ? std::max(38.f, 22.f + cSz.x + 8.f) : 22.f;
         const nxui::Rect pill{body.right() - bw - 6.f, body.bottom() - bh - 6.f, bw, bh};
         ren.drawRoundedRect({pill.x, pill.y + 1.5f, pill.width, pill.height},
@@ -775,10 +1506,38 @@ void drawChrysalisFolder(nxui::Renderer& ren, const nxui::Rect& r,
         return;
     }
 
-    // Classic fallback: centered crisp white vector glyph
-    drawGlyphCentered(ren, fonts.icons, entry.folderGlyphCp,
-                      {body.center().x, body.center().y - 3.f},
-                      nxui::Color::white(), r.width * 0.44f);
+    // Console Logo folder cover (when Folder Cover Style = Compact Icon / Full-Color Logo / Minimal White, or empty folder)
+    const nxui::Texture* coverAtlas = nullptr;
+    const PlatformBadgeSprite* coverSp = activeFolderCoverSprite(folderLogo, coverAtlas);
+    if (coverSp && coverAtlas && coverAtlas->valid() && coverSp->w > 0 && coverSp->h > 0) {
+        const float aspect = static_cast<float>(coverSp->w) / static_cast<float>(coverSp->h);
+        const float maxW = body.width * 0.78f;
+        const float maxH = (aspect < 1.55f) ? (body.height * 0.50f) : (body.height * 0.38f);
+        const float dw = std::min(maxW, maxH * aspect);
+        const float dh = dw / aspect;
+        const nxui::Rect dst{
+            std::round(body.center().x - dw * 0.5f),
+            std::round(body.center().y - dh * 0.5f - 3.f),
+            dw, dh
+        };
+        if (coverSp->bgMode == 0) {
+            const nxui::Rect plate = dst.expanded(11.f);
+            const float prad = std::min(16.f, plate.height * 0.38f);
+            ren.drawRoundedRect({plate.x, plate.y + 2.f, plate.width, plate.height},
+                                nxui::Color(0.f, 0.f, 0.f, 0.25f), prad);
+            ren.drawRoundedRect(plate, nxui::Color(0x121622D8u), prad);
+            ren.drawRoundedRectOutline(plate, nxui::Color(1.f, 1.f, 1.f, 0.28f), prad, 1.1f);
+        }
+        const nxui::Rect src{
+            static_cast<float>(coverSp->x), static_cast<float>(coverSp->y),
+            static_cast<float>(coverSp->w), static_cast<float>(coverSp->h)
+        };
+        ren.drawTextureSub(coverAtlas, src, dst, nxui::Color::white());
+    } else {
+        drawGlyphCentered(ren, fonts.icons, entry.folderGlyphCp,
+                          {body.center().x, body.center().y - 3.f},
+                          nxui::Color::white(), r.width * 0.44f);
+    }
 
     // Tiny subtle item count chip at bottom-right
     if (entry.folderItemCount > 0) {
@@ -823,16 +1582,46 @@ void drawChrysalisGameTile(nxui::Renderer& ren, const nxui::Rect& r,
     const float innerRad = std::max(6.f, rad - pad * 0.7f);
 
     if (showGiftWrap) {
-        // 3DS-inspired Chrysalis mint gift wrap for newly installed software!
-        ren.drawRoundedRect(inner, pal.isDark ? nxui::Color(0x222938FFu) : nxui::Color(0xF5F8FCFFu), innerRad);
-        const float ribW = std::max(12.f, inner.width * 0.16f);
-        ren.drawRect({inner.center().x - ribW * 0.5f, inner.y, ribW, inner.height}, pal.accentMint);
-        ren.drawRect({inner.x, inner.center().y - ribW * 0.5f, inner.width, ribW}, pal.accentMint);
-        const float badgeR = std::max(18.f, inner.width * 0.20f);
-        ren.drawCircle(inner.center(), badgeR, nxui::Color::white());
-        ren.drawRoundedRectOutline({inner.center().x - badgeR, inner.center().y - badgeR, badgeR * 2.f, badgeR * 2.f},
-                                   pal.accentMint, badgeR, 2.2f);
-        drawGlyphCentered(ren, fonts.icons, icon::kGift, inner.center(), pal.accentMint, badgeR * 1.15f);
+        // Authentic 3DS-style tactile gift box with warm wrapping paper, satin ribbons & sculpted bow!
+        const nxui::Color paperTop = pal.isDark ? nxui::Color(0x283146FFu) : nxui::Color(0xFFFDF8FFu);
+        const nxui::Color paperBot = pal.isDark ? nxui::Color(0x1D2436FFu) : nxui::Color(0xEFEAE0FFu);
+        ren.drawRoundedRect(inner, paperTop, innerRad);
+        ren.drawRoundedRect({inner.x, inner.y + inner.height * 0.52f, inner.width, inner.height * 0.48f},
+                            paperBot.withAlpha(0.75f), innerRad);
+        // Subtle festive wrapping paper sheen band
+        const nxui::Color sheen = pal.isDark ? nxui::Color(1.f, 1.f, 1.f, 0.05f) : nxui::Color(1.f, 1.f, 1.f, 0.42f);
+        ren.drawRoundedRect({inner.x + inner.width * 0.14f, inner.y + 4.f, inner.width * 0.16f, inner.height - 8.f},
+                            sheen, 6.f);
+
+        // Satin crossing ribbons with crisp contact shadow + center silk sheen
+        const float ribW = std::max(13.f, inner.width * 0.16f);
+        const nxui::Color ribCol = nxui::Color(0xE8385CFFu);
+        const nxui::Color ribHi  = nxui::Color(0xFF96AC88u);
+        ren.drawRect({inner.center().x - ribW * 0.5f + 1.5f, inner.y + 1.f, ribW, inner.height - 2.f},
+                     nxui::Color(0.f, 0.f, 0.f, 0.18f));
+        ren.drawRect({inner.x + 1.f, inner.center().y - ribW * 0.5f + 2.f, inner.width - 2.f, ribW},
+                     nxui::Color(0.f, 0.f, 0.f, 0.18f));
+        ren.drawRect({inner.center().x - ribW * 0.5f, inner.y, ribW, inner.height}, ribCol);
+        ren.drawRect({inner.x, inner.center().y - ribW * 0.5f, inner.width, ribW}, ribCol);
+        ren.drawRect({inner.center().x - ribW * 0.14f, inner.y, ribW * 0.28f, inner.height}, ribHi);
+        ren.drawRect({inner.x, inner.center().y - ribW * 0.14f, inner.width, ribW * 0.28f}, ribHi);
+        ren.drawRoundedRectOutline(inner, nxui::Color(1.f, 1.f, 1.f, pal.isDark ? 0.22f : 0.65f), innerRad, 1.2f);
+
+        // Sculpted 3DS satin bow sprite (graceful fallback to gift glyph if atlas missing)
+        const float bowW = std::max(44.f, inner.width * 0.50f);
+        const float bowH = bowW * 0.80f;
+        const nxui::Rect bowRect{
+            inner.center().x - bowW * 0.5f,
+            inner.center().y - bowH * 0.48f,
+            bowW, bowH
+        };
+        if (!drawUiIconContain(ren, UiIconId::GiftBow, bowRect)) {
+            const float badgeR = std::max(18.f, inner.width * 0.20f);
+            ren.drawCircle(inner.center(), badgeR, nxui::Color::white());
+            ren.drawRoundedRectOutline({inner.center().x - badgeR, inner.center().y - badgeR, badgeR * 2.f, badgeR * 2.f},
+                                       ribCol, badgeR, 2.2f);
+            drawGlyphCentered(ren, fonts.icons, icon::kGift, inner.center(), ribCol, badgeR * 1.15f);
+        }
         return;
     }
 
@@ -852,28 +1641,39 @@ void drawChrysalisGameTile(nxui::Renderer& ren, const nxui::Rect& r,
                      &fonts.heading, nxui::Color::white());
     }
 
-    // Subtle hairline separation around icon artwork (never draw flat white bars over artwork)
+    // Physical recessed bevel around icon artwork (subtle inner seat + crisp outer rim)
+    ren.drawRoundedRectOutline(inner.expanded(0.6f),
+                               pal.isDark ? nxui::Color(0.f, 0.f, 0.f, 0.38f) : nxui::Color(0.f, 0.f, 0.f, 0.14f),
+                               innerRad + 0.5f, 1.2f);
     ren.drawRoundedRectOutline(inner,
-                               pal.isDark ? nxui::Color(1.f, 1.f, 1.f, 0.16f) : nxui::Color(0.f, 0.f, 0.f, 0.08f),
+                               pal.isDark ? nxui::Color(1.f, 1.f, 1.f, 0.18f) : nxui::Color(1.f, 1.f, 1.f, 0.42f),
                                innerRad, 1.f);
 
     // Subtle favorite heart pip in top-right corner
     if (isFavorite) {
         const nxui::Vec2 c{inner.right() - 13.f, inner.y + 13.f};
+        ren.drawCircle({c.x, c.y + 1.2f}, 10.f, nxui::Color(0.f, 0.f, 0.f, 0.28f));
         ren.drawCircle(c, 10.f, nxui::Color(0xFF5A7EFFu));
         drawGlyphCentered(ren, fonts.icons, icon::kFavorite, c, nxui::Color::white(), 12.f);
     }
 
-    // GameCard hot-swap badge in top-left corner (solid accent when inserted, muted when ejected)
+    // Authentic Nintendo Switch GameCard cartridge badge (solid when inserted, hollow outline when ejected!)
     if (entry.isGameCard) {
         const nxui::Rect gc{inner.x + 6.f, inner.y + 6.f, 22.f, 22.f};
+        ren.drawRoundedRect({gc.x, gc.y + 1.5f, gc.width, gc.height},
+                            nxui::Color(0.f, 0.f, 0.f, 0.34f), 6.5f);
         if (entry.gameCardInserted) {
-            ren.drawRoundedRect(gc, pal.accentMint, 7.f);
-            drawGlyphCentered(ren, fonts.icons, icon::kSdStorage, gc.center(), nxui::Color::white(), 14.f);
+            ren.drawRoundedRect(gc, pal.accentMint, 6.5f);
+            ren.drawRoundedRectOutline(gc, nxui::Color(1.f, 1.f, 1.f, 0.42f), 6.5f, 1.f);
+            if (!drawUiIconContain(ren, UiIconId::GameCardSolid, gc.shrunk(3.2f), nxui::Color::white())) {
+                drawGlyphCentered(ren, fonts.icons, icon::kSdStorage, gc.center(), nxui::Color::white(), 14.f);
+            }
         } else {
-            ren.drawRoundedRect(gc, nxui::Color(0x161A22CCu), 7.f);
-            ren.drawRoundedRectOutline(gc, nxui::Color(0xB8C2D4AAu), 7.f, 1.2f);
-            drawGlyphCentered(ren, fonts.icons, icon::kSdStorage, gc.center(), nxui::Color(0xB8C2D4CCu), 13.f);
+            ren.drawRoundedRect(gc, nxui::Color(0x141822DCu), 6.5f);
+            ren.drawRoundedRectOutline(gc, nxui::Color(0xC2CCE0AAu), 6.5f, 1.1f);
+            if (!drawUiIconContain(ren, UiIconId::GameCardOutline, gc.shrunk(3.2f), nxui::Color(0xD8E2F4EEu))) {
+                drawGlyphCentered(ren, fonts.icons, icon::kSdStorage, gc.center(), nxui::Color(0xB8C2D4CCu), 13.f);
+            }
         }
     }
 
@@ -886,19 +1686,23 @@ void drawChrysalisGameTile(nxui::Renderer& ren, const nxui::Rect& r,
         drawPlatformMicroBadge(ren, fonts.micro, px, inner.y + 6.f, tag, isHb, isRetro);
     }
 
-    // Pulsing accent "PLAYING" pill on currently suspended software, else optional completion status pill
+    // Pulsing accent "PLAYING" pill + subtle backlit perimeter aura on currently suspended software
     if (isPlaying) {
-        const float pulse = 0.86f + 0.14f * std::sin(pulseTime * 4.2f);
-        const float ph = 20.f;
-        const float pw = std::min(inner.width - 12.f, 76.f);
+        const float pulse = 0.78f + 0.22f * std::sin(pulseTime * 4.2f);
+        ren.drawRoundedRectOutline(r.expanded(2.5f), pal.accentMint.withAlpha(0.32f * pulse), rad + 2.5f, 2.8f);
+        const float ph = 21.f;
+        const float pw = std::min(inner.width - 10.f, 84.f);
         const nxui::Rect pp{inner.center().x - pw * 0.5f, inner.bottom() - ph - 6.f, pw, ph};
-        ren.drawRoundedRect(pp, pal.accentMint.withAlpha(pulse), ph * 0.5f);
+        ren.drawRoundedRect(pp, nxui::Color(0x0E131CE2u), ph * 0.5f);
+        ren.drawRoundedRectOutline(pp, pal.accentMint.withAlpha(0.85f * pulse), ph * 0.5f, 1.3f);
+        const float dotX = pp.x + 11.f;
+        ren.drawCircle({dotX, pp.center().y}, 4.8f, pal.accentMint.withAlpha(0.28f * pulse));
+        ren.drawCircle({dotX, pp.center().y}, 3.1f, pal.accentMint);
         nxui::Vec2 psz = fonts.micro.measure("PLAYING");
-        ren.drawText("PLAYING", {pp.center().x - psz.x * 0.5f, pp.center().y - psz.y * 0.5f - 0.5f},
+        ren.drawText("PLAYING", {dotX + 7.f, pp.center().y - psz.y * 0.5f - 0.5f},
                      &fonts.micro, nxui::Color::white());
-    } else if (gameStatus >= 1 && gameStatus <= 5) {
-        drawGameStatusBadge(ren, fonts.micro, inner.x + 6.f, inner.bottom() - 24.f, gameStatus, true);
     }
+    (void)gameStatus; // Keep game icons clean; full-size status pill is shown in the hero/info bar
 }
 
 void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
@@ -943,8 +1747,14 @@ void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
         drawGlyphCentered(ren, fonts.icons, icon::kPerson, avRect.center(), nxui::Color::white(), 20.f);
     }
     if (discordOnline) {
-        ren.drawCircle({avRect.right() - 3.f, avRect.bottom() - 3.f}, 6.f, pal.cardBg);
-        ren.drawCircle({avRect.right() - 3.f, avRect.bottom() - 3.f}, 4.3f, pal.accentMint);
+        // Real Discord Clyde badge nestled cleanly on the avatar ring
+        const nxui::Vec2 dc{avRect.right() - 2.f, avRect.bottom() - 2.f};
+        ren.drawCircle(dc, 8.2f, pal.cardBg);
+        ren.drawCircle(dc, 6.8f, nxui::Color(0x5865F2FFu));
+        if (!drawUiIconContain(ren, UiIconId::BrandDiscord,
+                               {dc.x - 4.8f, dc.y - 4.8f, 9.6f, 9.6f}, nxui::Color::white())) {
+            ren.drawCircle(dc, 4.3f, pal.accentMint);
+        }
     }
     cx += 40.f;
 
@@ -990,35 +1800,39 @@ void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
         }
     }
 
-    // ── Top-Right Status Pill (exact Chrysalis preview1.webp!) ───────────────────
+    // ── Top-Right Status Pill (Horizon OS Live Controller + Wi-Fi + Battery + Clock) ──
     char battBuf[16]{};
     std::snprintf(battBuf, sizeof(battBuf), "%d%%", status.batteryPercent);
     std::string battStr(battBuf);
 
     nxui::Vec2 clkSz  = fonts.body.measure(status.clockText);
     nxui::Vec2 battSz = fonts.small.measure(battStr);
-    const float rw = 14.f + 26.f + 10.f + 22.f + 12.f + 22.f + 4.f + battSz.x + 14.f + clkSz.x + 16.f;
+    const float rw = 14.f + 26.f + 8.f + 28.f + 10.f + 22.f + 11.f + 30.f + 6.f + battSz.x + 14.f + clkSz.x + 16.f;
     const nxui::Rect rightPill{1280.f - 26.f - rw, 18.f, rw, 46.f};
     drawSurface(ren, rightPill, 23.f, pal, glassTarget);
 
     float rx = rightPill.x + 12.f;
-    rx += drawButtonChip(ren, rx, cy, "R", pal, fonts) + 10.f;
+    rx += drawButtonChip(ren, rx, cy, "R", pal, fonts) + 8.f;
 
-    // Wi-Fi icon
+    // Live Switch Handheld / Dual Joy-Con / Pro Controller icon tinted with real physical Joy-Con colors!
+    rx += drawControllerIcon(ren, rx, cy, status, pal, 0.96f) + 10.f;
+
+    // Live 4-bar Wi-Fi signal strength meter (reflects actual nifm signal strength 0..3!)
     const nxui::Color wifiCol = status.wifiConnected
         ? nxui::Color(0x49B6F7FFu)
         : pal.textMuted;
-    drawGlyphCentered(ren, fonts.icons, status.wifiConnected ? icon::kWifi : icon::kWifiOff,
-                      {rx + 10.f, cy}, wifiCol, 20.f);
-    rx += 32.f;
+    drawWifiSignal(ren, rx, cy, status.wifiConnected, status.wifiStrength, wifiCol, pal.textMuted);
+    rx += 31.f;
 
-    // Battery icon + %
+    // Live proportional Switch-style horizontal Battery gauge + %
     const nxui::Color battCol = status.charging
         ? nxui::Color(0xF6B338FFu)
         : (status.batteryPercent <= 15 ? nxui::Color(0xF25C68FFu) : pal.accentMint);
-    drawGlyphCentered(ren, fonts.icons, status.charging ? icon::kBatteryChg : icon::kBattery,
-                      {rx + 10.f, cy}, battCol, 20.f);
-    rx += 22.f;
+    const nxui::Color battFrame = pal.isDark
+        ? nxui::Color(1.f, 1.f, 1.f, 0.72f)
+        : nxui::Color(0.18f, 0.22f, 0.30f, 0.72f);
+    drawBatteryGauge(ren, rx, cy, status.batteryPercent, status.charging, battCol, battFrame);
+    rx += 32.f;
     ren.drawText(battStr, {rx, cy - battSz.y * 0.5f - 0.5f}, &fonts.small, pal.textSecondary);
     rx += battSz.x + 14.f;
 
@@ -1062,79 +1876,181 @@ DockLayout computeDockLayout(float screenW, float screenH) {
     return out;
 }
 
+void drawDockSlotPod(nxui::Renderer& ren, const nxui::Rect& ir,
+                     const DockRenderSlot& slot, bool active,
+                     HomeLayoutMode layoutMode, VisualMode visualMode,
+                     const ChrysalisPalette& pal, ChrysalisFonts& fonts,
+                     bool showUpdateBadge, int overrideDockStyle) {
+    // 1. Custom Homebrew .nro app shortcut: circular real app icon inside a crisp glossy rim!
+    if (slot.action == DockAction::HomebrewApp) {
+        const float r = ir.width * 0.5f;
+        ren.drawCircle({ir.center().x, ir.center().y + 1.5f}, r, nxui::Color(0.f, 0.f, 0.f, 0.28f));
+        if (slot.customIcon && slot.customIcon->valid()) {
+            drawTextureCoverRounded(ren, slot.customIcon, ir, r);
+            ren.drawRoundedRectOutline(ir, nxui::Color(1.f, 1.f, 1.f, 0.52f), r, 1.6f);
+        } else {
+            ren.drawCircle(ir.center(), r, nxui::Color(0x1EC98EFFu));
+            ren.drawRoundedRectOutline(ir, nxui::Color(1.f, 1.f, 1.f, 0.45f), r, 1.4f);
+            const std::string init = utf8Initials(slot.label.empty() ? "HB" : slot.label);
+            if (fonts.small.valid() && !init.empty()) {
+                const nxui::Vec2 sz = fonts.small.measure(init);
+                ren.drawText(init, {ir.center().x - sz.x * 0.5f, ir.center().y - sz.y * 0.5f - 0.5f},
+                             &fonts.small, nxui::Color::white());
+            } else {
+                drawGlyphCentered(ren, fonts.icons, icon::kCode, ir.center(), nxui::Color::white(),
+                                  active ? 22.f : 19.f);
+            }
+        }
+        return;
+    }
+
+    // 2. Sculpted 2x Retina pods for primary built-in actions, sleek color pods for bonus actions
+    uint32_t glyph = icon::kApps;
+    nxui::Color bg = pal.accentMint;
+    nxui::Color fg = nxui::Color::white();
+    bool hasPod = true;
+    UiIconId pod = UiIconId::DockHome;
+
+    switch (slot.action) {
+        case DockAction::Home:
+            glyph = icon::kApps; bg = pal.accentMint.withAlpha(0.22f); fg = pal.accentMint;
+            pod = UiIconId::DockHome;
+            break;
+        case DockAction::LayoutCycle:
+            bg = nxui::Color(0x557CF8FFu);
+            switch (layoutMode) {
+                case HomeLayoutMode::HeroShelf:    glyph = icon::kGridView;   pod = UiIconId::DockGrid;      break;
+                case HomeLayoutMode::FullGrid:     glyph = icon::kHeroView;   pod = UiIconId::DockCoverFlow; break;
+                case HomeLayoutMode::CinemaCovers: glyph = icon::kFullscreen; pod = UiIconId::DockHero;      break;
+                case HomeLayoutMode::DeckStage:    glyph = icon::kHeroView;   pod = UiIconId::DockHero;      break;
+            }
+            break;
+        case DockAction::Snapshots:
+            glyph = icon::kSnapshots; bg = nxui::Color(0xFF6B8BFFu); pod = UiIconId::DockSnapshots;
+            break;
+        case DockAction::Eshop:
+            glyph = icon::kEshop; bg = nxui::Color(0xFF7B24FFu); pod = UiIconId::DockEshop;
+            break;
+        case DockAction::Browser:
+            glyph = icon::kBrowser; bg = nxui::Color(0x2D8CFFFFu); pod = UiIconId::DockBrowser;
+            break;
+        case DockAction::Music:
+            glyph = icon::kMusic; bg = nxui::Color(0xFF3E52FFu); pod = UiIconId::DockYtMusic;
+            break;
+        case DockAction::VisualMode:
+            bg = nxui::Color(0x8C62F8FFu);
+            if (visualMode == VisualMode::Light) {
+                glyph = icon::kSun;  pod = UiIconId::DockVisualLight;
+            } else if (visualMode == VisualMode::Dark) {
+                glyph = icon::kMoon; pod = UiIconId::DockVisualDark;
+            } else {
+                glyph = icon::kBlur; pod = UiIconId::DockVisualGlass;
+            }
+            break;
+        case DockAction::Settings:
+            glyph = icon::kSettings; bg = nxui::Color(0x24C992FFu); pod = UiIconId::DockSettings;
+            break;
+        case DockAction::PowerMenu:
+            glyph = icon::kPower; bg = nxui::Color(0xE84C5CFFu); hasPod = false;
+            break;
+        case DockAction::PickForMe:
+            glyph = icon::kShuffle; bg = nxui::Color(0xA45CEEFFu); hasPod = false;
+            break;
+        case DockAction::ActivityLog:
+            glyph = icon::kBarChart; bg = nxui::Color(0x24A8D8FFu); hasPod = false;
+            break;
+        case DockAction::QuickDrawer:
+            glyph = icon::kTune; bg = nxui::Color(0x4E74E8FFu); hasPod = false;
+            break;
+        default:
+            break;
+    }
+
+    const int effDockStyle = (overrideDockStyle >= 0) ? overrideDockStyle : s_dockIconStyle;
+    if (effDockStyle == 1) {
+        // Authentic Classic Old Chrysalis bottom dock icons: clean flat circle + crisp Material glyph
+        const float r = ir.width * 0.5f;
+        const nxui::Color flatBg = (slot.action == DockAction::Home) ? pal.accentMint.withAlpha(0.18f) : bg;
+        ren.drawCircle(ir.center(), r, flatBg);
+        drawGlyphCentered(ren, fonts.icons, glyph, ir.center(), fg,
+                          std::min(active ? 24.f : 21.f, ir.width * 0.54f));
+    } else if (!hasPod || !drawUiIconContain(ren, pod, ir.expanded(1.f), nxui::Color::white())) {
+        const float r = ir.width * 0.5f;
+        ren.drawCircle({ir.center().x, ir.center().y + 1.5f}, r, nxui::Color(0.f, 0.f, 0.f, 0.24f));
+        ren.drawCircle(ir.center(), r, bg);
+        ren.drawRoundedRectOutline(ir, nxui::Color(1.f, 1.f, 1.f, 0.40f), r, 1.4f);
+        drawGlyphCentered(ren, fonts.icons, glyph, ir.center(), fg, std::min(active ? 23.f : 20.f, ir.width * 0.52f));
+    }
+
+    if (slot.action == DockAction::Settings && showUpdateBadge) {
+        const nxui::Vec2 bc{ir.right() - 4.5f, ir.y + 4.5f};
+        ren.drawCircle(bc, 6.8f, pal.cardBg);
+        ren.drawCircle(bc, 5.0f, nxui::Color(0xFF5A6EFFu));
+    }
+}
+
 void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
                     int focusedIdx, bool dockFocused,
                     HomeLayoutMode layoutMode, VisualMode visualMode,
                     const ChrysalisPalette& pal, ChrysalisFonts& fonts, int glassTarget,
                     const DockIconSet* dockIcons,
-                    bool settingsBadge) {
+                    bool settingsBadge,
+                    const DockRenderSlot* customSlots) {
     drawSurface(ren, layout.pillRect, layout.pillRect.height * 0.5f, pal, glassTarget,
                 pal.useLiquidGlass ? nullptr : &pal.dockBg);
 
-    struct DockSpec {
-        uint32_t glyph;
-        nxui::Color bg;
-        nxui::Color fg;
-        int iconIdx;
-        const char* label;
+    static const DockAction kDefaultActions[8] = {
+        DockAction::Home, DockAction::LayoutCycle, DockAction::Snapshots, DockAction::Eshop,
+        DockAction::Browser, DockAction::Music, DockAction::VisualMode, DockAction::Settings,
     };
 
-    const uint32_t modeGlyph = (visualMode == VisualMode::Light) ? icon::kSun
-                             : (visualMode == VisualMode::Dark)  ? icon::kMoon
-                                                                 : icon::kBlur;
-
-    uint32_t layoutGlyph = icon::kGridView;
     const char* layoutLabel = "Grid View";
-    int layoutIconIdx = 1;
     switch (layoutMode) {
-        case HomeLayoutMode::HeroShelf:
-            layoutGlyph = icon::kGridView;   layoutLabel = "Grid View";   layoutIconIdx = 1; break;
-        case HomeLayoutMode::FullGrid:
-            layoutGlyph = icon::kHeroView;   layoutLabel = "Cover Flow";  layoutIconIdx = 2; break;
-        case HomeLayoutMode::CinemaCovers:
-            layoutGlyph = icon::kFullscreen; layoutLabel = "PlayStation (Top)"; layoutIconIdx = 2; break;
-        case HomeLayoutMode::DeckStage:
-            layoutGlyph = icon::kHeroView;   layoutLabel = "Hero View";   layoutIconIdx = 2; break;
+        case HomeLayoutMode::HeroShelf:    layoutLabel = "Grid View";         break;
+        case HomeLayoutMode::FullGrid:     layoutLabel = "Cover Flow";        break;
+        case HomeLayoutMode::CinemaCovers: layoutLabel = "PlayStation (Top)"; break;
+        case HomeLayoutMode::DeckStage:    layoutLabel = "Hero View";         break;
     }
-
-    const DockSpec specs[8] = {
-        {icon::kApps,      pal.accentMint.withAlpha(0.18f), pal.accentMint,       0, "Home"},
-        {layoutGlyph,      nxui::Color(0x557CF8FFu),        nxui::Color::white(), layoutIconIdx, layoutLabel},
-        {icon::kSnapshots,    nxui::Color(0xFF6B8BFFu),        nxui::Color::white(), 3, "Snapshots"},
-        {icon::kEshop,     nxui::Color(0xFF7B24FFu),        nxui::Color::white(), 4, "Nintendo eShop"},
-        {icon::kBrowser,   nxui::Color(0x2D8CFFFFu),        nxui::Color::white(), 5, "Web Browser"},
-        {icon::kMusic,     nxui::Color(0xFF3E52FFu),        nxui::Color::white(), 8, "YouTube Music"},
-        {modeGlyph,        nxui::Color(0x8C62F8FFu),        nxui::Color::white(), 6, "Visual Mode"},
-        {icon::kSettings,  nxui::Color(0x24C992FFu),        nxui::Color::white(), 7, "Settings"},
-    };
 
     (void)dockIcons;
     for (int i = 0; i < 8; ++i) {
+        DockRenderSlot slot{};
+        if (customSlots) {
+            slot = customSlots[i];
+        } else {
+            slot.action = kDefaultActions[i];
+        }
+
+        std::string tipLabel = slot.label;
+        if (tipLabel.empty()) {
+            if (slot.action == DockAction::LayoutCycle) {
+                tipLabel = layoutLabel;
+            } else {
+                tipLabel = Config::dockActionName(slot.action);
+            }
+        }
+
         const bool active = dockFocused && (focusedIdx == i);
         nxui::Rect ir = active ? layout.itemRects[i].expanded(3.5f) : layout.itemRects[i];
         if (active) ir.y -= 2.5f;
 
-        ren.drawCircle(ir.center(), ir.width * 0.5f, specs[i].bg);
-        drawGlyphCentered(ren, fonts.icons, specs[i].glyph, ir.center(), specs[i].fg,
-                          active ? 24.f : 21.f);
-        if (i == 7 && settingsBadge) {
-            const nxui::Vec2 bc{ir.right() - 4.5f, ir.y + 4.5f};
-            ren.drawCircle(bc, 6.8f, pal.cardBg);
-            ren.drawCircle(bc, 5.0f, nxui::Color(0xFF5A6EFFu));
-        }
+        drawDockSlotPod(ren, ir, slot, active, layoutMode, visualMode, pal, fonts, settingsBadge);
+
         if (active) {
             ren.drawRoundedRectOutline(ir.expanded(2.f), pal.accentMint,
                                        (ir.width + 4.f) * 0.5f, 3.2f);
         }
 
         // Cute floating 3DS/Wii U tooltip pill right above focused dock icon!
-        if (active) {
-            nxui::Vec2 lsz = fonts.micro.measure(specs[i].label);
+        if (active && !tipLabel.empty()) {
+            const std::string fit = ellipsize(tipLabel, fonts.micro, 180.f);
+            nxui::Vec2 lsz = fonts.micro.measure(fit);
             const float tw = lsz.x + 18.f;
-            const nxui::Rect tip{ir.center().x - tw * 0.5f, layout.pillRect.y - 29.f, tw, 23.f};
+            const float tx = std::clamp(ir.center().x - tw * 0.5f, 16.f, 1280.f - tw - 16.f);
+            const nxui::Rect tip{tx, layout.pillRect.y - 29.f, tw, 23.f};
             ren.drawRoundedRect(tip, nxui::Color(0x161B24E6u), 11.5f);
             ren.drawRoundedRectOutline(tip, pal.accentMint.withAlpha(0.8f), 11.5f, 1.f);
-            ren.drawText(specs[i].label, {tip.center().x - lsz.x * 0.5f, tip.center().y - lsz.y * 0.5f - 0.5f},
+            ren.drawText(fit, {tip.center().x - lsz.x * 0.5f, tip.center().y - lsz.y * 0.5f - 0.5f},
                          &fonts.micro, nxui::Color::white());
         }
     }
@@ -1149,6 +2065,47 @@ void drawPlatformMicroBadge(nxui::Renderer& r, nxui::Font& font,
                             const std::string& platformTag,
                             bool isHomebrew, bool isRetro) {
     const PlatformBadgeStyle st = resolvePlatformBadge(platformTag, isHomebrew, isRetro);
+    const nxui::Texture* badgeAtlas = nullptr;
+    const PlatformBadgeSprite* sp = activePlatformSprite(st.logoId, badgeAtlas);
+
+    if (sp && badgeAtlas && badgeAtlas->valid() && sp->w > 0 && sp->h > 0) {
+        const float aspect = static_cast<float>(sp->w) / static_cast<float>(sp->h);
+        const bool isCompactMark = (aspect < 1.55f);
+        const float bh = 20.f;
+        const float rad = 6.5f;
+        const float maxLogoH = isCompactMark ? 14.5f : 13.5f;
+        const float maxLogoW = (s_badgeStyle == 0 && isCompactMark) ? 17.5f : 54.f;
+        const float drawW = std::min(maxLogoW, maxLogoH * aspect);
+        const float drawH = drawW / aspect;
+        const float padX  = isCompactMark ? 4.5f : 5.5f;
+        const float bw    = std::max(22.f, std::ceil(drawW + padX * 2.f));
+        const nxui::Rect badge{x, y, bw, bh};
+
+        // Crisp drop shadow + dark frosted glass (Color style/emblems) OR platform-colored pill (White style/emblems)
+        r.drawRoundedRect({badge.x, badge.y + 1.5f, badge.width, badge.height},
+                          nxui::Color(0.f, 0.f, 0.f, 0.38f), rad);
+        if (sp->bgMode == 0) {
+            r.drawRoundedRect(badge, nxui::Color(0x12151FE6u), rad);
+            r.drawRoundedRectOutline(badge, nxui::Color(1.f, 1.f, 1.f, 0.30f), rad, 1.f);
+        } else {
+            r.drawRoundedRect(badge, st.color, rad);
+            r.drawRoundedRectOutline(badge, nxui::Color(1.f, 1.f, 1.f, 0.44f), rad, 1.f);
+        }
+
+        const nxui::Rect src{
+            static_cast<float>(sp->x), static_cast<float>(sp->y),
+            static_cast<float>(sp->w), static_cast<float>(sp->h)
+        };
+        const nxui::Rect dst{
+            std::round(badge.center().x - drawW * 0.5f),
+            std::round(badge.center().y - drawH * 0.5f),
+            drawW, drawH
+        };
+        r.drawTextureSub(badgeAtlas, src, dst, nxui::Color::white());
+        return;
+    }
+
+    // Classic Text style (or graceful fallback if PNG atlas is absent / unknown platform)
     const nxui::Vec2 tsz = font.valid() ? font.measure(st.label) : nxui::Vec2{14.f, 11.f};
     const float sc = (tsz.y > 13.5f && tsz.y > 1.f) ? (11.5f / tsz.y) : 1.0f;
     const float bh = 18.f;
@@ -1711,18 +2668,35 @@ void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
     constexpr float kH = 28.f;
     constexpr float kRad = kH * 0.5f;
     constexpr float kCapH = 20.f;
+    constexpr float kSwGlyphPx = 19.f;
 
-    const nxui::Vec2 gsz = (hasGlyph && font.valid()) ? font.measure(glyph) : nxui::Vec2{};
-    const float gScale = (hasGlyph && gsz.y > 13.5f && gsz.y > 1.f) ? (12.f / gsz.y) : 1.0f;
-    const float capW = hasGlyph ? std::max(kCapH, gsz.x * gScale + 10.f) : 0.f;
+    uint32_t swCps[2] = {};
+    int nSwCp = (hasGlyph && s_swGlyphFont && s_swGlyphFont->valid())
+        ? resolveSwitchButtonGlyphs(glyph, swCps)
+        : 0;
+    float swW0 = 0.f, swW1 = 0.f;
+    if (nSwCp > 0) {
+        swW0 = measureSwitchGlyphWidth(*s_swGlyphFont, swCps[0], kSwGlyphPx);
+        swW1 = (nSwCp == 2) ? measureSwitchGlyphWidth(*s_swGlyphFont, swCps[1], kSwGlyphPx) : 0.f;
+        if (swW0 < 4.f || (nSwCp == 2 && swW1 < 4.f)) {
+            nSwCp = 0; // Fallback cleanly to text chip if glyph width is invalid
+        }
+    }
+
+    const nxui::Vec2 gsz = (hasGlyph && nSwCp == 0 && font.valid()) ? font.measure(glyph) : nxui::Vec2{};
+    const float gScale = (hasGlyph && nSwCp == 0 && gsz.y > 13.5f && gsz.y > 1.f) ? (12.f / gsz.y) : 1.0f;
+    const float swGap = (nSwCp == 2) ? 2.5f : 0.f;
+    const float capW = !hasGlyph ? 0.f
+                     : (nSwCp > 0 ? std::ceil(std::max(19.f, swW0 + swGap + swW1))
+                     : std::max(kCapH, gsz.x * gScale + 10.f));
 
     const nxui::Vec2 lsz = (hasLabel && font.valid()) ? font.measure(label) : nxui::Vec2{};
     const float lScale = (hasLabel && lsz.y > 16.f && lsz.y > 1.f) ? (14.f / lsz.y) : 1.0f;
     const float lblW = hasLabel ? (lsz.x * lScale) : 0.f;
 
-    const float padL = hasGlyph ? 5.f : 12.f;
-    const float gap  = (hasGlyph && hasLabel) ? 7.f : 0.f;
-    const float padR = hasLabel ? 12.f : 5.f;
+    const float padL = hasGlyph ? (nSwCp > 0 ? 7.f : 5.f) : 12.f;
+    const float gap  = (hasGlyph && hasLabel) ? (nSwCp > 0 ? 6.f : 7.f) : 0.f;
+    const float padR = hasLabel ? 12.f : 7.f;
     const float totalW = padL + capW + gap + lblW + padR;
     if (outWidth) *outWidth = totalW;
 
@@ -1734,13 +2708,26 @@ void drawButtonHintPill(nxui::Renderer& r, nxui::Font& font,
 
     float cx = x + padL;
     if (hasGlyph) {
-        const nxui::Rect cap{cx, pill.center().y - kCapH * 0.5f, capW, kCapH};
-        r.drawRoundedRect(cap, pal.btnBadgeBg, kCapH * 0.5f);
-        if (font.valid()) {
-            r.drawText(glyph,
-                       {cap.center().x - (gsz.x * gScale) * 0.5f,
-                        cap.center().y - (gsz.y * gScale) * 0.5f - 0.5f},
-                       &font, pal.btnBadgeText, gScale);
+        if (nSwCp > 0) {
+            const nxui::Color gCol = pal.isDark
+                ? nxui::Color(0xF0F5FFECu)
+                : nxui::Color(0x283042ECu);
+            if (nSwCp == 1) {
+                drawGlyphCentered(r, *s_swGlyphFont, swCps[0], {cx + capW * 0.5f, pill.center().y - 0.5f}, gCol, kSwGlyphPx);
+            } else {
+                const float startX = cx + (capW - (swW0 + swGap + swW1)) * 0.5f;
+                drawGlyphCentered(r, *s_swGlyphFont, swCps[0], {startX + swW0 * 0.5f, pill.center().y - 0.5f}, gCol, kSwGlyphPx);
+                drawGlyphCentered(r, *s_swGlyphFont, swCps[1], {startX + swW0 + swGap + swW1 * 0.5f, pill.center().y - 0.5f}, gCol, kSwGlyphPx);
+            }
+        } else {
+            const nxui::Rect cap{cx, pill.center().y - kCapH * 0.5f, capW, kCapH};
+            r.drawRoundedRect(cap, pal.btnBadgeBg, kCapH * 0.5f);
+            if (font.valid()) {
+                r.drawText(glyph,
+                           {cap.center().x - (gsz.x * gScale) * 0.5f,
+                            cap.center().y - (gsz.y * gScale) * 0.5f - 0.5f},
+                           &font, pal.btnBadgeText, gScale);
+            }
         }
         cx += capW + gap;
     }
@@ -1903,13 +2890,8 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
         drawPlatformMicroBadge(r, font, inner.x + 7.f, inner.y + 7.f, platformTag, isHb, isRetro);
     }
 
-    // Top-right compact completion status badge (zero overlap with top-left platform badge)
-    if (gameStatus >= 1 && gameStatus <= 5) {
-        StatusBadgeMetrics sm{};
-        if (resolveStatusBadge(font, gameStatus, true, sm)) {
-            drawGameStatusBadge(r, font, inner.right() - sm.width - 7.f, inner.y + 7.f, gameStatus, true);
-        }
-    }
+    // Keep Cover Flow artwork clean: completion status is rendered full-size in the info bar below
+    (void)gameStatus;
 
     // Bottom badges & title
     if (suspended) {

@@ -220,13 +220,22 @@ bool ChrysalisApp::onCreate() {
     {
         PlFontData extFont{};
         if (R_SUCCEEDED(plGetSharedFontByType(&extFont, PlSharedFontType_NintendoExt)) &&
-            extFont.address && extFont.size > 0) {
-            m_fonts.swGlyphs.loadFromMemory(gpu, ren, extFont.address, extFont.size, 22);
+            extFont.address && extFont.size > 0 &&
+            m_fonts.swGlyphs.loadFromMemory(gpu, ren, extFont.address, extFont.size, 22)) {
+            m_fonts.swGlyphsNative = true;
         }
         if (!m_fonts.swGlyphs.valid()) {
+            m_fonts.swGlyphsNative = false;
             loadFont(m_fonts.swGlyphs, "fonts/DejaVuSans.ttf", 22, false);
         }
+        draw::setNativeSwitchGlyphFont(m_fonts.swGlyphsNative ? &m_fonts.swGlyphs : nullptr);
     }
+
+    // Load compact 2x Retina UI/Dock icon atlas & active platform logo atlas (~1.4 MiB total VRAM)
+    if (m_uiIconAtlas.loadFromFile(gpu, ren, assetPath("icons/ui_icons_atlas.png"), /*maxSide=*/0)) {
+        draw::setUiIconAtlas(&m_uiIconAtlas);
+    }
+    reloadPlatformBadgeAtlas();
 
     // CardsNX pattern: defer SDL2 audout opening until after first frames & unlock
     // Wire SFX Pack, Cozy Ambient BGM, and decoupled Media Volume up front!
@@ -287,6 +296,12 @@ bool ChrysalisApp::onCreate() {
 
     m_dockLayout = draw::computeDockLayout(kScreenW, kScreenH);
     rebuildVisibleList(false);
+
+    // Launch serene Setup Wizard once on fresh installs and pre-2.3.0 upgrades (never during Safe Mode or suspended app)
+    if (!m_cfg.setupCompleted && !m_safeModeRecovery && !m_daemon.hasSuspendedApp()) {
+        m_lockScreenOpen = false;
+        openSetupWizard(false);
+    }
     return true;
 }
 
@@ -329,6 +344,14 @@ void ChrysalisApp::onDestroy() {
     m_audio.requestStop();
 
     if (DaemonBridge::isQLaunchBuild()) {
+        if (m_sysSet.btGamepadPairing) {
+            m_daemon.setBluetoothGamepadPairing(false);
+            m_sysSet.btGamepadPairing = false;
+        }
+        if (m_sysSet.btAudioDiscovering) {
+            m_daemon.setBluetoothAudioDiscovering(false);
+            m_sysSet.btAudioDiscovering = false;
+        }
         m_daemon.notifyMenuClosing();
     }
 
@@ -344,6 +367,11 @@ void ChrysalisApp::onDestroy() {
     const long long msWall = measure([&] {
         if (m_lockWallThread.joinable()) m_lockWallThread.join();
         m_lockWallpaperTex.reset();
+        draw::setPlatformBadgeAtlases(nullptr, nullptr, nullptr, 3, -1);
+        draw::setUiIconAtlas(nullptr);
+        draw::setNativeSwitchGlyphFont(nullptr);
+        for (auto& t : m_badgeAtlases) t = nxui::Texture{};
+        m_uiIconAtlas = nxui::Texture{};
         m_theme.shutdown();
     });
     const long long msUtil = measure([&] {
@@ -416,6 +444,161 @@ const LibraryEntry* ChrysalisApp::selectedEntry() const {
     if (m_visible.empty()) return nullptr;
     int idx = std::clamp(m_selectedIndex, 0, static_cast<int>(m_visible.size()) - 1);
     return m_visible[idx];
+}
+
+void ChrysalisApp::reloadPlatformBadgeAtlas() {
+    static constexpr const char* kAtlasFiles[3] = {
+        "icons/platform_badges_emblem.png",
+        "icons/platform_badges_color.png",
+        "icons/platform_badges_white.png",
+    };
+
+    const int tileStyle   = std::clamp(m_cfg.platformBadgeStyle, 0, 3);
+    const int folderCover = std::clamp(m_cfg.folderCoverStyle, 0, 3);
+    const int folderAtlas = (folderCover >= 1 && folderCover <= 3) ? (folderCover - 1) : -1;
+
+    // Determine which of the 3 atlases are actively needed right now:
+    // - Style 0 (Compact default): Emblem for tile badges + Full-Color HD for retro headers + White HD for Switch header!
+    // - Style 1 (Full-Color HD): Color HD atlas
+    // - Style 2 (Minimal White HD): White HD atlas
+    // - Standalone Folder Cover Icon (1..3): adds its chosen atlas if different
+    bool need[3] = {false, false, false};
+    if (tileStyle == 0) {
+        need[0] = true;
+        need[1] = true;
+        need[2] = true;
+    } else if (tileStyle == 1) {
+        need[1] = true;
+    } else if (tileStyle == 2) {
+        need[2] = true;
+    }
+    if (folderAtlas >= 0 && folderAtlas <= 2) {
+        need[folderAtlas] = true;
+    }
+
+    draw::setPlatformBadgeAtlases(nullptr, nullptr, nullptr, tileStyle, folderAtlas);
+    for (int i = 0; i < 3; ++i) {
+        if (need[i]) {
+            if (!m_badgeAtlases[i].valid()) {
+                nxui::Texture nextTex;
+                if (nextTex.loadFromFile(app().gpu(), app().renderer(), assetPath(kAtlasFiles[i]), /*maxSide=*/0)) {
+                    m_badgeAtlases[i] = std::move(nextTex);
+                }
+            }
+        } else if (m_badgeAtlases[i].valid()) {
+            m_badgeAtlases[i] = nxui::Texture{};
+        }
+    }
+    draw::setPlatformBadgeAtlases(&m_badgeAtlases[0], &m_badgeAtlases[1], &m_badgeAtlases[2],
+                                  tileStyle, folderAtlas);
+    draw::setDockIconStyle(m_cfg.dockIconStyle);
+}
+
+void ChrysalisApp::openFolderEntry(const LibraryEntry& folder) {
+    const std::string folderId = folder.folderId;
+    m_activeFolder = folderId;
+    // Mark current folder tile as already hovered so returning via B doesn't re-fire hover immediately
+    m_consoleHoverKey = folder.key;
+    m_consoleHoverSlug.clear();
+    m_consoleHoverTimer = 0.f;
+    m_consoleHoverFired = true;
+
+    rebuildVisibleList(false);
+    m_targetScrollX = 0.f;
+    m_targetGridScrollY = 0.f;
+    m_deckTargetScrollX = 0.f;
+
+    bool playedConsole = false;
+    if (m_cfg.consoleFolderSounds && !m_safeModeRecovery) {
+        const std::string slug = m_audio.resolveConsoleSlugForFolder(folderId);
+        if (!slug.empty()) {
+            playedConsole = m_audio.playConsoleSound(slug, /*isEnter=*/true);
+            m_audio.setConsoleFolderBgm(slug);
+            m_consoleBgmActiveSlug = slug;
+        }
+    }
+    if (!playedConsole) {
+        m_audio.play(SoundId::Folder);
+    }
+    triggerHapticTick(0.08f, 14);
+}
+
+void ChrysalisApp::updateConsoleFolderAudio(float dt) {
+    // 1. Keep per-folder custom BGM 100% synchronized with m_activeFolder on EVERY exit path!
+    std::string desiredBgmSlug;
+    if (m_cfg.consoleFolderSounds && !m_safeModeRecovery && !m_activeFolder.empty()) {
+        desiredBgmSlug = m_audio.resolveConsoleSlugForFolder(m_activeFolder);
+    }
+    if (desiredBgmSlug != m_consoleBgmActiveSlug) {
+        const bool exitedFolder = (!m_consoleBgmActiveSlug.empty() && desiredBgmSlug.empty());
+        m_consoleBgmActiveSlug = desiredBgmSlug;
+        m_audio.setConsoleFolderBgm(desiredBgmSlug);
+        if (exitedFolder) {
+            m_audio.stopConsoleSfx();
+            if (const LibraryEntry* sel = selectedEntry()) {
+                m_consoleHoverKey = sel->key;
+                m_consoleHoverFired = true;
+            }
+            m_consoleHoverTimer = 0.f;
+            m_consoleHoverSlug.clear();
+        }
+    }
+
+    // 2. Debounced Outside (Hover) signature sound when highlighting a main-console folder tile on HOME root
+    const bool eligible =
+        m_cfg.consoleFolderSounds && !m_safeModeRecovery && m_audio.isReady() &&
+        !m_sleeping && !m_lockScreenOpen && !m_bootChimePending &&
+        m_screen == ActiveScreen::Home && m_activeFolder.empty() && m_searchQuery.empty() &&
+        !m_dockFocused && !m_categoryBarFocused && !m_movingIcon &&
+        m_overlay == OverlayScreen::None && !m_settingsOpen && !m_socialOpen && !m_musicOpen;
+
+    if (!eligible) {
+        if (m_consoleHoverTimer > 0.f) {
+            m_consoleHoverTimer = 0.f;
+            m_consoleHoverSlug.clear();
+        }
+        return;
+    }
+
+    const LibraryEntry* sel = selectedEntry();
+    const std::string curKey = sel ? sel->key : std::string{};
+    if (!m_consoleHoverPrimed) {
+        // Don't auto-fire on boot frame 0 before user actually navigates!
+        m_consoleHoverPrimed = true;
+        m_consoleHoverKey = curKey;
+        m_consoleHoverFired = true;
+        m_consoleHoverTimer = 0.f;
+        m_consoleHoverSlug.clear();
+        return;
+    }
+
+    if (curKey != m_consoleHoverKey) {
+        m_consoleHoverKey = curKey;
+        m_consoleHoverFired = false;
+        m_consoleHoverTimer = 0.f;
+        m_consoleHoverSlug.clear();
+        m_audio.stopConsoleSfx();
+
+        if (sel && sel->kind == EntryKind::Folder) {
+            const std::string slug = m_audio.resolveConsoleSlugForFolder(sel->folderId);
+            if (!slug.empty()) {
+                m_consoleHoverSlug = slug;
+                m_consoleHoverTimer = 0.20f; // Crisp 200ms debounce so fast scrolling stays silent!
+            }
+        }
+        return;
+    }
+
+    if (!m_consoleHoverFired && m_consoleHoverTimer > 0.f) {
+        m_consoleHoverTimer -= dt;
+        if (m_consoleHoverTimer <= 0.f) {
+            m_consoleHoverTimer = 0.f;
+            m_consoleHoverFired = true;
+            if (!m_consoleHoverSlug.empty()) {
+                m_audio.playConsoleSound(m_consoleHoverSlug, /*isEnter=*/false);
+            }
+        }
+    }
 }
 
 bool ChrysalisApp::isEntrySuspended(const LibraryEntry& e) const {
@@ -492,7 +675,8 @@ bool ChrysalisApp::wantsActiveFrameRate() const {
         }
     }
 
-    // Pick-for-Me roulette spin / reveal animation
+    // Pick-for-Me roulette & First-Time Setup Wizard ambient motion / live QR polling
+    if (m_overlay == OverlayScreen::SetupWizard) return true;
     if (m_overlay == OverlayScreen::PickForMe && (m_pickSpinning || (m_pickWinnerIdx >= 0 && m_pickRevealAnim < 0.99f))) {
         return true;
     }
@@ -504,9 +688,11 @@ bool ChrysalisApp::wantsActiveFrameRate() const {
     if (m_cfg.oledIdleDim && m_idleSeconds > 90.f && m_oledDimAlpha < 0.515f) return true;
     if (m_oledDimAlpha > 0.005f && m_idleSeconds < 90.f) return true;
 
-    // Active temporary banners, move mode bob, charge rings, haptic pulse
+    // Active temporary banners, move mode bob, charge rings, haptic pulse, console hover debounce/synth, gleam/folder anim
     if (m_toastTimer > 0.f || m_greetingTimer > 0.f || m_discordAlertTimer > 0.f ||
-        m_companionEventFlash > 0.f ||
+        m_companionEventFlash > 0.f || m_consoleHoverTimer > 0.f ||
+        m_audio.hasPendingAsyncWork() ||
+        m_tileGleamTimer > 0.005f || m_folderTransAnim < 0.995f ||
         m_movingIcon || m_holdAActive || m_touchHoldTileIdx >= 0 ||
         m_hapticTimer > 0.f || m_ctrlRumbleTimer > 0.f) {
         return true;
@@ -935,7 +1121,7 @@ void ChrysalisApp::rebuildFolderPeekCache() {
 
 std::vector<const nxui::Texture*> ChrysalisApp::collectFolderPeekIcons(const LibraryEntry& folder) {
     std::vector<const nxui::Texture*> out;
-    if (!m_cfg.folderPeekIcons || folder.kind != EntryKind::Folder || folder.folderId.empty()) {
+    if (m_cfg.folderCoverStyle != 0 || folder.kind != EntryKind::Folder || folder.folderId.empty()) {
         return out;
     }
     auto it = m_folderPeekEntries.find(folder.folderId);
@@ -1575,6 +1761,8 @@ void ChrysalisApp::updateAutoDayNightTheme() {
 // ═════════════════════════════════════════════════════════════════════════════
 
 void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountUid* forcedUid) {
+    m_audio.stopConsoleSfx();
+    m_consoleHoverTimer = 0.f;
     // 1. 3DS Gift Wrap unwrap on first open
     if (m_cfg.giftWrapNewInstalls && entry.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(entry.key)) {
         m_cfg.markGiftSeen(entry.key);
@@ -1784,6 +1972,10 @@ void ChrysalisApp::enterSleepState() {
         m_overlay = OverlayScreen::None;
         m_quickDrawerSlide = 0.f;
         m_quickActAnim = 0.f;
+    } else if (m_overlay == OverlayScreen::SetupWizard &&
+               m_discord.state() == DiscordService::State::QrLogin) {
+        m_discord.cancelQrLogin();
+        m_setupQrStarted = false;
     }
     m_holdAActive = false;
     m_touchHoldTileIdx = -1;
@@ -1940,6 +2132,14 @@ void ChrysalisApp::processDaemonNotifications() {
                         m_ctrlRumbleTimer = 0.f;
                         triggerTestRumble(-1);
                     }
+                    if (m_sysSet.btGamepadPairing && DaemonBridge::isQLaunchBuild()) {
+                        m_daemon.setBluetoothGamepadPairing(false);
+                        m_sysSet.btGamepadPairing = false;
+                        invalidateSettingsRowsCache();
+                    }
+                    if (m_overlay == OverlayScreen::SetupWizard) {
+                        closeSetupWizard(true);
+                    }
                     m_companion.stop();
                     m_overlay = OverlayScreen::None;
                     m_quickDrawerSlide = 0.f;
@@ -2068,6 +2268,25 @@ void ChrysalisApp::processDaemonNotifications() {
                 showToast("Horizon operation failed (error 0x" +
                           ([](uint32_t rc) { char b[16]; std::snprintf(b, sizeof(b), "%X", rc); return std::string(b); })(n.payload) + ")", 3.2f);
                 break;
+            case M::GamepadPairingStatus: {
+                const bool wasPairing = m_sysSet.btGamepadPairing;
+                m_sysSet.btGamepadPairing = false;
+                invalidateSettingsRowsCache();
+                if (n.payload == 1u) {
+                    m_audio.play(SoundId::ToggleOn);
+                    showToast("Wireless controller paired!", 2.8f);
+                } else if (n.payload == 2u) {
+                    m_audio.play(SoundId::Back);
+                    char hexBuf[24];
+                    std::snprintf(hexBuf, sizeof(hexBuf), "0x%X",
+                                  static_cast<unsigned>(n.app_id & 0xFFFFFFFFu));
+                    showToast(std::string("Bluetooth pairing failed (") + hexBuf + ")", 3.2f);
+                } else if (wasPairing) {
+                    showToast("Pairing timed out — if LEDs stopped flashing, it's already paired", 3.2f);
+                }
+                app().requestRedraw();
+                break;
+            }
             default:
                 break;
         }
@@ -2159,11 +2378,48 @@ void ChrysalisApp::openSnapshots(int startIndex, bool fullscreen) {
     m_audio.play(SoundId::OpenModal);
 }
 
+void ChrysalisApp::buildDockRenderSlots(draw::DockRenderSlot out[Config::kDockSlotCount]) {
+    for (int i = 0; i < Config::kDockSlotCount; ++i) {
+        const auto& cfgSlot = m_cfg.dockSlots[i];
+        out[i].action = cfgSlot.action;
+        out[i].label  = cfgSlot.label;
+        out[i].customIcon = nullptr;
+        if (cfgSlot.action == DockAction::HomebrewApp && !cfgSlot.nroPath.empty()) {
+            const std::string key = "nro:" + cfgSlot.nroPath;
+            if (LibraryEntry* ent = m_lib.findMutableByKey(key)) {
+                if (ent->iconTex && ent->iconTex->valid()) {
+                    out[i].customIcon = ent->iconTex.get();
+                } else if (!ent->iconRequested && !ent->iconFailed) {
+                    m_lib.requestIcon(*ent);
+                }
+                if (out[i].label.empty()) {
+                    out[i].label = LibraryManager::displayTitle(*ent, m_cfg);
+                }
+            }
+            if (out[i].label.empty()) {
+                out[i].label = std::filesystem::path(cfgSlot.nroPath).stem().string();
+            }
+        }
+    }
+}
+
+void ChrysalisApp::renderCustomBottomDock(nxui::Renderer& ren, const ChrysalisPalette& pal, int glassTarget) {
+    draw::DockRenderSlot slots[Config::kDockSlotCount]{};
+    buildDockRenderSlots(slots);
+    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
+    draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
+                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget,
+                         &m_dockIcons, updateBadge, slots);
+}
+
 void ChrysalisApp::activateDockItem(int idx) {
+    if (idx < 0 || idx >= Config::kDockSlotCount) return;
+    const DockSlotConfig slot = m_cfg.dockSlots[idx];
     m_audio.play(SoundId::Select);
     triggerHapticTick(0.07f, 14);
-    switch (idx) {
-        case 0:
+
+    switch (slot.action) {
+        case DockAction::Home:
             if (!m_activeFolder.empty() || !m_searchQuery.empty() || m_categoryFilter != CategoryFilter::All) {
                 m_activeFolder.clear();
                 m_searchQuery.clear();
@@ -2174,13 +2430,13 @@ void ChrysalisApp::activateDockItem(int idx) {
             m_dockFocused = false;
             showToast("All Games", 1.4f);
             break;
-        case 1:
+        case DockAction::LayoutCycle:
             cycleHomeLayout(1);
             break;
-        case 2:
+        case DockAction::Snapshots:
             openSnapshots();
             break;
-        case 3: {
+        case DockAction::Eshop: {
             AccountUid uid = m_sys.activeAccountUid();
             if (DaemonBridge::isQLaunchBuild()) {
                 if (m_daemon.launchShop(uid)) {
@@ -2196,7 +2452,7 @@ void ChrysalisApp::activateDockItem(int idx) {
             }
             break;
         }
-        case 4: {
+        case DockAction::Browser: {
             // Configurable Web Browser dock button (Settings -> Web Browser Button):
             // Supports Auto, Chromium NX (39-bit Full-RAM), BrowseNX, NetSurf, Brewser, or Built-in Applet.
             auto launchBuiltinBrowser = [&]() {
@@ -2381,14 +2637,52 @@ void ChrysalisApp::activateDockItem(int idx) {
             }
             break;
         }
-        case 5:
+        case DockAction::Music:
             openMusicOverlay();
             break;
-        case 6:
+        case DockAction::VisualMode:
             cycleVisualMode();
             break;
-        case 7:
+        case DockAction::Settings:
             openSettings(0);
+            break;
+        case DockAction::HomebrewApp: {
+            if (slot.nroPath.empty()) {
+                showToast("No Homebrew app assigned — configure in Dock Editor", 2.6f);
+                break;
+            }
+            const std::string key = "nro:" + slot.nroPath;
+            if (const LibraryEntry* existing = m_lib.findByKey(key)) {
+                launchSelectedEntry(*existing);
+                break;
+            }
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(slot.nroPath, ec) || ec) {
+                showToast("Homebrew app not found on SD — edit in Dock Editor", 2.8f);
+                break;
+            }
+            LibraryEntry tmp{};
+            tmp.kind    = EntryKind::HomebrewNro;
+            tmp.key     = key;
+            tmp.nroPath = slot.nroPath;
+            tmp.title   = slot.label.empty()
+                ? std::filesystem::path(slot.nroPath).stem().string()
+                : slot.label;
+            tmp.platform = "Homebrew";
+            launchSelectedEntry(tmp);
+            break;
+        }
+        case DockAction::PowerMenu:
+            openPowerMenu();
+            break;
+        case DockAction::PickForMe:
+            openPickForMe();
+            break;
+        case DockAction::ActivityLog:
+            openPlaytimeChartModal();
+            break;
+        case DockAction::QuickDrawer:
+            openQuickDrawer();
             break;
         default: break;
     }
@@ -2575,6 +2869,7 @@ void ChrysalisApp::onUpdate(float dt) {
     }
     m_audio.setExternalMusicActive(m_ytMusic.isActive() || m_snapshotsVideoOpen);
     m_audio.update();
+    updateConsoleFolderAudio(dt);
 
     // Play Boot / Wake Chime once audout finishes async initialization & Lock Screen is dismissed
     if (m_bootChimePending && m_audio.isReady() && !m_lockScreenOpen && !m_sleeping) {
@@ -2925,6 +3220,8 @@ void ChrysalisApp::onUpdate(float dt) {
             case OverlayScreen::HbUpdater:     handleHbUpdaterInput(nav, dt);     break;
             case OverlayScreen::Backups:       handleBackupsInput(nav, dt);       break;
             case OverlayScreen::PlaytimeChart: handlePlaytimeChartInput(nav, dt); break;
+            case OverlayScreen::DockEditor:    handleDockEditorInput(nav, dt);    break;
+            case OverlayScreen::SetupWizard:   handleSetupWizardInput(nav, dt);   break;
             default: m_overlay = OverlayScreen::None; break;
         }
     } else if (m_musicOpen) {
@@ -2943,11 +3240,23 @@ void ChrysalisApp::onUpdate(float dt) {
         handleSnapshotsInput(nav, dt);
     }
 
-    // Spring-physics tile pop (underdamped: zeta=0.72, omega=22) whenever focused index changes!
+    // Spring-physics tile pop (underdamped: zeta=0.72, omega=22) + specular gloss gleam on focus change!
     if (m_selectedIndex != m_springLastIdx) {
         m_springLastIdx = m_selectedIndex;
         m_tileSpringVal = 0.35f;
         m_tileSpringVel = 4.6f;
+        m_tileGleamTimer = 0.26f;
+    }
+    if (m_tileGleamTimer > 0.f) {
+        m_tileGleamTimer = std::max(0.f, m_tileGleamTimer - dt);
+    }
+    if (m_activeFolder != m_lastTrackedFolder) {
+        m_folderTransEntering = !m_activeFolder.empty();
+        m_folderTransAnim = 0.f;
+        m_lastTrackedFolder = m_activeFolder;
+    }
+    if (m_folderTransAnim < 1.f) {
+        m_folderTransAnim = std::min(1.f, m_folderTransAnim + dt * 5.8f);
     }
     {
         constexpr float kZeta = 0.72f;
@@ -3506,7 +3815,9 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
                 });
             return;
         }
-        activateDockItem(1);
+        m_audio.play(SoundId::Select);
+        triggerHapticTick(0.07f, 14);
+        cycleHomeLayout(1);
         return;
     }
     if (in.isDown(nxui::Button::Y)) {
@@ -3712,13 +4023,7 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
                 m_categoryBarFocused = false;
                 if (const LibraryEntry* sel = selectedEntry()) {
                     if (sel->kind == EntryKind::Folder) {
-                        m_activeFolder = sel->folderId;
-                        rebuildVisibleList(false);
-                        m_targetScrollX = 0.f;
-                        m_targetGridScrollY = 0.f;
-                        m_deckTargetScrollX = 0.f;
-                        m_audio.play(SoundId::Folder);
-                        triggerHapticTick(0.08f, 14);
+                        openFolderEntry(*sel);
                     } else {
                         launchSelectedEntry(*sel);
                     }
@@ -3737,7 +4042,9 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
             }
             if (m_heroLayoutBtnRect.width > 0.f && m_heroLayoutBtnRect.contains(tx, ty)) {
                 resetHoldState();
-                activateDockItem(1);
+                m_audio.play(SoundId::Select);
+                triggerHapticTick(0.07f, 14);
+                cycleHomeLayout(1);
                 return;
             }
         }
@@ -3788,13 +4095,7 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
                 if (m_selectedIndex == idx) {
                     auto* ent = m_visible[idx];
                     if (ent->kind == EntryKind::Folder) {
-                        m_activeFolder = ent->folderId;
-                        rebuildVisibleList(false);
-                        m_targetScrollX = 0.f;
-                        m_targetGridScrollY = 0.f;
-                        m_deckTargetScrollX = 0.f;
-                        m_audio.play(SoundId::Folder);
-                        triggerHapticTick(0.08f, 14);
+                        openFolderEntry(*ent);
                     } else {
                         launchSelectedEntry(*ent);
                     }
@@ -4019,13 +4320,7 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
             m_holdAKey.clear();
             if (const LibraryEntry* sel = selectedEntry(); sel && sel->key == key) {
                 if (sel->kind == EntryKind::Folder) {
-                    m_activeFolder = sel->folderId;
-                    rebuildVisibleList(false);
-                    m_targetScrollX = 0.f;
-                    m_targetGridScrollY = 0.f;
-                    m_deckTargetScrollX = 0.f;
-                    m_audio.play(SoundId::Folder);
-                    triggerHapticTick(0.08f, 14);
+                    openFolderEntry(*sel);
                 } else {
                     triggerHapticTick(0.08f, 14);
                     launchSelectedEntry(*sel);
@@ -4521,7 +4816,9 @@ void ChrysalisApp::onRender(nxui::Renderer& ren) {
         m_overlay == OverlayScreen::Sysmodules ||
         m_overlay == OverlayScreen::HbUpdater ||
         m_overlay == OverlayScreen::Backups ||
-        m_overlay == OverlayScreen::PlaytimeChart;
+        m_overlay == OverlayScreen::PlaytimeChart ||
+        m_overlay == OverlayScreen::DockEditor ||
+        m_overlay == OverlayScreen::SetupWizard;
     if (m_settingsSlide > 0.01f && !settingsOccluded) {
         renderSettingsDrawer(ren);
     }
@@ -4543,6 +4840,8 @@ void ChrysalisApp::onRender(nxui::Renderer& ren) {
         case OverlayScreen::HbUpdater:     renderHbUpdaterModal(ren);     break;
         case OverlayScreen::Backups:       renderBackupsModal(ren);       break;
         case OverlayScreen::PlaytimeChart: renderPlaytimeChartModal(ren); break;
+        case OverlayScreen::DockEditor:    renderDockEditorModal(ren);    break;
+        case OverlayScreen::SetupWizard:   renderSetupWizardModal(ren);   break;
         default: break;
     }
 
@@ -4678,8 +4977,18 @@ void ChrysalisApp::renderNowPlayingHomePill(nxui::Renderer& ren, int glassTarget
                              : (spActive ? nxui::Color(0x1ED760FFu) : pal.accentMint);
     ren.drawRoundedRectOutline(pill, accent.withAlpha(0.70f), pillH * 0.5f, 1.3f);
 
-    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
-                            {pill.x + 17.f, pill.center().y}, accent, 16.f);
+    bool drewBrand = false;
+    if (ytActive) {
+        drewBrand = draw::drawUiIconContain(ren, draw::UiIconId::BrandYtMusic,
+                                            {pill.x + 9.f, pill.center().y - 8.f, 16.f, 16.f}, accent);
+    } else if (spActive) {
+        drewBrand = draw::drawUiIconContain(ren, draw::UiIconId::BrandSpotify,
+                                            {pill.x + 9.f, pill.center().y - 8.f, 16.f, 16.f}, accent);
+    }
+    if (!drewBrand) {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
+                                {pill.x + 17.f, pill.center().y}, accent, 16.f);
+    }
     ren.drawText(ell, {pill.x + 30.f, pill.center().y - tsz.y * 0.5f - 0.5f},
                  &m_fonts.micro, pal.textPrimary);
 
@@ -4813,6 +5122,32 @@ void ChrysalisApp::renderMoveDockHints(nxui::Renderer& ren) {
     draw::drawButtonHintPill(ren, m_fonts.small, pal, rx + rw1 + 8.f, pillY, "B", "Cancel");
 }
 
+void ChrysalisApp::renderTopFolderOrSearchPill(nxui::Renderer& ren, int glassTarget) {
+    const auto& pal = m_theme.palette();
+    if (!m_searchQuery.empty()) {
+        std::string label = "Search: \"" + m_searchQuery + "\"";
+        label = draw::ellipsize(label, m_fonts.body, 330.f);
+        nxui::Vec2 sz = m_fonts.body.measure(label);
+        const float w = std::min(440.f, sz.x + 96.f);
+        const nxui::Rect pill{(kScreenW - w) * 0.5f, 18.f, w, 46.f};
+        draw::drawSurface(ren, pill, 23.f, pal, glassTarget);
+        ren.drawRoundedRectOutline(pill, pal.accentMint.withAlpha(0.70f), 23.f, 1.4f);
+        float cx = pill.x + 12.f;
+        const float cy = pill.center().y;
+        cx += draw::drawButtonChip(ren, cx, cy, "B", pal, m_fonts) + 8.f;
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSearch, {cx + 8.f, cy}, pal.accentMint, 18.f);
+        cx += 22.f;
+        ren.drawText(label, {cx, cy - sz.y * 0.5f - 0.5f}, &m_fonts.body, pal.textPrimary);
+        return;
+    }
+    if (!m_activeFolder.empty()) {
+        draw::drawBrandedFolderPill(ren, m_activeFolder,
+                                    m_lib.folderTitleForId(m_activeFolder, &m_cfg),
+                                    static_cast<int>(m_visible.size()),
+                                    pal, m_fonts, glassTarget);
+    }
+}
+
 void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
     const LibraryEntry* sel = selectedEntry();
@@ -4856,21 +5191,11 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
                              m_cachedDcOnline, m_cachedDcFriends, m_cachedDcUnread,
                              m_cfg.showSocTempPill);
 
-    // Center Top Pill: Move Mode Banner OR Folder / Instant Search pill!
+    // Center Top Pill: Move Mode Banner OR Console-Branded Folder / Instant Search pill!
     if (m_movingIcon) {
         renderMoveBanner(ren, glassTarget);
     } else if (!m_searchQuery.empty() || !m_activeFolder.empty()) {
-        std::string label = !m_searchQuery.empty()
-            ? ("Search: \"" + m_searchQuery + "\"")
-            : m_lib.folderTitleForId(m_activeFolder, &m_cfg);
-        label = draw::ellipsize(label, m_fonts.body, 360.f);
-        nxui::Vec2 sz = m_fonts.body.measure(label);
-        const float w = sz.x + 74.f;
-        const nxui::Rect pill{(kScreenW - w) * 0.5f, 18.f, w, 44.f};
-        draw::drawSurface(ren, pill, 22.f, pal, glassTarget);
-        draw::drawButtonChip(ren, pill.x + 12.f, pill.center().y, "B", pal, m_fonts);
-        ren.drawText(label, {pill.x + 48.f, pill.center().y - sz.y * 0.5f - 1.f},
-                     &m_fonts.body, pal.textPrimary);
+        renderTopFolderOrSearchPill(ren, glassTarget);
     }
 
     // iiSU Quick Category Filter Pill Bar
@@ -4915,8 +5240,7 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
             }
             const uint8_t gameSt = m_cfg.getGameStatus(sel->key);
             if (gameSt >= 1 && gameSt <= 5) {
-                draw::drawGameStatusBadge(ren, m_fonts.small, px, py + 5.f, gameSt, false);
-                px += m_fonts.small.measure(Config::gameStatusLabel(gameSt)).x + 36.f;
+                px += draw::drawGameStatusStatPill(ren, px, py, ph, gameSt, m_fonts) + 10.f;
             }
             if (m_cachedSelRaMatched && m_cachedSelRaTotal > 0) {
                 std::string raStr = std::to_string(m_cachedSelRaUnlocked) + "/" + std::to_string(m_cachedSelRaTotal);
@@ -4940,9 +5264,12 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
                     px += sw + 10.f;
                 }
             }
-            if (px < 940.f) {
-                draw::drawStatPill(ren, px, py, ph, pal.badgePlatform,
-                                   draw::icon::kCheckCircle, sel->platform, m_fonts);
+            if (px < 880.f) {
+                const bool isHb = (sel->kind == EntryKind::HomebrewNro);
+                const bool isRetro = (sel->kind == EntryKind::TicoRom);
+                const std::string& ptag = !sel->ticoSystem.empty() ? sel->ticoSystem : sel->platform;
+                draw::drawPlatformStatPill(ren, px, py, ph, pal.badgePlatform,
+                                           ptag, isHb, isRetro, sel->platform, m_fonts);
             }
         }
 
@@ -5030,12 +5357,16 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
 
     ren.pushClipRect({0.f, shelfY, kScreenW, kScreenH - shelfY - 68.f});
 
+    // Smooth 180ms cubic ease-out folder enter/exit dive offset
+    const float fInv = 1.f - m_folderTransAnim;
+    const float folderSlideY = (fInv > 0.002f) ? ((m_folderTransEntering ? 18.f : -12.f) * fInv * fInv * fInv) : 0.f;
+
     int focusedDrawIdx = -1;
     for (int i = 0; i < static_cast<int>(m_visible.size()); ++i) {
         const int col = (rows == 1) ? i : (i / 2);
         const int row = (rows == 1) ? 0 : (i % 2);
         const float tx = padLeft + col * stepX - m_scrollX;
-        const float ty = shelfY + topPad + row * (tileSz + gapY);
+        const float ty = shelfY + topPad + row * (tileSz + gapY) + folderSlideY;
         const nxui::Rect r{tx, ty, tileSz, tileSz};
         m_tileHitRects[i] = r;
 
@@ -5100,6 +5431,9 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
+        if (m_tileGleamTimer > 0.005f) {
+            draw::drawTileGlossGleam(ren, r, 1.f - (m_tileGleamTimer / 0.26f));
+        }
         if (liftProg > 0.01f) {
             const float rad = std::min(pal.tileRadius, r.width * 0.22f);
             draw::drawMoveChargeRing(ren, r, rad, liftProg);
@@ -5141,9 +5475,7 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
         ren.drawText(s, {(kScreenW - sz.x) * 0.5f, shelfY + 95.f}, &m_fonts.body, pal.textSecondary);
     }
 
-    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
-    draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
-                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
+    renderCustomBottomDock(ren, pal, glassTarget);
     if (m_movingIcon) {
         renderMoveDockHints(ren);
     } else {
@@ -5193,21 +5525,13 @@ void ChrysalisApp::renderFullGridHome(nxui::Renderer& ren) {
                              m_cachedDcOnline, m_cachedDcFriends, m_cachedDcUnread,
                              m_cfg.showSocTempPill);
 
-    // Center Top Pill: Move Banner OR Title + Jump Back In chip!
+    // Center Top Pill: Move Banner OR Console-Branded Folder / Search pill OR Title Pill!
     if (m_movingIcon) {
         renderMoveBanner(ren, glassTarget);
-    } else if (sel || !m_searchQuery.empty() || !m_activeFolder.empty()) {
-        std::string titleText;
-        if (!m_searchQuery.empty()) {
-            titleText = "Search \"" + m_searchQuery + "\"";
-            if (sel) titleText += "  •  " + LibraryManager::displayTitle(*sel, m_cfg);
-        } else if (!m_activeFolder.empty()) {
-            titleText = m_lib.folderTitleForId(m_activeFolder, &m_cfg);
-            if (sel) titleText += "  •  " + LibraryManager::displayTitle(*sel, m_cfg);
-        } else if (sel) {
-            titleText = LibraryManager::displayTitle(*sel, m_cfg);
-        }
-        titleText = draw::ellipsize(titleText, m_fonts.body, 380.f);
+    } else if (!m_searchQuery.empty() || !m_activeFolder.empty()) {
+        renderTopFolderOrSearchPill(ren, glassTarget);
+    } else if (sel) {
+        std::string titleText = draw::ellipsize(LibraryManager::displayTitle(*sel, m_cfg), m_fonts.body, 380.f);
         nxui::Vec2 sz = m_fonts.body.measure(titleText);
         const float pw = std::max(180.f, sz.x + 42.f);
         const nxui::Rect pill{(kScreenW - pw) * 0.5f, 18.f, pw, 46.f};
@@ -5326,12 +5650,18 @@ void ChrysalisApp::renderFullGridHome(nxui::Renderer& ren) {
 
     ren.pushClipRect({tray.x + 4.f, trayTop + 4.f, tray.width - 8.f, tray.height - 8.f});
 
+    // Smooth 180ms cubic ease-out folder enter/exit dive offset
+    const float fInv = 1.f - m_folderTransAnim;
+    const float folderSlideY = (fInv > 0.002f) ? ((m_folderTransEntering ? 20.f : -14.f) * fInv * fInv * fInv) : 0.f;
+
     int focusedDrawIdx = -1;
+    nxui::Rect focusedCalloutTileRect{};
+    bool hasFocusedCallout = false;
     for (int i = 0; i < static_cast<int>(m_visible.size()); ++i) {
         const int col = i % gm.cols;
         const int row = i / gm.cols;
         const float tx = gm.startX + col * (gm.tileSz + gm.gapX);
-        const float ty = gridTop + row * gm.stepY - m_gridScrollY;
+        const float ty = gridTop + row * gm.stepY - m_gridScrollY + folderSlideY;
         const nxui::Rect r{tx, ty, gm.tileSz, gm.tileSz};
         m_tileHitRects[i] = r;
 
@@ -5395,13 +5725,30 @@ void ChrysalisApp::renderFullGridHome(nxui::Renderer& ren) {
                                      m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
                                      m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
         }
+        if (m_tileGleamTimer > 0.005f) {
+            draw::drawTileGlossGleam(ren, r, 1.f - (m_tileGleamTimer / 0.26f));
+        }
         if (liftProg > 0.01f) {
             const float rad = std::min(pal.tileRadius, r.width * 0.22f);
             draw::drawMoveChargeRing(ren, r, rad, liftProg);
         }
+        if (r.bottom() > trayTop && r.y < trayBot) {
+            focusedCalloutTileRect = r;
+            hasFocusedCallout = true;
+        }
     }
 
     ren.popClipRect();
+
+    // Horizon OS Floating Game-Title Callout Bubble right above (or below on row 0) focused Full Grid tile!
+    if (hasFocusedCallout && focusedDrawIdx >= 0 && focusedDrawIdx < static_cast<int>(m_visible.size())) {
+        const auto& e = *m_visible[focusedDrawIdx];
+        const bool flipBelow = (focusedCalloutTileRect.y < trayTop + 48.f);
+        const bool playing = (e.kind != EntryKind::Folder) && isEntrySuspended(e);
+        draw::drawFloatingTileCallout(ren, focusedCalloutTileRect,
+                                      tray.x + 14.f, tray.right() - 14.f, flipBelow,
+                                      LibraryManager::displayTitle(e, m_cfg), playing, pal, m_fonts);
+    }
 
     // Vertical scrollbar inside tray right edge
     if (maxScrollY > 2.f && contentH > 1.f) {
@@ -5436,9 +5783,7 @@ void ChrysalisApp::renderFullGridHome(nxui::Renderer& ren) {
         draw::drawMoveTileOverlay(ren, r, rad, m_time, focusedDrawIdx + 1, canL, canR, canU, canD, m_fonts);
     }
 
-    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
-    draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
-                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
+    renderCustomBottomDock(ren, pal, glassTarget);
 
     // Pill-wrapped bottom button hints (iiSU / Chrysalis frosted mini-pills!)
     if (m_movingIcon) {
@@ -5509,17 +5854,7 @@ void ChrysalisApp::renderCinemaCoversHome(nxui::Renderer& ren) {
     if (m_movingIcon) {
         renderMoveBanner(ren, glassTarget);
     } else if (!m_searchQuery.empty() || !m_activeFolder.empty()) {
-        std::string label = !m_searchQuery.empty()
-            ? ("Search: \"" + m_searchQuery + "\"")
-            : m_lib.folderTitleForId(m_activeFolder, &m_cfg);
-        label = draw::ellipsize(label, m_fonts.body, 360.f);
-        nxui::Vec2 sz = m_fonts.body.measure(label);
-        const float w = sz.x + 74.f;
-        const nxui::Rect pill{(kScreenW - w) * 0.5f, 18.f, w, 44.f};
-        draw::drawSurface(ren, pill, 22.f, pal, glassTarget);
-        draw::drawButtonChip(ren, pill.x + 12.f, pill.center().y, "B", pal, m_fonts);
-        ren.drawText(label, {pill.x + 48.f, pill.center().y - sz.y * 0.5f - 1.f},
-                     &m_fonts.body, pal.textPrimary);
+        renderTopFolderOrSearchPill(ren, glassTarget);
     }
 
     renderCategoryPillsBar(ren, 70.f, glassTarget);
@@ -5633,8 +5968,7 @@ void ChrysalisApp::renderCinemaCoversHome(nxui::Renderer& ren) {
             }
             const uint8_t gameSt = m_cfg.getGameStatus(sel->key);
             if (gameSt >= 1 && gameSt <= 5) {
-                draw::drawGameStatusBadge(ren, m_fonts.small, px, py + 3.f, gameSt, false);
-                px += m_fonts.small.measure(Config::gameStatusLabel(gameSt)).x + 34.f;
+                px += draw::drawGameStatusStatPill(ren, px, py, ph, gameSt, m_fonts) + 8.f;
             }
             if (sel->titleId != 0) {
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeTime, draw::icon::kClock,
@@ -5663,9 +5997,7 @@ void ChrysalisApp::renderCinemaCoversHome(nxui::Renderer& ren) {
         draw::drawButtonHintPill(ren, m_fonts.small, pal, infoBar.right() - 294.f + rw1 + rw2 + 16.f, hy, "Y", "Info");
     }
 
-    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
-    draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
-                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
+    renderCustomBottomDock(ren, pal, glassTarget);
     if (m_movingIcon) renderMoveDockHints(ren);
 }
 
@@ -5734,17 +6066,7 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
     if (m_movingIcon) {
         renderMoveBanner(ren, glassTarget);
     } else if (!m_searchQuery.empty() || !m_activeFolder.empty()) {
-        std::string label = !m_searchQuery.empty()
-            ? ("Search: \"" + m_searchQuery + "\"")
-            : m_lib.folderTitleForId(m_activeFolder, &m_cfg);
-        label = draw::ellipsize(label, m_fonts.body, 360.f);
-        nxui::Vec2 sz = m_fonts.body.measure(label);
-        const float w = sz.x + 74.f;
-        const nxui::Rect pill{(kScreenW - w) * 0.5f, 18.f, w, 44.f};
-        draw::drawSurface(ren, pill, 22.f, pal, glassTarget);
-        draw::drawButtonChip(ren, pill.x + 12.f, pill.center().y, "B", pal, m_fonts);
-        ren.drawText(label, {pill.x + 48.f, pill.center().y - sz.y * 0.5f - 1.f},
-                     &m_fonts.body, pal.textPrimary);
+        renderTopFolderOrSearchPill(ren, glassTarget);
     }
 
     // Category Filter Pill Bar (if enabled, y = 68px)
@@ -5831,9 +6153,10 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
             } else {
                 const bool isPlaying = isEntrySuspended(e);
                 const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
+                // Keep PlayStation Top ribbon ultra-clean: pure game icons only (no platform badges or status/BEAT pills!)
                 draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
-                                         m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
+                                         false, 0);
                 // Subtle 0.92f subdued contrast on unfocused game tiles so the 114x114 active card pops cleanly
                 ren.drawRoundedRect(r, nxui::Color(0.f, 0.f, 0.f, 0.08f), tileRad);
             }
@@ -5888,7 +6211,10 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
                 const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
                 draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
-                                         m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
+                                         false, 0);
+            }
+            if (m_tileGleamTimer > 0.005f) {
+                draw::drawTileGlossGleam(ren, r, 1.f - (m_tileGleamTimer / 0.26f));
             }
             if (liftProg > 0.01f) {
                 draw::drawMoveChargeRing(ren, r, focRad, liftProg);
@@ -5921,7 +6247,7 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
                 const bool isGift = m_cfg.giftWrapNewInstalls && e.kind == EntryKind::SwitchTitle && !m_cfg.isGiftSeen(e.key);
                 draw::drawChrysalisGameTile(ren, r, e, false, m_time, pal, m_fonts,
                                          m_cfg.isFavorite(e.titleId), glassTarget, isPlaying, isGift,
-                                         m_cfg.showPlatformBadges, m_cfg.getGameStatus(e.key));
+                                         false, 0);
             }
             draw::drawMoveTileOverlay(ren, r, rad, m_time, focusedDrawIdx + 1,
                                       focusedDrawIdx > 0, focusedDrawIdx + 1 < visCount, false, false, m_fonts);
@@ -6024,8 +6350,7 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
             }
             const uint8_t gameSt = m_cfg.getGameStatus(sel->key);
             if (gameSt >= 1 && gameSt <= 5) {
-                draw::drawGameStatusBadge(ren, m_fonts.small, px, py + 6.f, gameSt, false);
-                px += std::max(56.f, m_fonts.small.measure(Config::gameStatusLabel(gameSt)).x + 30.f) + 10.f;
+                px += draw::drawGameStatusStatPill(ren, px, py, ph, gameSt, m_fonts) + 10.f;
             }
             if (m_cachedSelRaMatched && m_cachedSelRaTotal > 0) {
                 std::string raStr = std::to_string(m_cachedSelRaUnlocked) + "/" + std::to_string(m_cachedSelRaTotal);
@@ -6047,9 +6372,12 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
                     px += sw + 10.f;
                 }
             }
-            if (px + 110.f < rightGuardX) {
-                draw::drawStatPill(ren, px, py, ph, pal.badgePlatform, draw::icon::kCheckCircle,
-                                   sel->platform, m_fonts);
+            if (px + 185.f < rightGuardX) {
+                const bool isHb = (sel->kind == EntryKind::HomebrewNro);
+                const bool isRetro = (sel->kind == EntryKind::TicoRom);
+                const std::string& ptag = !sel->ticoSystem.empty() ? sel->ticoSystem : sel->platform;
+                draw::drawPlatformStatPill(ren, px, py, ph, pal.badgePlatform,
+                                           ptag, isHb, isRetro, sel->platform, m_fonts);
             }
         }
 
@@ -6088,9 +6416,7 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
     }
 
     // Bottom Dock tucked cleanly at y ≈ 650px with compact pill button hints
-    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
-    draw::drawBottomDock(ren, m_dockLayout, m_dockIndex, m_dockFocused,
-                         m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, glassTarget, &m_dockIcons, updateBadge);
+    renderCustomBottomDock(ren, pal, glassTarget);
     if (m_movingIcon) {
         renderMoveDockHints(ren);
     } else {
@@ -6564,85 +6890,133 @@ void ChrysalisApp::renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rec
         : cachedDetailsStatsForTitle(ent.titleId);
 
     ren.drawText(m_detailsGlobalActivity ? "Activity Log  •  All Games" : "Activity Log",
-                 {area.x + 32.f, area.y + 28.f}, &m_fonts.title, pal.accentMint);
+                 {area.x + 32.f, area.y + 24.f}, &m_fonts.title, pal.accentMint);
 
+    // Native Switch [X] toggle pill (This Game / All Games)
     {
-        std::string toggleLbl = m_detailsGlobalActivity ? "X  This Game" : "X  All Games";
-        nxui::Vec2 sz = m_fonts.small.measure(toggleLbl);
-        nxui::Rect tr{area.right() - sz.x - 52.f, area.y + 30.f, sz.x + 28.f, 32.f};
-        ren.drawRoundedRect(tr, pal.cardSubtle, 16.f);
-        ren.drawText(toggleLbl, {tr.x + 14.f, tr.y + 7.f}, &m_fonts.small, pal.textSecondary);
+        const char* toggleLbl = m_detailsGlobalActivity ? "This Game" : "All Games";
+        const nxui::Vec2 sz = m_fonts.small.measure(toggleLbl);
+        const float pillW = sz.x + 54.f;
+        const nxui::Rect tr{area.right() - pillW - 28.f, area.y + 26.f, pillW, 34.f};
+        ren.drawRoundedRect(tr, pal.surfacePill, 17.f);
+        ren.drawRoundedRectOutline(tr, pal.surfacePillBorder, 17.f, 1.1f);
+        const float cw = draw::drawButtonChip(ren, tr.x + 10.f, tr.center().y, "X", pal, m_fonts);
+        ren.drawText(toggleLbl, {tr.x + 16.f + cw, tr.center().y - sz.y * 0.5f - 0.5f},
+                     &m_fonts.small, pal.textPrimary);
     }
 
-    const float tblX = area.x + 32.f;
-    const float tblW = 340.f;
-    float rowY = area.y + 130.f;
-    constexpr float rowStep = 58.f;
+    // Left Column: 5 frosted mini-stat cards with crisp icons (balanced to 514px mainCard height!)
+    const float tblX = area.x + 28.f;
+    const float tblW = 342.f;
+    float rowY = area.y + 88.f;
+    constexpr float rowH = 66.f;
+    constexpr float rowGap = 12.f;
 
-    struct StatRow { const char* label; std::string value; };
+    struct StatRow { const char* label; std::string value; uint32_t glyph; nxui::Color col; };
     const StatRow rows[5] = {
-        {"Play Time",         SystemInfo::formatDuration(stats.totalPlaySec)},
+        {"Play Time",         SystemInfo::formatDuration(stats.totalPlaySec), draw::icon::kClock, pal.accentMint},
         {"Times Played",      stats.timesPlayed > 0
-                                  ? (std::to_string(stats.timesPlayed) + (stats.timesPlayed == 1 ? " time" : " times"))
-                                  : "0 times"},
-        {"Average Play Time", SystemInfo::formatDuration(stats.avgPlaySec)},
-        {"First Played",      SystemInfo::formatDate(stats.firstPlayedPosix)},
-        {"Last Played",       SystemInfo::formatDate(stats.lastPlayedPosix)},
+                                  ? (std::to_string(stats.timesPlayed) + (stats.timesPlayed == 1 ? " session" : " sessions"))
+                                  : "0 sessions", draw::icon::kHistory, pal.badgeSessions},
+        {"Average Session",   SystemInfo::formatDuration(stats.avgPlaySec), draw::icon::kSpeed, pal.badgeTime},
+        {"First Played",      SystemInfo::formatDate(stats.firstPlayedPosix), draw::icon::kSparkle, pal.badgeTrophy},
+        {"Last Played",       SystemInfo::formatDate(stats.lastPlayedPosix), draw::icon::kCheckCircle, pal.badgePlatform},
     };
 
     for (int i = 0; i < 5; ++i) {
-        ren.drawText(rows[i].label, {tblX, rowY}, &m_fonts.body, pal.textSecondary);
-        nxui::Vec2 vsz = m_fonts.body.measure(rows[i].value);
-        ren.drawText(rows[i].value, {tblX + tblW - vsz.x, rowY}, &m_fonts.body, pal.textPrimary);
-        if (i < 4) {
-            ren.drawRect({tblX, rowY + 36.f, tblW, 1.5f}, pal.cardDivider);
-        }
-        rowY += rowStep;
+        const nxui::Rect rc{tblX, rowY, tblW, rowH};
+        ren.drawRoundedRect(rc, pal.cardSubtle, 15.f);
+        ren.drawRoundedRectOutline(rc, pal.cardDivider, 15.f, 1.f);
+        ren.drawCircle({rc.x + 25.f, rc.center().y}, 16.f, rows[i].col.withAlpha(0.18f));
+        draw::drawGlyphCentered(ren, m_fonts.icons, rows[i].glyph, {rc.x + 25.f, rc.center().y}, rows[i].col, 18.f);
+        ren.drawText(rows[i].label, {rc.x + 50.f, rc.center().y - 8.f}, &m_fonts.small, pal.textSecondary);
+        const nxui::Vec2 vsz = m_fonts.body.measure(rows[i].value);
+        ren.drawText(rows[i].value, {rc.right() - vsz.x - 16.f, rc.center().y - vsz.y * 0.5f - 0.5f},
+                     &m_fonts.body, pal.textPrimary);
+        rowY += rowH + rowGap;
     }
 
-    const float chartX = tblX + tblW + 52.f;
-    const float chartY = area.y + 116.f;
-    const float chartW = area.right() - chartX - 36.f;
-    const float chartH = 290.f;
+    // Right Column: Wii U / 3DS-style 7-Day Activity Bar Graph inside a recessed rounded well
+    const nxui::Rect chartCard{tblX + tblW + 20.f, area.y + 88.f,
+                               area.right() - (tblX + tblW + 20.f) - 26.f, 378.f};
+    ren.drawRoundedRect(chartCard, pal.cardSubtle, 18.f);
+    ren.drawRoundedRectOutline(chartCard, pal.cardDivider, 18.f, 1.f);
+    ren.drawText("Last 7 Days", {chartCard.x + 18.f, chartCard.y + 14.f}, &m_fonts.small, pal.textSecondary);
+
+    const float chartX = chartCard.x + 46.f;
+    const float chartY = chartCard.y + 48.f;
+    const float chartW = chartCard.width - 62.f;
+    const float chartH = 274.f;
 
     float maxHr = 1.f;
     for (float h : stats.dailyHours) maxHr = std::max(maxHr, h);
     const int maxTick = std::max(3, static_cast<int>(std::ceil(maxHr)));
 
     for (int t = 0; t <= maxTick; ++t) {
-        float frac = static_cast<float>(t) / static_cast<float>(maxTick);
-        float gy = chartY + chartH * (1.f - frac);
-        ren.drawRect({chartX, gy, chartW, (t == 0) ? 2.f : 1.2f}, pal.cardDivider);
+        const float frac = static_cast<float>(t) / static_cast<float>(maxTick);
+        const float gy = chartY + chartH * (1.f - frac);
+        const nxui::Color gridCol = (t == 0) ? pal.surfacePillBorder : pal.cardDivider.withAlpha(0.75f);
+        ren.drawRect({chartX, gy, chartW, (t == 0) ? 1.8f : 1.0f}, gridCol);
         if (t > 0) {
-            std::string lbl = std::to_string(t) + "h";
-            nxui::Vec2 lsz = m_fonts.small.measure(lbl);
-            ren.drawText(lbl, {chartX - lsz.x - 10.f, gy - lsz.y * 0.5f}, &m_fonts.small, pal.textMuted);
+            const std::string lbl = std::to_string(t) + "h";
+            const nxui::Vec2 lsz = m_fonts.micro.measure(lbl);
+            ren.drawText(lbl, {chartX - lsz.x - 10.f, gy - lsz.y * 0.5f}, &m_fonts.micro, pal.textMuted);
         }
     }
 
     const float slotW = chartW / 7.f;
-    const float barW = std::min(30.f, slotW * 0.54f);
+    const float barW = std::min(34.f, slotW * 0.54f);
     const auto& dayLabels = m_sys.status().dayLabels;
 
     for (int d = 0; d < 7; ++d) {
         const float cx = chartX + slotW * (d + 0.5f);
+        const bool isToday = (d == 6);
         const float hrs = stats.dailyHours[d];
         const float barH = std::clamp((hrs / static_cast<float>(maxTick)) * chartH, 0.f, chartH);
 
-        if (barH > 4.f) {
+        if (isToday) {
+            // Subtle vertical column highlight for Today
+            const nxui::Rect colBg{cx - slotW * 0.42f, chartY - 6.f, slotW * 0.84f, chartH + 8.f};
+            ren.drawRoundedRect(colBg, pal.accentMint.withAlpha(pal.isDark ? 0.12f : 0.08f), 10.f);
+        }
+
+        if (barH > 5.f) {
             const nxui::Rect br{cx - barW * 0.5f, chartY + chartH - barH, barW, barH};
-            ren.drawRoundedRect(br, nxui::Color(0x36E896FFu), 7.f);
-            ren.drawRoundedRect({br.x, br.y + br.height * 0.45f, br.width, br.height * 0.55f},
-                                nxui::Color(0x16BFA0B0u), 7.f);
+            const float brad = std::min(10.f, barW * 0.45f);
+            if (isToday) {
+                ren.drawRoundedRect(br.expanded(2.5f), pal.accentMint.withAlpha(0.24f), brad + 2.f);
+            }
+            const nxui::Color topCol = isToday ? pal.accentMint : nxui::Color(0x36E298FFu);
+            const nxui::Color botCol = isToday ? pal.accentMint.darker(0.75f) : nxui::Color(0x16BFA0D0u);
+            ren.drawRoundedRect(br, topCol, brad);
+            ren.drawRoundedRect({br.x, br.y + br.height * 0.45f, br.width, br.height * 0.55f}, botCol, brad);
+            // Crisp top specular highlight pill on capsule cap
+            if (br.height > 14.f) {
+                ren.drawRoundedRect({br.x + 5.f, br.y + 3.f, br.width - 10.f, 3.f},
+                                    nxui::Color(1.f, 1.f, 1.f, 0.42f), 1.5f);
+            }
+            // Crisp exact duration micro-label floating above bar
+            char hbuf[16]{};
+            if (hrs >= 1.f) std::snprintf(hbuf, sizeof(hbuf), "%.1fh", hrs);
+            else            std::snprintf(hbuf, sizeof(hbuf), "%dm", std::max(1, static_cast<int>(std::round(hrs * 60.f))));
+            const nxui::Vec2 hsz = m_fonts.micro.measure(hbuf);
+            ren.drawText(hbuf, {cx - hsz.x * 0.5f, std::max(chartY - 14.f, br.y - hsz.y - 4.f)},
+                         &m_fonts.micro, isToday ? pal.accentMint : pal.textSecondary);
         } else {
             ren.drawRoundedRect({cx - barW * 0.5f, chartY + chartH - 5.f, barW, 5.f},
                                 pal.cardDivider, 2.5f);
         }
 
-        const bool isToday = (d == 6);
-        nxui::Vec2 dsz = m_fonts.small.measure(dayLabels[d]);
-        ren.drawText(dayLabels[d], {cx - dsz.x * 0.5f, chartY + chartH + 12.f},
-                     &m_fonts.small, isToday ? pal.accentMint : pal.textSecondary);
+        const nxui::Vec2 dsz = m_fonts.micro.measure(dayLabels[d]);
+        if (isToday) {
+            const nxui::Rect tp{cx - dsz.x * 0.5f - 8.f, chartY + chartH + 8.f, dsz.x + 16.f, 20.f};
+            ren.drawRoundedRect(tp, pal.accentMint, 10.f);
+            ren.drawText(dayLabels[d], {tp.center().x - dsz.x * 0.5f, tp.center().y - dsz.y * 0.5f - 0.5f},
+                         &m_fonts.micro, nxui::Color::white());
+        } else {
+            ren.drawText(dayLabels[d], {cx - dsz.x * 0.5f, chartY + chartH + 11.f},
+                         &m_fonts.micro, pal.textSecondary);
+        }
     }
 }
 
@@ -6885,6 +7259,18 @@ void ChrysalisApp::handleQuickDrawerInput(const NavDirs& nav, float dt) {
         } else if (col == 1) {
             bool airOn = (!m_sysSet.wifiEnabled && !m_sysSet.btEnabled);
             bool enableRadios = airOn;
+            if (!enableRadios && DaemonBridge::isQLaunchBuild()) {
+                if (m_sysSet.btGamepadPairing) {
+                    m_daemon.setBluetoothGamepadPairing(false);
+                    m_sysSet.btGamepadPairing = false;
+                    invalidateSettingsRowsCache();
+                }
+                if (m_sysSet.btAudioDiscovering) {
+                    m_daemon.setBluetoothAudioDiscovering(false);
+                    m_sysSet.btAudioDiscovering = false;
+                    invalidateSettingsRowsCache();
+                }
+            }
             const Result rcWifi = setsysSetWirelessLanEnableFlag(enableRadios);
             const Result rcBt   = setsysSetBluetoothEnableFlag(enableRadios);
             if (R_SUCCEEDED(rcWifi)) m_sysSet.wifiEnabled = enableRadios;
@@ -6899,6 +7285,18 @@ void ChrysalisApp::handleQuickDrawerInput(const NavDirs& nav, float dt) {
             }
         } else {
             bool nv = !m_sysSet.btEnabled;
+            if (!nv && DaemonBridge::isQLaunchBuild()) {
+                if (m_sysSet.btGamepadPairing) {
+                    m_daemon.setBluetoothGamepadPairing(false);
+                    m_sysSet.btGamepadPairing = false;
+                    invalidateSettingsRowsCache();
+                }
+                if (m_sysSet.btAudioDiscovering) {
+                    m_daemon.setBluetoothAudioDiscovering(false);
+                    m_sysSet.btAudioDiscovering = false;
+                    invalidateSettingsRowsCache();
+                }
+            }
             if (R_SUCCEEDED(setsysSetBluetoothEnableFlag(nv))) {
                 m_sysSet.btEnabled = nv;
                 showToast(nv ? "Bluetooth Enabled" : "Bluetooth Disabled", 1.6f);
@@ -7814,8 +8212,12 @@ void ChrysalisApp::renderFloatingStatusPills(nxui::Renderer& ren) {
         draw::drawShadow(ren, pill, 18.f, 0.22f);
         ren.drawRoundedRect(pill, nxui::Color(0x161B24EBu), 18.f);
         ren.drawRoundedRectOutline(pill, nxui::Color(0xFF4258DDu), 18.f, 1.6f);
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
-                                {pill.x + 22.f, pill.center().y}, nxui::Color(0xFF4258FFu), 18.f);
+        if (!draw::drawUiIconContain(ren, draw::UiIconId::BrandYtMusic,
+                                     {pill.x + 13.f, pill.center().y - 9.f, 18.f, 18.f},
+                                     nxui::Color(0xFF4258FFu))) {
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic,
+                                    {pill.x + 22.f, pill.center().y}, nxui::Color(0xFF4258FFu), 18.f);
+        }
         ren.drawText(label, {pill.x + 38.f, pill.center().y - sz.y * 0.5f - 1.f},
                      &m_fonts.small, nxui::Color::white());
     }

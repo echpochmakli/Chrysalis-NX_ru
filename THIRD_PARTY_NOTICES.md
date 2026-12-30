@@ -45,6 +45,8 @@ Like upstream SwitchU and CardsNX, Chrysalis-NX's QLaunch daemon links `libstrat
 | **Material Icons** (`MaterialIcons-Regular.ttf`) | [Google Material Design Icons](https://github.com/google/material-design-icons) | Apache License 2.0 | `licenses/Apache-2.0.txt` |
 | **TLS Root Certificates** (`app/romfs/certs/*.pem`) | ISRG Root X1/X2, Google Trust Services R1/R3/R4, GlobalSign R3, Sectigo Root E46, USERTrust ECC | Public CA Root Certificates | Mozilla / CA roots |
 | **Default UI Sound Effects & Procedural Audio Packs** (`app/romfs/sounds/*.wav`, `app/source/services/ProceduralSfx.hpp`) | Original procedurally synthesized clean-room WAVs & runtime DSP packs (*Chrysalis Glass*, *Plaza Warm*, *Pocket Crisp*, *Wii Minimal*, plus time-of-day *Cozy Ambient BGM*) | GPL-3.0 (Chrysalis-NX) | `LICENSE` |
+| **Platform Logo Sprite Atlases** (`app/romfs/icons/platform_badges_*.png`) | [ES-DE `system-logos`](https://gitlab.com/es-de/themes/themes-assets) & [Simple Icons](https://github.com/simple-icons/simple-icons) (Homebrew) | MIT / CC0 1.0 (trademarks belong to their respective owners) | Upstream repositories |
+| **Sculpted Dock & UI Icon Atlas** (`app/romfs/icons/ui_icons_atlas.png`) | Original clean-room vector dock/hardware icons (GPL-3.0) + [Simple Icons](https://github.com/simple-icons/simple-icons) service emblems (Discord, YouTube Music, Spotify) | GPL-3.0 / CC0 1.0 | `LICENSE` |
 | **Nintendo Controller Button Glyphs** | Loaded at runtime from Horizon OS via `plGetSharedFontByType(PlSharedFontType_NintendoExt)` | Not distributed by this repository | Console firmware |
 
 No copyrighted Nintendo fonts, background music, sound effects, firmware files, or cryptographic keys are included in this repository.

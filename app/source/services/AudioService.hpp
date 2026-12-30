@@ -4,9 +4,11 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace chrysalis {
@@ -61,6 +63,20 @@ public:
     void play(SoundId id);
     void playMovePan(float normX);
 
+    // Main-console folder audio (Outside hover + Inside enter chimes + optional per-folder custom BGM)
+    // Supports automatic SD drop-ins in sdmc:/switch/ChrysalisNX/sounds/consoles/{hover,enter}/ & music/consoles/
+    static std::string canonicalMainConsoleSlug(const std::string& folderId);
+    std::string resolveConsoleSlugForFolder(const std::string& folderId) const;
+    bool playConsoleSound(const std::string& slug, bool isEnter);
+    void stopConsoleSfx();
+    void setConsoleFolderBgm(const std::string& slug);
+    void setSetupMusicActive(bool active);
+    void rescanConsoleAudioAsync();
+    bool hasPendingAsyncWork() const {
+        return m_consolePending.load(std::memory_order_relaxed) ||
+               m_bgmLoading.load(std::memory_order_relaxed);
+    }
+
     // v2.0 Live 32-band logarithmic FFT spectrum tapped lock-free from post-mix audout PCM
     static constexpr int kSpectrumBands = 32;
     void getSpectrum(float outBands[32]) const;
@@ -76,6 +92,9 @@ private:
     void applyLoadedSfxChunks(std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)>& sfxBytes);
     void requestPlaylistScanAsync(const std::string& themeBgmPath);
     void ensureBgmWorkerStartedLocked();
+    void ensureSfxWorkerStartedLocked();
+    void freeConsoleSfxCache();
+    void playConsoleChunkOnChannel(Mix_Chunk* chunk);
     void bgmWorkerLoop();
     bool shouldUseAmbientBgm() const;
     void playCurrentTrack(bool fadeIn);
@@ -88,8 +107,26 @@ private:
     bool m_openDeviceOk = false;
     std::thread m_openThread;
     std::mutex m_openMutex;
+    struct ConsoleAudioIndex {
+        std::unordered_map<std::string, std::string> hoverMap;
+        std::unordered_map<std::string, std::string> enterMap;
+        std::unordered_map<std::string, std::string> bgmMap;
+    };
+    struct ConsoleSfxCacheEntry {
+        std::string key;
+        Mix_Chunk*  chunk = nullptr;
+    };
+    static constexpr int    kConsoleSfxChannel = 0; // Reserved exclusively for console folder chimes
+    static constexpr size_t kConsoleSfxCacheMax = 6;
+
     std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> m_preloadedSfx;
     std::vector<std::string> m_preloadedPlaylist;
+    ConsoleAudioIndex m_preloadedConsoleAudio;
+    ConsoleAudioIndex m_consoleAudio;
+    std::deque<ConsoleSfxCacheEntry> m_consoleSfxCache;
+    std::string m_activeConsoleBgmPath;
+    std::string m_activeConsoleBgmSlug;
+    bool m_setupMusicActive = false;
 
     std::string m_pendingSfxDir;
     std::string m_pendingBgmPath;
@@ -136,6 +173,20 @@ private:
     std::string m_sfxReadyDir;
     std::array<std::vector<uint8_t>, static_cast<int>(SoundId::Count)> m_sfxPendingBytes;
 
+    // Async console-folder chime job piggybacked on existing m_sfxWorker (zero extra threads!)
+    std::atomic<uint64_t> m_consoleGen{0};
+    std::atomic<bool> m_consolePending{false};
+    bool m_consoleJobPending = false;
+    std::string m_consoleJobSlug;
+    std::string m_consoleJobKey;
+    std::string m_consoleJobSdPath;
+    bool m_consoleJobIsEnter = false;
+    uint64_t m_consoleJobGen = 0;
+    bool m_consoleReadyPending = false;
+    std::string m_consoleReadyKey;
+    uint64_t m_consoleReadyGen = 0;
+    std::vector<uint8_t> m_consoleReadyBytes;
+
     // Persistent CV-driven BGM file reader / ambient synthesizer / playlist scanner (H-03, M-15)
     std::thread m_bgmLoader;
     std::mutex m_bgmLoadMutex;
@@ -153,6 +204,7 @@ private:
     uint64_t m_bgmScanGen = 0;
     bool m_bgmScanReady = false;
     std::vector<std::string> m_bgmScannedPlaylist;
+    ConsoleAudioIndex m_bgmScannedConsoleAudio;
     bool m_bgmReadyPending = false;
     bool m_bgmPendingFadeIn = true;
     std::string m_bgmPendingPath;

@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -46,6 +47,29 @@ enum class BrowserChoice : int {
     BuiltinApplet = 5,
 };
 
+enum class DockAction : uint8_t {
+    Home = 0,
+    LayoutCycle = 1,
+    Snapshots = 2,
+    Eshop = 3,
+    Browser = 4,
+    Music = 5,
+    VisualMode = 6,
+    Settings = 7,
+    HomebrewApp = 8,
+    PowerMenu = 9,
+    PickForMe = 10,
+    ActivityLog = 11,
+    QuickDrawer = 12,
+    Count = 13,
+};
+
+struct DockSlotConfig {
+    DockAction  action = DockAction::Home;
+    std::string nroPath; // Target .nro path when action == DockAction::HomebrewApp
+    std::string label;   // Optional display title (defaults to homebrew app name)
+};
+
 struct CustomFolder {
     std::string name;
     std::vector<std::string> keys;
@@ -75,6 +99,7 @@ struct Config {
     bool heroHighQuality = true;    // 1280px vs 960px Hero decode cap
     bool giftWrapNewInstalls = true; // 3DS-style gift wrap for newly installed titles
     bool enableSfx = true;
+    bool consoleFolderSounds = true; // Main-console folder hover/enter chimes & optional per-folder BGM
     bool enableBgm = true;
     float sfxVolume = 0.78f;
     float bgmVolume = 0.45f;
@@ -98,10 +123,20 @@ struct Config {
     bool showCategoryPills = true;    // iiSU quick category filter pill bar on HOME
     bool tactileHaptics = true;       // Subtle Joy-Con HD Rumble micro-clicks on UI actions
     bool zlZrPageSkip = true;         // ZL/ZR fast page-skip on HOME shelf & grid
-    bool folderPeekIcons = true;      // Wii U/3DS-style 2x2 mini-thumbnail peek inside folder tiles
+    bool folderPeekIcons = true;      // Legacy mirror of (folderCoverStyle == 0)
+    int  folderCoverStyle = 0;        // 0=Game Icons (2x2), 1=Compact Icon, 2=Full-Color Logo, 3=Minimal White
     bool showPlatformBadges = true;   // iiSU corner system/platform badges on game tiles
+    int  platformBadgeStyle = 0;      // 0=Compact Emblems, 1=Full-Color Logos, 2=Minimal White, 3=Classic Text
+    int  dockIconStyle = 0;           // 0=Sculpted Glossy (New 3DS/Wii U pods), 1=Classic Minimal (Old)
     bool showGreetingBanner = true;   // Cozy boot/wake time-of-day greeting pill
+    bool setupCompleted = false;      // False on fresh installs & pre-2.3.0 upgrades (triggers Setup Wizard once)
     int  musicService = 0;            // 0=YouTube Music, 1=Spotify Connect Remote
+
+    static constexpr int kDockSlotCount = 8;
+    static std::array<DockSlotConfig, kDockSlotCount> defaultDockSlots();
+    static const char* dockActionName(DockAction a);
+    static const char* dockActionDescription(DockAction a);
+    std::array<DockSlotConfig, kDockSlotCount> dockSlots = defaultDockSlots();
 
     std::string activeThemePack;  // folder name under sdmc:/switch/ChrysalisNX/themes/
     std::string sgdbApiKey;
@@ -168,6 +203,9 @@ struct Config {
     static const char* sfxPackName(int pack);
     static const char* accentPresetName(int preset);
     static const char* folderPlacementName(int mode);
+    static const char* folderCoverStyleName(int style);
+    static const char* platformBadgeStyleName(int style);
+    static const char* dockIconStyleName(int style);
 };
 
 } // namespace chrysalis

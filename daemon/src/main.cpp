@@ -52,6 +52,12 @@ static bool g_psmReady = false;
 static bool g_lblReady = false;
 static bool g_hidReady = false;
 static bool g_btmsysReady = false;
+static bool g_btAudioDiscoveryActive = false;
+static bool g_btGamepadPairingActive = false;
+static bool g_btGamepadPairingSawStarted = false;
+static u8   g_btGamepadPairingStartCount = 0;
+static uint64_t g_btGamepadPairingUntilTick = 0;
+static uint64_t g_btGamepadPairingNextPollTick = 0;
 
 extern "C" {
     u32 __nx_applet_type = AppletType_SystemApplet;
@@ -64,18 +70,26 @@ extern "C" {
     TimeServiceType __nx_time_service_type = TimeServiceType_System;
 }
 
-// Controller applet inherits the caller's npad config. Without publishing a
-// style set + Horizontal hold, Change Grip/Order cannot register a lone Joy-Con
-// the way qlaunch does (issue #218).
+// Controller applet inherits the caller's npad config. Publish the full HOME
+// style set (including GameCube USB adapters) + Horizontal hold + system common
+// policy so Change Grip/Order matches qlaunch and HOME's Input::initialize().
 static void setupNpad() {
     static const HidNpadIdType npadIds[] = {
         HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
         HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
         HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
     };
+    constexpr u32 kDaemonNpadStyles =
+        HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadGc | HidNpadStyleTag_NpadSystemExt;
     hidInitializeNpad();
     hidSetSupportedNpadIdType(npadIds, sizeof(npadIds) / sizeof(npadIds[0]));
-    hidSetSupportedNpadStyleSet(HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+    hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
+    if (R_SUCCEEDED(hidsysInitialize())) {
+        hidsysApplyNpadSystemCommonPolicy();
+        hidsysExit();
+    }
+    // Policy can narrow styles; re-apply full HOME set (standard + GC + SystemExt).
+    hidSetSupportedNpadStyleSet(kDaemonNpadStyles);
     hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
 }
 
@@ -310,17 +324,14 @@ extern "C" void __appInit(void) {
 }
 
 static void closeMenuAloneApmSession(const char* reason);
+static void stopAllBtmsysOperations(const char* reason);
 
 extern "C" void __appExit(void) {
     closeMenuAloneApmSession("app-exit");
+    stopAllBtmsysOperations("app-exit");
     switchu::FileLog::log("[daemon] __appExit");
     switchu::FileLog::close();
 
-    if (g_btmsysReady) {
-        btmsysStopAudioDeviceDiscovery();
-        btmsysExit();
-        g_btmsysReady = false;
-    }
     if (g_hidReady) hidExit();
     if (g_lblReady) lblExit();
     if (g_psmReady) psmExit();
@@ -445,6 +456,8 @@ static constexpr uint32_t kChrysalisCmdRebootToHekate        = 47;
 static constexpr uint32_t kChrysalisCmdLaunchHomebrewWithArgs = 48;
 static constexpr uint32_t kChrysalisCmdLaunchShop            = 49;
 static constexpr uint32_t kChrysalisCmdLaunchWebBrowser      = 50;
+static constexpr uint32_t kChrysalisCmdStartGamepadPairing   = 51;
+static constexpr uint32_t kChrysalisCmdStopGamepadPairing    = 52;
 struct ChrysalisHomebrewWithArgsPayload {
     char path[0x300];
     char argv[0x800];
@@ -1732,31 +1745,166 @@ static Result setLiveAutomaticCorrection(bool enabled) {
     return rc;
 }
 
-// btm:sys accepts the audio device search from the system applet (stock HOME
-// runs System Settings in qlaunch); the menu's library applet gets 0x4028F.
-// Open lazily when discovery starts and close immediately when stopped (and in
-// __appExit) so btm:sys never stays pinned across games/sleep.
+// btm:sys accepts audio discovery and gamepad pairing from the system applet
+// (stock HOME runs both in qlaunch); the menu's library applet can get 0x4028F.
+// Open lazily only while an operation is active and close immediately when idle
+// (and on menu exit / sleep / power / __appExit) so btm:sys is never pinned.
+static constexpr uint64_t kGamepadPairingDurationNs = 30'000'000'000ULL;
+static constexpr uint64_t kGamepadPairingPollNs     =    400'000'000ULL;
+
+static Result ensureBtmsysOpen() {
+    if (g_btmsysReady)
+        return 0;
+    const Result rc = btmsysInitialize();
+    if (R_SUCCEEDED(rc))
+        g_btmsysReady = true;
+    return rc;
+}
+
+static void closeBtmsysIfIdle() {
+    if (g_btmsysReady && !g_btAudioDiscoveryActive && !g_btGamepadPairingActive) {
+        btmsysExit();
+        g_btmsysReady = false;
+    }
+}
+
+static Result setGamepadPairing(bool start, bool notifyMenu = false, uint32_t notifyStatus = 0);
+
 static Result setAudioDeviceDiscovery(bool start) {
     if (!start) {
-        if (!g_btmsysReady)
-            return 0;
-        const Result rc = btmsysStopAudioDeviceDiscovery();
-        btmsysExit();
-        g_btmsysReady = false;
+        Result rc = 0;
+        if (g_btAudioDiscoveryActive) {
+            if (g_btmsysReady)
+                rc = btmsysStopAudioDeviceDiscovery();
+            g_btAudioDiscoveryActive = false;
+        }
+        closeBtmsysIfIdle();
         return rc;
     }
-    if (!g_btmsysReady) {
-        const Result rc = btmsysInitialize();
-        if (R_FAILED(rc))
-            return rc;
-        g_btmsysReady = true;
+    if (g_btGamepadPairingActive) {
+        setGamepadPairing(false, /*notifyMenu=*/false, 0);
     }
-    const Result rc = btmsysStartAudioDeviceDiscovery();
+    Result rc = ensureBtmsysOpen();
+    if (R_FAILED(rc))
+        return rc;
+    rc = btmsysStartAudioDeviceDiscovery();
+    if (R_SUCCEEDED(rc)) {
+        g_btAudioDiscoveryActive = true;
+    } else {
+        closeBtmsysIfIdle();
+    }
+    return rc;
+}
+
+static Result setGamepadPairing(bool start, bool notifyMenu, uint32_t notifyStatus) {
+    if (!start) {
+        Result rc = 0;
+        if (g_btGamepadPairingActive) {
+            if (g_btmsysReady)
+                rc = btmsysCancelGamepadPairing();
+            g_btGamepadPairingActive = false;
+            g_btGamepadPairingSawStarted = false;
+            g_btGamepadPairingUntilTick = 0;
+            g_btGamepadPairingNextPollTick = 0;
+        }
+        closeBtmsysIfIdle();
+        if (notifyMenu && daemon::menu_la::isActive()) {
+            pushNotification(smi::MenuMessage::GamepadPairingStatus, 0, notifyStatus);
+        }
+        return rc;
+    }
+    if (g_btAudioDiscoveryActive) {
+        setAudioDeviceDiscovery(false);
+    }
+    Result rc = ensureBtmsysOpen();
+    if (R_FAILED(rc))
+        return rc;
+    if (g_btGamepadPairingActive) {
+        btmsysCancelGamepadPairing();
+        g_btGamepadPairingActive = false;
+        g_btGamepadPairingSawStarted = false;
+    }
+    u8 pairedBefore = 0;
+    btmsysGetPairedGamepadCount(&pairedBefore);
+    rc = btmsysStartGamepadPairing();
     if (R_FAILED(rc)) {
+        closeBtmsysIfIdle();
+        return rc;
+    }
+    const uint64_t now = armGetSystemTick();
+    g_btGamepadPairingActive = true;
+    g_btGamepadPairingSawStarted = false;
+    g_btGamepadPairingStartCount = pairedBefore;
+    g_btGamepadPairingUntilTick = now + armNsToTicks(kGamepadPairingDurationNs);
+    g_btGamepadPairingNextPollTick = now + armNsToTicks(kGamepadPairingPollNs);
+    switchu::FileLog::log("[bt] gamepad pairing started (paired_before=%u)",
+                          static_cast<unsigned>(pairedBefore));
+    return 0;
+}
+
+static void stopAllBtmsysOperations(const char* reason) {
+    const bool hadAny = g_btAudioDiscoveryActive || g_btGamepadPairingActive || g_btmsysReady;
+    if (!hadAny)
+        return;
+    if (g_btGamepadPairingActive) {
+        if (g_btmsysReady)
+            btmsysCancelGamepadPairing();
+        g_btGamepadPairingActive = false;
+        g_btGamepadPairingSawStarted = false;
+        g_btGamepadPairingUntilTick = 0;
+        g_btGamepadPairingNextPollTick = 0;
+    }
+    if (g_btAudioDiscoveryActive) {
+        if (g_btmsysReady)
+            btmsysStopAudioDeviceDiscovery();
+        g_btAudioDiscoveryActive = false;
+    }
+    if (g_btmsysReady) {
         btmsysExit();
         g_btmsysReady = false;
     }
-    return rc;
+    switchu::FileLog::log("[bt] stopped all btm:sys operations (%s)",
+                          reason ? reason : "?");
+}
+
+static void tickGamepadPairing() {
+    if (!g_btGamepadPairingActive)
+        return;
+    const uint64_t now = armGetSystemTick();
+    if (now < g_btGamepadPairingNextPollTick && now < g_btGamepadPairingUntilTick)
+        return;
+    g_btGamepadPairingNextPollTick = now + armNsToTicks(kGamepadPairingPollNs);
+
+    u8 curCount = 0;
+    const bool countOk = g_btmsysReady && R_SUCCEEDED(btmsysGetPairedGamepadCount(&curCount));
+    if (countOk && curCount > g_btGamepadPairingStartCount) {
+        switchu::FileLog::log("[bt] gamepad paired (count %u -> %u)",
+                              static_cast<unsigned>(g_btGamepadPairingStartCount),
+                              static_cast<unsigned>(curCount));
+        setGamepadPairing(false, /*notifyMenu=*/true, /*notifyStatus=*/1);
+        return;
+    }
+
+    bool stillStarted = true;
+    if (g_btmsysReady && R_SUCCEEDED(btmsysIsGamepadPairingStarted(&stillStarted))) {
+        if (stillStarted) {
+            g_btGamepadPairingSawStarted = true;
+        } else if (g_btGamepadPairingSawStarted) {
+            bool radioOn = true;
+            btmsysGetRadioOnOff(&radioOn);
+            const uint32_t status = radioOn ? 1u : 0u;
+            switchu::FileLog::log("[bt] gamepad pairing completed early (radio=%d count=%u)",
+                                  radioOn ? 1 : 0, static_cast<unsigned>(curCount));
+            setGamepadPairing(false, /*notifyMenu=*/true, status);
+            return;
+        }
+    }
+
+    if (now >= g_btGamepadPairingUntilTick) {
+        switchu::FileLog::log("[bt] gamepad pairing timed out (count=%u)",
+                              static_cast<unsigned>(curCount));
+        setGamepadPairing(false, /*notifyMenu=*/true, /*notifyStatus=*/0);
+    }
 }
 
 static Result setInternetTimeSync(bool enabled) {
@@ -2688,6 +2836,7 @@ static void startSleepSequence(const char* source, bool lowBattery = false) {
         return;
 
     closeMenuAloneApmSession("sleep");
+    stopAllBtmsysOperations("sleep");
 
     // Clear queued navigation actions and pending Close Software handoff so
     // pre-sleep actions can never execute on wake past the Lock Screen.
@@ -2763,6 +2912,7 @@ static void startPowerSequence(const char* source, smi::SystemMessage action) {
         return;
 
     closeMenuAloneApmSession(source);
+    stopAllBtmsysOperations(source);
     takeForegroundFromRunningApp(source);
 
     // The menu committed its writers before sending this command. The daemon
@@ -3264,6 +3414,7 @@ static Result launchLibraryApplet(AppletId id, const char* name,
                                   void (*onStarted)() = nullptr) {
     switchu::FileLog::log("[applet] launching %s id=0x%X version=0x%X in=%zu",
                           name, (u32)id, libAppletVersion, inDataSize);
+    closeMenuAloneApmSession(name ? name : "library-applet");
     Result fgRc = appletRequestToGetForeground();
     switchu::FileLog::log("[applet] %s RequestToGetForeground rc=0x%X", name, fgRc);
 
@@ -3488,6 +3639,7 @@ static Result runControllerApplet(const char* name,
         .outputSize = sizeof(output),
     };
 
+    closeMenuAloneApmSession(name ? name : "controller-applet");
     appletRequestToGetForeground();
     g_foregroundAppletActive = true;
     g_pendingForegroundAppletHome = false;
@@ -3511,6 +3663,9 @@ static Result launchControllerPairing() {
     HidLaControllerSupportArg arg;
     hidLaCreateControllerSupportArg(&arg);
     arg.hdr.player_count_max = 8;
+    // Match stock HOME Change Grip/Order: disconnect active wireless pads so
+    // controllers perform a clean handshake, re-pair, and player-order reset.
+    arg.hdr.enable_take_over_connection = 0;
     arg.hdr.enable_single_mode = false;
 
     HidLaControllerSupportArgV3 legacyArg{};
@@ -3578,6 +3733,7 @@ static Result launchUserProfile(AccountUid uid) {
         version = 0x1;
     }
 
+    closeMenuAloneApmSession("UserProfile");
     appletRequestToGetForeground();
     g_foregroundAppletActive = true;
     g_pendingForegroundAppletHome = false;
@@ -3660,6 +3816,7 @@ static bool handleMenuCommand() {
         }
         cancelViewPolling("reboot-to-hekate");
         closeMenuAloneApmSession("reboot-to-hekate");
+        stopAllBtmsysOperations("reboot-to-hekate");
         takeForegroundFromRunningApp("reboot-to-hekate");
         switchu::daemon::presence::stop();
         stopEventManager();
@@ -3736,6 +3893,20 @@ static bool handleMenuCommand() {
         Result qrc = g_actionQueue.enqueue(action);
         recordOperationResult(requestId, static_cast<smi::SystemMessage>(kChrysalisCmdLaunchWebBrowser), qrc);
         switchu::FileLog::log("[smi] queued Chrysalis WebBrowser url=%s", action.webUrl);
+        return true;
+    }
+
+    if (rawMsg == kChrysalisCmdStartGamepadPairing || rawMsg == kChrysalisCmdStopGamepadPairing) {
+        const bool start = (rawMsg == kChrysalisCmdStartGamepadPairing);
+        const Result pairRc = setGamepadPairing(start, /*notifyMenu=*/false, 0);
+        switchu::FileLog::log("[smi] Bluetooth gamepad pairing %s rc=0x%X",
+                              start ? "start" : "stop", pairRc);
+        pushCommandResult(requestId, pairRc,
+                          start ? "StartGamepadPairing" : "StopGamepadPairing");
+        if (start && R_FAILED(pairRc) && daemon::menu_la::isActive()) {
+            pushNotification(smi::MenuMessage::GamepadPairingStatus,
+                             static_cast<uint64_t>(pairRc), 2u);
+        }
         return true;
     }
 
@@ -4221,6 +4392,7 @@ static Result runPctlAuthApplet(bool validateOnly) {
     Result authReply = kAppletCanceled;
     std::size_t transferSize = 0;
 
+    closeMenuAloneApmSession("ParentalAuth");
     const Result fgPreRc = appletRequestToGetForeground();
     switchu::FileLog::log(
         "[action] parental auth RequestToGetForeground (pre) rc=0x%X", fgPreRc);
@@ -4275,6 +4447,7 @@ static Result runUserCreatorApplet() {
     PselUiReturnArg retArg{};
     std::size_t transferSize = 0;
 
+    closeMenuAloneApmSession("UserCreator");
     appletRequestToGetForeground();
     g_foregroundAppletActive = true;
     g_pendingForegroundAppletHome = false;
@@ -4712,6 +4885,7 @@ static bool handleAction(daemon::SystemAction& action) {
         }
 
         case daemon::SystemActionType::OpenControllers: {
+            stopAllBtmsysOperations("open-controllers");
             Result rc = launchControllerPairing();
             recordOperationResult(action.requestId, smi::SystemMessage::LaunchControllers, rc);
             if (R_FAILED(rc))
@@ -4721,6 +4895,7 @@ static bool handleAction(daemon::SystemAction& action) {
         }
 
         case daemon::SystemActionType::OpenControllerRemapping: {
+            stopAllBtmsysOperations("open-controller-remapping");
             Result rc = launchControllerRemapping();
             recordOperationResult(action.requestId,
                                   smi::SystemMessage::LaunchControllerRemapping, rc);
@@ -5011,6 +5186,7 @@ static void mainLoop() {
     }
 
     if (daemon::menu_la::checkFinished()) {
+        stopAllBtmsysOperations("menu-exit");
         g_menuGfxAwaitingReady = false;
         g_menuGfxReadyDeadlineTick = 0;
         const uint64_t runtimeNs = daemon::menu_la::lastRuntimeNs();
@@ -5284,6 +5460,7 @@ static void mainLoop() {
         }
     }
 
+    tickGamepadPairing();
     applyPendingMenuAlonePerformanceBump();
     updateDeferBackgroundWork();
 }
@@ -5350,6 +5527,11 @@ static u64 computeMainWaitTimeoutNs() {
     if (g_menuRelaunchCooldownUntilTick != 0 &&
         !daemon::app::isRunning() && !daemon::menu_la::hasHolder()) {
         clampDeadline(g_menuRelaunchCooldownUntilTick);
+    }
+
+    if (g_btGamepadPairingActive) {
+        clampDeadline(g_btGamepadPairingNextPollTick);
+        clampDeadline(g_btGamepadPairingUntilTick);
     }
 
     if (g_gcMountRetryStartTick != 0 && daemon::menu_la::isActive())

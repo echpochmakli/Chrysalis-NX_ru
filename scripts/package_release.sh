@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-2.2.1}"
+VERSION="${1:-2.3.0}"
 OUT_DIR="${ROOT}/dist"
 STAGE="${OUT_DIR}/sd_stage"
 ZIP_PATH="${OUT_DIR}/Chrysalis-NX-v${VERSION}.zip"
@@ -41,9 +41,10 @@ cp "${ROOT}/build/loaders/loader_app_39bit/main.npdm" "${STAGE}/switch/Chrysalis
 cp "${ROOT}/build/nro/ChrysalisNX.nro"           "${STAGE}/switch/ChrysalisNX/ChrysalisNX.nro"
 cp "${ROOT}/build/manager/ChrysalisManager.nro"  "${STAGE}/switch/ChrysalisManager/ChrysalisManager.nro"
 
-# Clean-room QLaunch assets (certs, fonts, clean synthesized sounds, source-compiled shaders)
+# Clean-room QLaunch assets (certs, fonts, icons, clean synthesized sounds, source-compiled shaders)
 cp -r "${ROOT}/app/romfs/certs"  "${STAGE}/switch/ChrysalisNX/assets/"
 cp -r "${ROOT}/app/romfs/fonts"  "${STAGE}/switch/ChrysalisNX/assets/"
+cp -r "${ROOT}/app/romfs/icons"  "${STAGE}/switch/ChrysalisNX/assets/"
 cp -r "${ROOT}/app/romfs/sounds" "${STAGE}/switch/ChrysalisNX/assets/"
 cp "${ROOT}/build/qlaunch/compiled_shaders/"*.dksh "${STAGE}/switch/ChrysalisNX/assets/shaders/"
 

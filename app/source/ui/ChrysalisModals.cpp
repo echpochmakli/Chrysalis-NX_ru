@@ -317,71 +317,122 @@ void ChrysalisApp::renderLockScreen(nxui::Renderer& ren) {
 
     const auto& st = m_sys.status();
 
-    // Top centered date + battery + Wi-Fi status pill
-    char statBuf[96]{};
-    std::snprintf(statBuf, sizeof(statBuf), "%s   •   %d%%%s   •   %s",
-                  st.dateText.empty() ? "Nintendo Switch" : st.dateText.c_str(),
-                  st.batteryPercent, st.charging ? " Chg" : "",
-                  st.wifiConnected ? "Wi-Fi" : "Offline");
-    nxui::Vec2 ssz = m_fonts.body.measure(statBuf);
-    const nxui::Rect topPill{(kScreenW - (ssz.x + 56.f)) * 0.5f, 44.f, ssz.x + 56.f, 44.f};
-    draw::drawSurface(ren, topPill, 22.f, pal, 0);
-    ren.drawText(statBuf, {topPill.center().x - ssz.x * 0.5f, topPill.center().y - ssz.y * 0.5f - 1.f},
-                 &m_fonts.body, pal.textPrimary);
+    // Authentic Switch OS top status pill: Date | Live Controller Silhouette | Live Wi-Fi Bars | Live Battery Gauge
+    const std::string dateStr = st.dateText.empty() ? "Nintendo Switch" : st.dateText;
+    char battBuf[16]{};
+    std::snprintf(battBuf, sizeof(battBuf), "%d%%", st.batteryPercent);
+    const std::string battStr(battBuf);
+    const nxui::Vec2 dsz = m_fonts.body.measure(dateStr);
+    const nxui::Vec2 bszPct = m_fonts.small.measure(battStr);
+    const float topW = 22.f + dsz.x + 18.f + 28.f + 14.f + 22.f + 14.f + 30.f + 6.f + bszPct.x + 22.f;
+    const nxui::Rect topPill{(kScreenW - topW) * 0.5f, 40.f, topW, 46.f};
+    draw::drawSurface(ren, topPill, 23.f, pal, 0);
+    {
+        float sx = topPill.x + 22.f;
+        const float sy = topPill.center().y;
+        ren.drawText(dateStr, {sx, sy - dsz.y * 0.5f - 0.5f}, &m_fonts.body, pal.textPrimary);
+        sx += dsz.x + 18.f;
+        sx += draw::drawControllerIcon(ren, sx, sy, st, pal, 1.0f) + 14.f;
+        draw::drawWifiSignal(ren, sx, sy, st.wifiConnected, st.wifiStrength,
+                             st.wifiConnected ? nxui::Color(0x49B6F7FFu) : pal.textMuted, pal.textMuted);
+        sx += 32.f;
+        const nxui::Color battCol = st.charging ? nxui::Color(0xF6B338FFu)
+                                  : (st.batteryPercent <= 15 ? nxui::Color(0xF25C68FFu) : pal.accentMint);
+        const nxui::Color battFrame = pal.isDark ? nxui::Color(1.f, 1.f, 1.f, 0.72f)
+                                                 : nxui::Color(0.18f, 0.22f, 0.30f, 0.72f);
+        draw::drawBatteryGauge(ren, sx, sy, st.batteryPercent, st.charging, battCol, battFrame);
+        sx += 32.f;
+        ren.drawText(battStr, {sx, sy - bszPct.y * 0.5f - 0.5f}, &m_fonts.small, pal.textSecondary);
+    }
 
-    // Big Frosted Chrysalis Clock Card
-    const nxui::Rect clkCard{(kScreenW - 480.f) * 0.5f, 168.f, 480.f, 224.f};
-    draw::drawShadow(ren, clkCard, 32.f, 0.36f);
+    // Sleek Frosted Glass Clock Card with top specular sheen & live profile/suspended game chip
+    const nxui::Rect clkCard{(kScreenW - 500.f) * 0.5f, 156.f, 500.f, 240.f};
+    draw::drawShadow(ren, clkCard, 32.f, 0.38f);
     if (hasCustomWall) {
         ren.drawLiquidGlass(0, clkCard, 32.f, nxui::Color(0x141924B8u), 0.72f, 0.14f);
     }
-    ren.drawRoundedRect(clkCard, nxui::Color(hasCustomWall ? 0x101520B2u : 0x141924C8u), 32.f);
-    ren.drawRoundedRectOutline(clkCard, pal.accentMint.withAlpha(0.72f), 32.f, 1.8f);
+    ren.drawRoundedRect(clkCard, nxui::Color(hasCustomWall ? 0x101520B2u : 0x141924CEu), 32.f);
+    ren.drawRoundedRect({clkCard.x + 28.f, clkCard.y + 2.f, clkCard.width - 56.f, 2.f},
+                        nxui::Color(1.f, 1.f, 1.f, 0.24f), 1.f);
+    ren.drawRoundedRectOutline(clkCard, pal.accentMint.withAlpha(0.75f), 32.f, 1.8f);
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kLock,
-                            {clkCard.center().x, clkCard.y + 42.f}, pal.accentMint, 30.f);
+                            {clkCard.center().x, clkCard.y + 42.f}, pal.accentMint, 28.f);
 
     nxui::Vec2 csz = m_fonts.title.measure(st.clockText);
-    const float sc = 1.95f;
+    const float sc = 1.98f;
     ren.drawText(st.clockText,
-                 {clkCard.center().x - csz.x * sc * 0.5f, clkCard.y + 74.f},
+                 {clkCard.center().x - csz.x * sc * 0.5f, clkCard.y + 72.f},
                  &m_fonts.title, nxui::Color::white(), sc);
 
     if (m_daemon.hasSuspendedApp()) {
-        std::string sus = "Suspended: " + suspendedDisplayName() + "   •   [X] Resume";
-        sus = draw::ellipsize(sus, m_fonts.small, clkCard.width - 40.f);
-        nxui::Vec2 bsz = m_fonts.small.measure(sus);
-        ren.drawText(sus, {clkCard.center().x - bsz.x * 0.5f, clkCard.bottom() - 36.f},
-                     &m_fonts.small, pal.accentMint);
+        const float pulse = 0.78f + 0.22f * std::sin(m_time * 4.2f);
+        const nxui::Vec2 rsz = m_fonts.micro.measure("Resume");
+        const float rightGroupW = 26.f + 4.f + rsz.x + 14.f;
+        const float maxPillW = clkCard.width - 40.f;
+        const float maxTitleW = std::max(80.f, maxPillW - 28.f - rightGroupW - 14.f);
+        const std::string sus = draw::ellipsize("Playing: " + suspendedDisplayName(), m_fonts.small, maxTitleW);
+        const nxui::Vec2 ssz = m_fonts.small.measure(sus);
+        const float rw = std::min(maxPillW, 28.f + ssz.x + 14.f + rightGroupW);
+        const nxui::Rect sp{clkCard.center().x - rw * 0.5f, clkCard.bottom() - 50.f, rw, 34.f};
+        ren.drawRoundedRect(sp, pal.accentMint.withAlpha(0.18f), 17.f);
+        ren.drawRoundedRectOutline(sp, pal.accentMint.withAlpha(0.82f * pulse), 17.f, 1.3f);
+        ren.drawCircle({sp.x + 16.f, sp.center().y}, 4.5f, pal.accentMint.withAlpha(pulse));
+        ren.drawText(sus, {sp.x + 28.f, sp.center().y - ssz.y * 0.5f - 0.5f},
+                     &m_fonts.small, nxui::Color::white());
+        const float rx = sp.right() - rightGroupW;
+        const float chipW = draw::drawButtonChip(ren, rx, sp.center().y, "X", pal, m_fonts);
+        ren.drawText("Resume", {rx + chipW + 4.f, sp.center().y - rsz.y * 0.5f - 0.5f},
+                     &m_fonts.micro, pal.accentMint);
     } else {
-        std::string sub = m_sys.profileName() + "  •  Chrysalis";
-        nxui::Vec2 bsz = m_fonts.small.measure(sub);
-        ren.drawText(sub, {clkCard.center().x - bsz.x * 0.5f, clkCard.bottom() - 36.f},
-                     &m_fonts.small, nxui::Color(0xD2DAE8FFu));
+        // Real circular user profile avatar chip beneath the clock
+        const std::string sub = draw::ellipsize(m_sys.profileName() + "  •  Chrysalis-NX",
+                                                m_fonts.small, clkCard.width - 104.f);
+        const nxui::Vec2 bsz = m_fonts.small.measure(sub);
+        const float pw = std::min(clkCard.width - 48.f, bsz.x + 56.f);
+        const nxui::Rect pp{clkCard.center().x - pw * 0.5f, clkCard.bottom() - 50.f, pw, 34.f};
+        ren.drawRoundedRect(pp, nxui::Color(1.f, 1.f, 1.f, 0.08f), 17.f);
+        ren.drawRoundedRectOutline(pp, nxui::Color(1.f, 1.f, 1.f, 0.16f), 17.f, 1.f);
+        const nxui::Rect avR{pp.x + 6.f, pp.center().y - 11.f, 22.f, 22.f};
+        if (const auto* av = m_sys.profileAvatar(); av && av->valid()) {
+            draw::drawTextureCoverRounded(ren, av, avR, 11.f);
+        } else {
+            ren.drawCircle(avR.center(), 11.f, pal.accentMint);
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPerson, avR.center(), nxui::Color::white(), 14.f);
+        }
+        ren.drawText(sub, {avR.right() + 10.f, pp.center().y - bsz.y * 0.5f - 0.5f},
+                     &m_fonts.small, nxui::Color(0xDCE4F2FFu));
     }
 
-    // Classic Switch 3-Tap Same-Button Unlock Dots Pill
-    const nxui::Rect unPill{(kScreenW - 410.f) * 0.5f, 470.f, 410.f, 88.f};
+    // Classic Switch 3-Tap Same-Button Unlock Progress Rings Pill
+    const nxui::Rect unPill{(kScreenW - 436.f) * 0.5f, 466.f, 436.f, 96.f};
     if (hasCustomWall) {
-        ren.drawLiquidGlass(0, unPill, 24.f, nxui::Color(0x141924B8u), 0.72f, 0.14f);
+        ren.drawLiquidGlass(0, unPill, 26.f, nxui::Color(0x141924B8u), 0.72f, 0.14f);
     }
-    ren.drawRoundedRect(unPill, nxui::Color(hasCustomWall ? 0x101520B8u : 0x141924CCu), 24.f);
-    ren.drawRoundedRectOutline(unPill, nxui::Color(1.f, 1.f, 1.f, 0.24f), 24.f, 1.2f);
+    ren.drawRoundedRect(unPill, nxui::Color(hasCustomWall ? 0x101520B8u : 0x141924CCu), 26.f);
+    ren.drawRoundedRectOutline(unPill, nxui::Color(1.f, 1.f, 1.f, 0.24f), 26.f, 1.2f);
 
     const std::string prompt = "Press the same button 3 times (or tap 3x) to unlock";
     nxui::Vec2 psz = m_fonts.small.measure(prompt);
     ren.drawText(prompt, {unPill.center().x - psz.x * 0.5f, unPill.y + 18.f},
                  &m_fonts.small, nxui::Color(0xE8EEF8FFu));
 
+    // Subtle connecting rail between the 3 Nintendo unlock rings
+    ren.drawRect({unPill.center().x - 46.f, unPill.y + 62.f, 92.f, 2.f}, nxui::Color(1.f, 1.f, 1.f, 0.14f));
     for (int d = 0; d < 3; ++d) {
-        const float cx = unPill.center().x + (d - 1) * 44.f;
-        const float cy = unPill.y + 58.f;
+        const float cx = unPill.center().x + (d - 1) * 48.f;
+        const float cy = unPill.y + 63.f;
         const bool lit = (d < m_lockUnlockTaps);
         if (lit) {
-            ren.drawCircle({cx, cy}, 15.f, pal.accentMint.withAlpha(0.26f));
+            ren.drawCircle({cx, cy}, 16.5f, pal.accentMint.withAlpha(0.26f));
+            ren.drawCircle({cx, cy}, 11.5f, pal.accentMint);
+            ren.drawRoundedRectOutline({cx - 11.5f, cy - 11.5f, 23.f, 23.f},
+                                       nxui::Color(1.f, 1.f, 1.f, 0.65f), 11.5f, 1.4f);
+        } else {
+            ren.drawCircle({cx, cy}, 10.f, nxui::Color(0x10141EE0u));
+            ren.drawRoundedRectOutline({cx - 10.f, cy - 10.f, 20.f, 20.f},
+                                       nxui::Color(1.f, 1.f, 1.f, 0.34f), 10.f, 1.6f);
         }
-        ren.drawCircle({cx, cy}, lit ? 11.f : 9.f,
-                       lit ? pal.accentMint : nxui::Color(1.f, 1.f, 1.f, 0.22f));
     }
 }
 
@@ -2752,8 +2803,8 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
                                      m_pickReason, m_fonts) + 10.f;
         }
         const uint8_t gst = m_cfg.getGameStatus(winner->key);
-        if (gst > 0) {
-            draw::drawGameStatusBadge(ren, m_fonts.micro, px, py + 4.f, gst, false);
+        if (gst >= 1 && gst <= 5) {
+            draw::drawGameStatusStatPill(ren, px, py, 30.f, gst, m_fonts);
         }
 
         // Right-side 1-tap Action Buttons: Launch Now + Spin Again
@@ -3887,6 +3938,504 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
 
     ren.drawText("A / Tap: Open Game Details   •   L / R: All-Time / Last 7 Days   •   B: Close",
                  {card.x + 28.f, card.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// INTERACTIVE BOTTOM DOCK BUTTON EDITOR (Redirect any slot to Homebrew / Action)
+// ═════════════════════════════════════════════════════════════════════════════
+
+namespace {
+constexpr DockAction kDockBuiltinActions[] = {
+    DockAction::Home,
+    DockAction::LayoutCycle,
+    DockAction::Snapshots,
+    DockAction::Eshop,
+    DockAction::Browser,
+    DockAction::Music,
+    DockAction::VisualMode,
+    DockAction::Settings,
+    DockAction::PowerMenu,
+    DockAction::PickForMe,
+    DockAction::ActivityLog,
+    DockAction::QuickDrawer,
+};
+constexpr int kDockBuiltinCount = static_cast<int>(sizeof(kDockBuiltinActions) / sizeof(kDockBuiltinActions[0]));
+constexpr int kDockEditMaxVis   = 6;
+} // namespace
+
+void ChrysalisApp::openDockEditorModal() {
+    m_quickDrawerSlide = 0.f;
+    m_overlay = OverlayScreen::DockEditor;
+    m_dockEditSlot = std::clamp(m_dockEditSlot, 0, Config::kDockSlotCount - 1);
+
+    // Collect all discovered Homebrew .nro apps cleanly (sorted A-Z, deduplicated by path)
+    m_dockEditHomebrews.clear();
+    std::unordered_set<std::string> seenPaths;
+    for (const auto& up : m_lib.allItems()) {
+        if (!up || up->kind != EntryKind::HomebrewNro || up->nroPath.empty()) continue;
+        if (!seenPaths.insert(up->nroPath).second) continue;
+        DockHbCandidate c{};
+        c.key     = up->key;
+        c.title   = LibraryManager::displayTitle(*up, m_cfg);
+        c.nroPath = up->nroPath;
+        if (c.title.empty()) {
+            c.title = std::filesystem::path(c.nroPath).stem().string();
+        }
+        m_dockEditHomebrews.push_back(std::move(c));
+    }
+    std::sort(m_dockEditHomebrews.begin(), m_dockEditHomebrews.end(),
+              [](const DockHbCandidate& a, const DockHbCandidate& b) {
+                  std::string la = a.title, lb = b.title;
+                  for (char& ch : la) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                  for (char& ch : lb) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                  if (la != lb) return la < lb;
+                  return a.nroPath < b.nroPath;
+              });
+
+    // Auto-select tab & cursor matching current slot assignment
+    const auto& cur = m_cfg.dockSlots[m_dockEditSlot];
+    if (cur.action == DockAction::HomebrewApp && !m_dockEditHomebrews.empty()) {
+        m_dockEditTab = 1;
+        m_dockEditCursor = 0;
+        for (int i = 0; i < static_cast<int>(m_dockEditHomebrews.size()); ++i) {
+            if (m_dockEditHomebrews[i].nroPath == cur.nroPath) {
+                m_dockEditCursor = i;
+                break;
+            }
+        }
+    } else {
+        m_dockEditTab = 0;
+        m_dockEditCursor = 0;
+        for (int i = 0; i < kDockBuiltinCount; ++i) {
+            if (kDockBuiltinActions[i] == cur.action) {
+                m_dockEditCursor = i;
+                break;
+            }
+        }
+    }
+    m_dockEditScroll = std::max(0, m_dockEditCursor - kDockEditMaxVis + 1);
+    m_audio.play(SoundId::OpenModal);
+}
+
+void ChrysalisApp::handleDockEditorInput(const NavDirs& nav, float dt) {
+    (void)dt;
+    auto& in = app().input();
+
+    if (in.isDown(nxui::Button::B)) {
+        m_overlay = OverlayScreen::None;
+        invalidateSettingsRowsCache();
+        m_audio.play(SoundId::Back);
+        return;
+    }
+
+    auto syncCursorToCurrentSlot = [&]() {
+        const auto& cur = m_cfg.dockSlots[m_dockEditSlot];
+        if (m_dockEditTab == 0) {
+            m_dockEditCursor = 0;
+            for (int i = 0; i < kDockBuiltinCount; ++i) {
+                if (kDockBuiltinActions[i] == cur.action) {
+                    m_dockEditCursor = i;
+                    break;
+                }
+            }
+            m_dockEditScroll = std::clamp(m_dockEditCursor - kDockEditMaxVis + 1,
+                                          0, std::max(0, kDockBuiltinCount - kDockEditMaxVis));
+        } else {
+            const int n = static_cast<int>(m_dockEditHomebrews.size());
+            m_dockEditCursor = 0;
+            for (int i = 0; i < n; ++i) {
+                if (cur.action == DockAction::HomebrewApp &&
+                    m_dockEditHomebrews[i].nroPath == cur.nroPath) {
+                    m_dockEditCursor = i;
+                    break;
+                }
+            }
+            m_dockEditScroll = std::clamp(m_dockEditCursor - kDockEditMaxVis + 1,
+                                          0, std::max(0, n - kDockEditMaxVis));
+        }
+    };
+
+    auto selectSlot = [&](int s) {
+        s = ((s % Config::kDockSlotCount) + Config::kDockSlotCount) % Config::kDockSlotCount;
+        if (s == m_dockEditSlot) return;
+        m_dockEditSlot = s;
+        const auto& cur = m_cfg.dockSlots[m_dockEditSlot];
+        m_dockEditTab = (cur.action == DockAction::HomebrewApp && !m_dockEditHomebrews.empty()) ? 1 : 0;
+        syncCursorToCurrentSlot();
+        m_audio.play(SoundId::Move);
+        triggerHapticTick(0.04f, 10);
+    };
+
+    auto swapSlot = [&](int dir) {
+        const int target = m_dockEditSlot + dir;
+        if (target < 0 || target >= Config::kDockSlotCount) {
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        std::swap(m_cfg.dockSlots[m_dockEditSlot], m_cfg.dockSlots[target]);
+        m_dockEditSlot = target;
+        m_cfg.save();
+        invalidateSettingsRowsCache();
+        m_audio.play(SoundId::Tab);
+        triggerHapticTick(0.06f, 12);
+        showToast("Moved button to Slot " + std::to_string(m_dockEditSlot + 1), 1.5f);
+    };
+
+    auto resetDefaults = [&]() {
+        m_cfg.dockSlots = Config::defaultDockSlots();
+        m_cfg.save();
+        invalidateSettingsRowsCache();
+        m_dockEditTab = 0;
+        syncCursorToCurrentSlot();
+        m_audio.play(SoundId::ToggleOn);
+        triggerHapticTick(0.08f, 14);
+        showToast("Bottom Dock restored to Chrysalis defaults", 2.0f);
+    };
+
+    auto assignCurrentItem = [&](int itemIdx) {
+        if (m_dockEditTab == 0) {
+            if (itemIdx < 0 || itemIdx >= kDockBuiltinCount) return;
+            DockSlotConfig slot{};
+            slot.action = kDockBuiltinActions[itemIdx];
+            m_cfg.dockSlots[m_dockEditSlot] = std::move(slot);
+            m_cfg.save();
+            invalidateSettingsRowsCache();
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.07f, 14);
+            showToast("Dock Slot " + std::to_string(m_dockEditSlot + 1) + " -> " +
+                      Config::dockActionName(kDockBuiltinActions[itemIdx]), 1.8f);
+        } else {
+            const int n = static_cast<int>(m_dockEditHomebrews.size());
+            if (itemIdx < 0 || itemIdx >= n) return;
+            const auto& hb = m_dockEditHomebrews[itemIdx];
+            DockSlotConfig slot{};
+            slot.action  = DockAction::HomebrewApp;
+            slot.nroPath = hb.nroPath;
+            slot.label   = hb.title;
+            m_cfg.dockSlots[m_dockEditSlot] = std::move(slot);
+            m_cfg.save();
+            invalidateSettingsRowsCache();
+            m_audio.play(SoundId::Select);
+            triggerHapticTick(0.07f, 14);
+            showToast("Dock Slot " + std::to_string(m_dockEditSlot + 1) + " -> " + hb.title, 1.8f);
+        }
+    };
+
+    // Touch support across slots, tabs, swap/reset buttons, and list rows
+    if (in.touchDown()) {
+        const float tx = in.touchX(), ty = in.touchY();
+        const nxui::Rect card{110.f, 44.f, 1060.f, 632.f};
+        if (!card.contains(tx, ty)) {
+            m_overlay = OverlayScreen::None;
+            invalidateSettingsRowsCache();
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        for (int i = 0; i < Config::kDockSlotCount; ++i) {
+            if (m_dockEditSlotRects[i].expanded(4.f).contains(tx, ty)) {
+                selectSlot(i);
+                return;
+            }
+        }
+        if (m_dockEditSwapLRect.width > 1.f && m_dockEditSwapLRect.contains(tx, ty)) {
+            swapSlot(-1);
+            return;
+        }
+        if (m_dockEditSwapRRect.width > 1.f && m_dockEditSwapRRect.contains(tx, ty)) {
+            swapSlot(+1);
+            return;
+        }
+        if (m_dockEditResetRect.width > 1.f && m_dockEditResetRect.contains(tx, ty)) {
+            resetDefaults();
+            return;
+        }
+        for (int t = 0; t < 2; ++t) {
+            if (m_dockEditTabRects[t].contains(tx, ty)) {
+                if (m_dockEditTab != t) {
+                    m_dockEditTab = t;
+                    syncCursorToCurrentSlot();
+                    m_audio.play(SoundId::Tab);
+                }
+                return;
+            }
+        }
+        const int totalCount = (m_dockEditTab == 0) ? kDockBuiltinCount
+                                                    : static_cast<int>(m_dockEditHomebrews.size());
+        for (int vis = 0; vis < kDockEditMaxVis; ++vis) {
+            const int idx = m_dockEditScroll + vis;
+            if (idx >= totalCount) break;
+            if (m_dockEditRowRects[vis].contains(tx, ty)) {
+                m_dockEditCursor = idx;
+                assignCurrentItem(idx);
+                return;
+            }
+        }
+    }
+
+    if (in.isDown(nxui::Button::L))  { selectSlot(m_dockEditSlot - 1); return; }
+    if (in.isDown(nxui::Button::R))  { selectSlot(m_dockEditSlot + 1); return; }
+    if (in.isDown(nxui::Button::ZL)) { swapSlot(-1); return; }
+    if (in.isDown(nxui::Button::ZR)) { swapSlot(+1); return; }
+    if (in.isDown(nxui::Button::Y))  { resetDefaults(); return; }
+
+    if (nav.left || nav.right) {
+        m_dockEditTab = 1 - m_dockEditTab;
+        syncCursorToCurrentSlot();
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+
+    const int totalCount = (m_dockEditTab == 0) ? kDockBuiltinCount
+                                                : static_cast<int>(m_dockEditHomebrews.size());
+    if (totalCount > 0) {
+        if (nav.up) {
+            m_dockEditCursor = (m_dockEditCursor - 1 + totalCount) % totalCount;
+            if (m_dockEditCursor < m_dockEditScroll) m_dockEditScroll = m_dockEditCursor;
+            else if (m_dockEditCursor >= m_dockEditScroll + kDockEditMaxVis)
+                m_dockEditScroll = m_dockEditCursor - kDockEditMaxVis + 1;
+            m_audio.play(SoundId::Move);
+        } else if (nav.down) {
+            m_dockEditCursor = (m_dockEditCursor + 1) % totalCount;
+            if (m_dockEditCursor < m_dockEditScroll) m_dockEditScroll = m_dockEditCursor;
+            else if (m_dockEditCursor >= m_dockEditScroll + kDockEditMaxVis)
+                m_dockEditScroll = m_dockEditCursor - kDockEditMaxVis + 1;
+            m_audio.play(SoundId::Move);
+        }
+        if (in.isDown(nxui::Button::A)) {
+            assignCurrentItem(m_dockEditCursor);
+        }
+    }
+}
+
+void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.64f));
+
+    const nxui::Rect card{110.f, 44.f, 1060.f, 632.f};
+    draw::drawShadow(ren, card, 24.f, 0.42f);
+    ren.drawRoundedRect(card, pal.cardBg, 24.f);
+    ren.drawRoundedRectOutline(card, pal.accentMint.withAlpha(0.70f), 24.f, 1.8f);
+
+    // Header
+    ren.drawText("Bottom Dock Button Editor", {card.x + 28.f, card.y + 18.f}, &m_fonts.heading, pal.textPrimary);
+    ren.drawText("Select any of the 8 bottom dock slots, reorder with ZL / ZR, or redirect it to any Homebrew app.",
+                 {card.x + 28.f, card.y + 48.f}, &m_fonts.micro, pal.textMuted);
+
+    // Top-right quick utility pills: Move Left | Move Right | Reset
+    const float btnY = card.y + 18.f;
+    m_dockEditResetRect = {card.right() - 126.f, btnY, 100.f, 32.f};
+    m_dockEditSwapRRect = {m_dockEditResetRect.x - 108.f, btnY, 100.f, 32.f};
+    m_dockEditSwapLRect = {m_dockEditSwapRRect.x - 108.f, btnY, 100.f, 32.f};
+
+    auto drawHeaderBtn = [&](const nxui::Rect& r, const char* lbl, bool enabled, bool danger) {
+        const nxui::Color bg = !enabled ? pal.surfacePill.withAlpha(0.45f)
+                             : (danger ? nxui::Color(0xE84C5C28u) : pal.surfacePill);
+        const nxui::Color rim = !enabled ? pal.cardDivider
+                              : (danger ? nxui::Color(0xE84C5CAAu) : pal.surfacePillBorder);
+        const nxui::Color fg = !enabled ? pal.textMuted
+                             : (danger ? nxui::Color(0xFF6B7AFFu) : pal.textPrimary);
+        ren.drawRoundedRect(r, bg, 16.f);
+        ren.drawRoundedRectOutline(r, rim, 16.f, 1.1f);
+        const nxui::Vec2 sz = m_fonts.micro.measure(lbl);
+        ren.drawText(lbl, {r.center().x - sz.x * 0.5f, r.center().y - sz.y * 0.5f - 0.5f}, &m_fonts.micro, fg);
+    };
+    drawHeaderBtn(m_dockEditSwapLRect, "< Move Left",  m_dockEditSlot > 0, false);
+    drawHeaderBtn(m_dockEditSwapRRect, "Move Right >", m_dockEditSlot + 1 < Config::kDockSlotCount, false);
+    drawHeaderBtn(m_dockEditResetRect, "Y Reset",      true, true);
+
+    // ── Live Visual 8-Button Dock Preview Strip ──────────────────────────────
+    draw::DockRenderSlot renderSlots[Config::kDockSlotCount]{};
+    buildDockRenderSlots(renderSlots);
+    const bool updateBadge = m_updater.hasUpdateAvailable() || m_updater.isReadyToReboot();
+
+    constexpr float kPodSize = 52.f;
+    constexpr float kPodGap  = 16.f;
+    constexpr float kPadX    = 22.f;
+    const float stripW = kPadX * 2.f + Config::kDockSlotCount * kPodSize + (Config::kDockSlotCount - 1) * kPodGap;
+    const float stripH = 68.f;
+    const nxui::Rect dockPill{card.center().x - stripW * 0.5f, card.y + 78.f, stripW, stripH};
+    draw::drawShadow(ren, dockPill, stripH * 0.5f, pal.isDark ? 0.28f : 0.14f);
+    ren.drawRoundedRect(dockPill, pal.isDark ? nxui::Color(0x161B26EEu) : pal.dockBg, stripH * 0.5f);
+    ren.drawRoundedRectOutline(dockPill, pal.surfacePillBorder, stripH * 0.5f, 1.3f);
+
+    for (int i = 0; i < Config::kDockSlotCount; ++i) {
+        const float ix = dockPill.x + kPadX + static_cast<float>(i) * (kPodSize + kPodGap);
+        const float iy = dockPill.y + (stripH - kPodSize) * 0.5f;
+        const nxui::Rect baseR{ix, iy, kPodSize, kPodSize};
+        m_dockEditSlotRects[i] = baseR;
+
+        const bool selSlot = (i == m_dockEditSlot);
+        nxui::Rect drawR = selSlot ? baseR.expanded(4.f) : baseR;
+        if (selSlot) drawR.y -= 3.f;
+
+        draw::drawDockSlotPod(ren, drawR, renderSlots[i], selSlot,
+                              m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, updateBadge);
+        if (selSlot) {
+            ren.drawRoundedRectOutline(drawR.expanded(2.5f), pal.accentMint,
+                                       (drawR.width + 5.f) * 0.5f, 3.2f);
+        }
+
+        // Crisp slot index pill beneath pod ("1".."8")
+        char numBuf[8]{};
+        std::snprintf(numBuf, sizeof(numBuf), "%d", i + 1);
+        const nxui::Vec2 nsz = m_fonts.micro.measure(numBuf);
+        const nxui::Vec2 nc{baseR.center().x, dockPill.bottom() + 12.f};
+        if (selSlot) {
+            ren.drawCircle(nc, 9.5f, pal.accentMint);
+            ren.drawText(numBuf, {nc.x - nsz.x * 0.5f, nc.y - nsz.y * 0.5f - 0.5f},
+                         &m_fonts.micro, nxui::Color::white());
+        } else {
+            ren.drawText(numBuf, {nc.x - nsz.x * 0.5f, nc.y - nsz.y * 0.5f - 0.5f},
+                         &m_fonts.micro, pal.textMuted);
+        }
+    }
+
+    // Active Slot Assignment Summary Bar
+    const auto& curCfg = m_cfg.dockSlots[m_dockEditSlot];
+    std::string curDesc = "Slot " + std::to_string(m_dockEditSlot + 1) + ":  ";
+    if (curCfg.action == DockAction::HomebrewApp) {
+        curDesc += "Homebrew  •  " + (renderSlots[m_dockEditSlot].label.empty()
+                                      ? std::string("Custom App")
+                                      : renderSlots[m_dockEditSlot].label);
+    } else {
+        curDesc += Config::dockActionName(curCfg.action);
+    }
+    const nxui::Vec2 csz = m_fonts.small.measure(curDesc);
+    ren.drawText(curDesc, {card.center().x - csz.x * 0.5f, dockPill.bottom() + 26.f},
+                 &m_fonts.small, pal.accentMint);
+
+    // ── 2-Tab Bar: Built-In Actions | Homebrew Apps (.nro) ───────────────────
+    const float tabY = card.y + 196.f;
+    const float tabW = 246.f;
+    const float tabH = 36.f;
+    const std::string hbTabLbl = "Homebrew Apps (" + std::to_string(m_dockEditHomebrews.size()) + ")";
+    const std::string tabLabels[2] = {
+        "Built-In Actions (" + std::to_string(kDockBuiltinCount) + ")",
+        hbTabLbl
+    };
+    const uint32_t tabGlyphs[2] = {draw::icon::kApps, draw::icon::kCode};
+
+    for (int t = 0; t < 2; ++t) {
+        const nxui::Rect tr{card.x + 28.f + static_cast<float>(t) * (tabW + 12.f), tabY, tabW, tabH};
+        m_dockEditTabRects[t] = tr;
+        const bool active = (m_dockEditTab == t);
+        ren.drawRoundedRect(tr, active ? pal.accentMint : pal.surfacePill, 18.f);
+        if (!active) {
+            ren.drawRoundedRectOutline(tr, pal.surfacePillBorder, 18.f, 1.f);
+        }
+        draw::drawGlyphCentered(ren, m_fonts.icons, tabGlyphs[t], {tr.x + 22.f, tr.center().y},
+                                active ? nxui::Color::white() : pal.textSecondary, 18.f);
+        const nxui::Vec2 lsz = m_fonts.small.measure(tabLabels[t]);
+        ren.drawText(tabLabels[t], {tr.x + 38.f, tr.center().y - lsz.y * 0.5f - 0.5f},
+                     &m_fonts.small, active ? nxui::Color::white() : pal.textSecondary);
+    }
+
+    // Gentle anti-lockout tip on right side of tab row
+    const char* tipNote = "Tip: Settings is always accessible via [R] Quick Controls";
+    const nxui::Vec2 tnsz = m_fonts.micro.measure(tipNote);
+    ren.drawText(tipNote, {card.right() - 28.f - tnsz.x, tabY + (tabH - tnsz.y) * 0.5f},
+                 &m_fonts.micro, pal.textMuted);
+
+    // ── Scrollable Assignment Picker List ────────────────────────────────────
+    const float listTopY = tabY + tabH + 12.f;
+    const float rowH     = 52.f;
+    const float listW    = card.width - 68.f;
+    for (int i = 0; i < kDockEditMaxVis; ++i) m_dockEditRowRects[i] = {};
+
+    const int totalCount = (m_dockEditTab == 0) ? kDockBuiltinCount
+                                                : static_cast<int>(m_dockEditHomebrews.size());
+
+    if (totalCount == 0) {
+        draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
+                                 {card.x + 28.f, listTopY, card.width - 56.f, rowH * kDockEditMaxVis},
+                                 "No Homebrew Apps Found",
+                                 "Place .nro homebrew apps inside sdmc:/switch/ to pin them to the bottom dock.",
+                                 "Switch to Built-In Actions with Left / Right");
+    } else {
+        for (int vis = 0; vis < kDockEditMaxVis; ++vis) {
+            const int idx = m_dockEditScroll + vis;
+            if (idx >= totalCount) break;
+            const nxui::Rect rr{card.x + 28.f, listTopY + static_cast<float>(vis) * rowH, listW, rowH - 6.f};
+            m_dockEditRowRects[vis] = rr;
+            const bool foc = (idx == m_dockEditCursor);
+
+            bool isAssigned = false;
+            draw::DockRenderSlot previewSlot{};
+            std::string rowTitle;
+            std::string rowSub;
+
+            if (m_dockEditTab == 0) {
+                const DockAction act = kDockBuiltinActions[idx];
+                isAssigned = (curCfg.action == act);
+                previewSlot.action = act;
+                rowTitle = Config::dockActionName(act);
+                rowSub   = Config::dockActionDescription(act);
+            } else {
+                const auto& hb = m_dockEditHomebrews[idx];
+                isAssigned = (curCfg.action == DockAction::HomebrewApp && curCfg.nroPath == hb.nroPath);
+                previewSlot.action = DockAction::HomebrewApp;
+                previewSlot.label  = hb.title;
+                if (LibraryEntry* ent = m_lib.findMutableByKey(hb.key)) {
+                    if (ent->iconTex && ent->iconTex->valid()) {
+                        previewSlot.customIcon = ent->iconTex.get();
+                    } else if (!ent->iconRequested && !ent->iconFailed) {
+                        m_lib.requestIcon(*ent);
+                    }
+                }
+                rowTitle = hb.title;
+                rowSub   = hb.nroPath;
+                if (rowSub.rfind("sdmc:", 0) == 0) rowSub = rowSub.substr(5);
+            }
+
+            const nxui::Color rowBg = foc
+                ? pal.accentMint.withAlpha(pal.isDark ? 0.22f : 0.14f)
+                : (isAssigned ? pal.accentMint.withAlpha(0.08f) : pal.surfacePill);
+            ren.drawRoundedRect(rr, rowBg, 13.f);
+            ren.drawRoundedRectOutline(rr, foc ? pal.accentMint : (isAssigned ? pal.accentMint.withAlpha(0.45f) : pal.cardDivider),
+                                       13.f, foc ? 1.8f : 1.f);
+
+            const nxui::Rect podR{rr.x + 12.f, rr.center().y - 17.f, 34.f, 34.f};
+            draw::drawDockSlotPod(ren, podR, previewSlot, foc,
+                                  m_cfg.layoutMode, m_cfg.visualMode, pal, m_fonts, false);
+
+            const float textX = podR.right() + 14.f;
+            const float rightReserve = isAssigned ? 116.f : 24.f;
+            const float maxTW = std::max(120.f, rr.width - (textX - rr.x) - rightReserve);
+
+            ren.drawText(draw::ellipsize(rowTitle, m_fonts.body, maxTW),
+                         {textX, rr.y + 5.f}, &m_fonts.body, pal.textPrimary);
+            ren.drawText(draw::ellipsize(rowSub, m_fonts.micro, maxTW),
+                         {textX, rr.y + 27.f}, &m_fonts.micro, pal.textMuted);
+
+            if (isAssigned) {
+                const nxui::Rect badge{rr.right() - 96.f, rr.center().y - 12.f, 82.f, 24.f};
+                ren.drawRoundedRect(badge, pal.accentMint, 12.f);
+                const nxui::Vec2 bsz = m_fonts.micro.measure("ASSIGNED");
+                ren.drawText("ASSIGNED", {badge.center().x - bsz.x * 0.5f, badge.center().y - bsz.y * 0.5f - 0.5f},
+                             &m_fonts.micro, nxui::Color::white());
+            }
+        }
+
+        if (totalCount > kDockEditMaxVis) {
+            const float scrollFrac = static_cast<float>(m_dockEditScroll) /
+                                     static_cast<float>(std::max(1, totalCount - kDockEditMaxVis));
+            const float visFrac = static_cast<float>(kDockEditMaxVis) / static_cast<float>(totalCount);
+            draw::drawScrollbar(ren, m_theme,
+                                {card.right() - 26.f, listTopY, 6.f, kDockEditMaxVis * rowH - 6.f},
+                                scrollFrac, visFrac);
+        }
+    }
+
+    // Crisp bottom native-Switch button prompt bar
+    const float hintY = card.bottom() - 40.f;
+    float hx = card.x + 28.f;
+    float hw = 0.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "L/R", "Select Slot", &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "ZL",  "Move Left",   &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "ZR",  "Move Right",  &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "A",   "Assign",      &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "Y",   "Reset",       &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "B",   "Done");
 }
 
 } // namespace chrysalis

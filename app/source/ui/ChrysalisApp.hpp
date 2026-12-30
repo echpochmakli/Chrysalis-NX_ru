@@ -58,6 +58,8 @@ enum class OverlayScreen : int {
     HbUpdater,
     Backups,
     PlaytimeChart,
+    DockEditor,
+    SetupWizard,
 };
 
 // iiSU Quick Category Filter Pills on HOME
@@ -120,8 +122,9 @@ struct SystemSettingsCache {
     bool speakerAutoMute = true;
     bool systemDarkTheme = false; // Horizon OS Basic Black vs Basic White
 
-    // Bluetooth Audio discovery state
+    // Bluetooth discovery / pairing state (daemon-owned btm:sys)
     bool btAudioDiscovering = false;
+    bool btGamepadPairing = false;
     std::string pingTestResult;
     std::string sdBenchResult;
 
@@ -193,6 +196,8 @@ private:
     void handleHbUpdaterInput(const NavDirs& nav, float dt);
     void handleBackupsInput(const NavDirs& nav, float dt);
     void handlePlaytimeChartInput(const NavDirs& nav, float dt);
+    void handleDockEditorInput(const NavDirs& nav, float dt);
+    void handleSetupWizardInput(const NavDirs& nav, float dt);
 
     // Modal / Overlay openers
     void openSettings(int tab = 0);
@@ -207,6 +212,9 @@ private:
     void requestSystemSleep();
     void invalidateSettingsRowsCache();
     bool syncExternalConfigAfterMtp(bool restartServices);
+    void reloadPlatformBadgeAtlas();
+    void openFolderEntry(const LibraryEntry& folder);
+    void updateConsoleFolderAudio(float dt);
     void triggerChrysalisUpdateAction(bool forceReinstall = false);
     bool isEntrySuspended(const LibraryEntry& e) const;
     std::string suspendedDisplayName() const;
@@ -237,6 +245,11 @@ private:
     void openHbUpdaterModal();
     void openBackupsModal();
     void openPlaytimeChartModal();
+    void openDockEditorModal();
+    void openSetupWizard(bool fromSettings = false);
+    void closeSetupWizard(bool markCompleted);
+    void buildDockRenderSlots(draw::DockRenderSlot out[Config::kDockSlotCount]);
+    void renderCustomBottomDock(nxui::Renderer& ren, const ChrysalisPalette& pal, int glassTarget);
 
     // v2.0 Live Companion, Lock Wallpaper, Tactile Haptics, Audio & Accent helpers (implemented in ChrysalisApp.cpp)
     void pollCompanionEvents();
@@ -344,8 +357,11 @@ private:
     void renderHbUpdaterModal(nxui::Renderer& ren);
     void renderBackupsModal(nxui::Renderer& ren);
     void renderPlaytimeChartModal(nxui::Renderer& ren);
+    void renderDockEditorModal(nxui::Renderer& ren);
+    void renderSetupWizardModal(nxui::Renderer& ren);
 
     void renderFloatingStatusPills(nxui::Renderer& ren);
+    void renderTopFolderOrSearchPill(nxui::Renderer& ren, int glassTarget);
     void renderMoveBanner(nxui::Renderer& ren, int glassTarget);
     void renderMoveDockHints(nxui::Renderer& ren);
     void renderToast(nxui::Renderer& ren);
@@ -931,6 +947,10 @@ private:
     int                     m_springLastIdx = -1;
     float                   m_tileSpringVal = 1.f;
     float                   m_tileSpringVel = 0.f;
+    float                   m_tileGleamTimer = 0.f;
+    float                   m_folderTransAnim = 1.f;
+    bool                    m_folderTransEntering = true;
+    std::string             m_lastTrackedFolder;
     nxui::Rect              m_focusRingRect{};
     nxui::Rect              m_focusRingTarget{};
     bool                    m_focusRingValid = false;
@@ -984,6 +1004,46 @@ private:
     std::vector<nxui::Rect> m_tileHitRects;
     draw::DockLayout        m_dockLayout;
     draw::DockIconSet       m_dockIcons;
+    nxui::Texture           m_badgeAtlases[3]; // 0=Emblem, 1=Full-Color HD, 2=Minimal White HD (loaded lazily on demand)
+    nxui::Texture           m_uiIconAtlas;
+    std::string             m_consoleHoverKey;
+    std::string             m_consoleHoverSlug;
+    float                   m_consoleHoverTimer = 0.f;
+    bool                    m_consoleHoverFired = false;
+    bool                    m_consoleHoverPrimed = false;
+    std::string             m_consoleBgmActiveSlug;
+
+    // Interactive Bottom Dock Button Editor modal state
+    struct DockHbCandidate {
+        std::string key;
+        std::string title;
+        std::string nroPath;
+    };
+    int                          m_dockEditSlot = 0;
+    int                          m_dockEditTab = 0; // 0 = Built-In Actions, 1 = Homebrew Apps (.nro)
+    int                          m_dockEditCursor = 0;
+    int                          m_dockEditScroll = 0;
+    std::vector<DockHbCandidate> m_dockEditHomebrews;
+    nxui::Rect                   m_dockEditSlotRects[Config::kDockSlotCount]{};
+    nxui::Rect                   m_dockEditTabRects[2]{};
+    nxui::Rect                   m_dockEditSwapLRect{};
+    nxui::Rect                   m_dockEditSwapRRect{};
+    nxui::Rect                   m_dockEditResetRect{};
+    nxui::Rect                   m_dockEditRowRects[6]{};
+
+    // First-Time Setup Wizard state (ChrysalisSetup.cpp)
+    int                          m_setupStep = 0; // 0=User, 1=Discord, 2=Layout+Theme, 3=Library+Extras, 4=Ready
+    int                          m_setupCursor = 0;
+    bool                         m_setupFromSettings = false;
+    bool                         m_setupQrStarted = false;
+    bool                         m_setupDiscordAutoAdvanced = false;
+    float                        m_setupStepAnim = 0.f;
+    nxui::Rect                   m_setupCardRects[8]{};
+    nxui::Rect                   m_setupSubRects[6]{};
+    nxui::Rect                   m_setupNextBtnRect{};
+    nxui::Rect                   m_setupBackBtnRect{};
+    nxui::Rect                   m_setupSkipBtnRect{};
+
     nxui::Rect              m_heroMoveBtnRect;
     nxui::Rect              m_heroInfoBtnRect;
     nxui::Rect              m_heroLayoutBtnRect;

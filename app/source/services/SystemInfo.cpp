@@ -3,6 +3,7 @@
 #include "core/ClockWrap.hpp"
 #include "core/ImageUtil.hpp"
 #include "core/WorkerAffinity.hpp"
+#include <nlohmann/json.hpp>
 #include <switchu/sd_commit.hpp>
 #include <curl/curl.h>
 #include <switch.h>
@@ -26,6 +27,11 @@ constexpr uint64_t kSecPerDay = 86400ULL;
 constexpr const char* kPdmCachePath = "sdmc:/switch/ChrysalisNX/cache/pdm_stats.bin";
 constexpr const char* kPdmCacheTmp  = "sdmc:/switch/ChrysalisNX/cache/pdm_stats.bin.tmp";
 constexpr const char* kPdmCacheBak  = "sdmc:/switch/ChrysalisNX/cache/pdm_stats.bin.bak";
+constexpr const char* kTicoPlaytimePath    = "sdmc:/switch/ChrysalisNX/tico_playtime.json";
+constexpr const char* kTicoPlaytimeTmp     = "sdmc:/switch/ChrysalisNX/tico_playtime.json.tmp";
+constexpr const char* kTicoPlaytimeBak     = "sdmc:/switch/ChrysalisNX/tico_playtime.json.bak";
+constexpr const char* kTicoPendingLog      = "sdmc:/switch/ChrysalisNX/cache/tico_playtime_pending.log";
+constexpr const char* kTicoPendingConsume  = "sdmc:/switch/ChrysalisNX/cache/tico_playtime_pending.consuming";
 constexpr uint32_t kPdmCacheMagic   = 0x50444D31u; // "PDM1"
 constexpr uint32_t kPdmCacheVersion = 3u;
 constexpr uint32_t kMaxCachedStats  = 4096u;
@@ -802,15 +808,325 @@ void SystemInfo::scanRecentPlayEventsAsync() {
             return gs;
         };
 
+        auto formatLocalYmd = [](uint64_t utcSec) -> std::string {
+            if (utcSec == 0) return {};
+            std::tm tmBuf{};
+            if (!chrysalis::clock::toLocalTm(utcSec, tmBuf)) return {};
+            char buf[40]{};
+            std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                          tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday);
+            return std::string(buf);
+        };
+
+        auto computeLast7Ymd = [&](uint64_t fallbackMidUtc) -> std::array<std::string, 7> {
+            std::array<std::string, 7> keys{};
+            uint64_t baseMid = fallbackMidUtc;
+            const uint64_t nowUtc = chrysalis::clock::nowUtcSec();
+            if (nowUtc > 6ULL * kSecPerDay) {
+                std::tm tmNow{};
+                if (chrysalis::clock::toLocalTm(nowUtc, tmNow)) {
+                    const uint64_t secsToday = static_cast<uint64_t>(tmNow.tm_hour) * 3600ULL
+                                             + static_cast<uint64_t>(tmNow.tm_min) * 60ULL
+                                             + static_cast<uint64_t>(tmNow.tm_sec);
+                    if (nowUtc > secsToday) baseMid = nowUtc - secsToday;
+                }
+            }
+            if (baseMid <= 6ULL * kSecPerDay) baseMid = nowUtc;
+            for (int d = 0; d < 7; ++d) {
+                const uint64_t daysAgo = static_cast<uint64_t>(6 - d);
+                const uint64_t sampleUtc = (baseMid > daysAgo * kSecPerDay)
+                    ? (baseMid - daysAgo * kSecPerDay + 43200ULL) // Noon of that local day
+                    : 0ULL;
+                keys[d] = formatLocalYmd(sampleUtc);
+            }
+            return keys;
+        };
+
+        auto loadTicoStore = [](std::unordered_map<std::string, TicoPlayRecord>& outMap) {
+            outMap.clear();
+            auto tryFile = [&](const char* path) -> bool {
+                std::ifstream ifs(path);
+                if (!ifs.is_open()) return false;
+                try {
+                    nlohmann::json j = nlohmann::json::parse(ifs, nullptr, false);
+                    if (j.is_discarded() || !j.is_object()) return false;
+                    auto it = j.find("games");
+                    if (it == j.end() || !it->is_object()) return true;
+                    size_t count = 0;
+                    for (auto git = it->begin(); git != it->end() && count < 4096u; ++git) {
+                        if (!git.value().is_object()) continue;
+                        const std::string& k = git.key();
+                        if (k.rfind("tico:", 0) != 0) continue;
+                        const auto& o = git.value();
+                        TicoPlayRecord rec{};
+                        rec.totalPlaySec     = o.value("total_sec", 0ULL);
+                        rec.timesPlayed      = o.value("plays", 0u);
+                        rec.firstPlayedPosix = o.value("first_utc", 0ULL);
+                        rec.lastPlayedPosix  = o.value("last_utc", 0ULL);
+                        if (auto dit = o.find("days"); dit != o.end() && dit->is_object()) {
+                            size_t dcnt = 0;
+                            for (auto di = dit->begin(); di != dit->end() && dcnt < 30u; ++di) {
+                                if (di.value().is_number_unsigned() || di.value().is_number_integer()) {
+                                    const int64_t v = di.value().get<int64_t>();
+                                    if (v > 0 && di.key().size() == 10u) {
+                                        rec.dailySec[di.key()] = static_cast<uint64_t>(v);
+                                        ++dcnt;
+                                    }
+                                }
+                            }
+                        }
+                        if (rec.totalPlaySec > 0 || rec.timesPlayed > 0) {
+                            outMap.emplace(k, std::move(rec));
+                            ++count;
+                        }
+                    }
+                    return true;
+                } catch (...) {
+                    return false;
+                }
+            };
+            if (!tryFile(kTicoPlaytimePath)) {
+                tryFile(kTicoPlaytimeBak);
+            }
+        };
+
+        auto saveTicoStore = [](std::unordered_map<std::string, TicoPlayRecord>& store) -> bool {
+            nlohmann::json root = nlohmann::json::object();
+            root["version"] = 1;
+            nlohmann::json games = nlohmann::json::object();
+            for (auto& [k, rec] : store) {
+                if (rec.totalPlaySec == 0 && rec.timesPlayed == 0) continue;
+                // Keep at most the 14 newest calendar days per ROM so the file stays compact forever.
+                if (rec.dailySec.size() > 14u) {
+                    std::vector<std::string> dates;
+                    dates.reserve(rec.dailySec.size());
+                    for (const auto& [d, _] : rec.dailySec) dates.push_back(d);
+                    std::sort(dates.begin(), dates.end(), std::greater<std::string>());
+                    for (size_t i = 14u; i < dates.size(); ++i) rec.dailySec.erase(dates[i]);
+                }
+                nlohmann::json o = nlohmann::json::object();
+                o["total_sec"] = rec.totalPlaySec;
+                o["plays"]     = rec.timesPlayed;
+                o["first_utc"] = rec.firstPlayedPosix;
+                o["last_utc"]  = rec.lastPlayedPosix;
+                if (!rec.dailySec.empty()) {
+                    nlohmann::json dm = nlohmann::json::object();
+                    for (const auto& [d, sec] : rec.dailySec) {
+                        if (sec > 0) dm[d] = sec;
+                    }
+                    if (!dm.empty()) o["days"] = std::move(dm);
+                }
+                games[k] = std::move(o);
+            }
+            root["games"] = std::move(games);
+
+            std::error_code ec;
+            fs::create_directories("sdmc:/switch/ChrysalisNX", ec);
+            const std::string payload = root.dump(2) + "\n";
+            bool writeOk = false;
+            if (FILE* f = std::fopen(kTicoPlaytimeTmp, "wb")) {
+                const size_t wr = std::fwrite(payload.data(), 1, payload.size(), f);
+                const int fl = std::fflush(f);
+                const int err = std::ferror(f);
+                const int cl = std::fclose(f);
+                writeOk = (wr == payload.size() && fl == 0 && err == 0 && cl == 0);
+            }
+            if (!writeOk) {
+                ec.clear();
+                fs::remove(kTicoPlaytimeTmp, ec);
+                return false;
+            }
+            ec.clear();
+            const bool hadExisting = fs::exists(kTicoPlaytimePath, ec) && !ec;
+            if (hadExisting) {
+                ec.clear();
+                fs::remove(kTicoPlaytimeBak, ec);
+                ec.clear();
+                fs::rename(kTicoPlaytimePath, kTicoPlaytimeBak, ec);
+            }
+            ec.clear();
+            fs::rename(kTicoPlaytimeTmp, kTicoPlaytimePath, ec);
+            if (ec) {
+                if (hadExisting) {
+                    std::error_code recEc;
+                    fs::rename(kTicoPlaytimeBak, kTicoPlaytimePath, recEc);
+                }
+                std::error_code rmEc;
+                fs::remove(kTicoPlaytimeTmp, rmEc);
+                return false;
+            }
+            switchu::commitSdCard("tico-playtime");
+            return true;
+        };
+
+        std::unordered_map<std::string, TicoPlayRecord> ticoStore;
+        bool ticoStoreLoaded = false;
+
+        auto syncTicoPlaytime = [&](bool initialLoad, bool allowDuringStop = false) {
+            if (!allowDuringStop && m_stop.load()) return;
+            if (!ticoStoreLoaded) {
+                loadTicoStore(ticoStore);
+                ticoStoreLoaded = true;
+            }
+
+            bool dirty = false;
+            bool consumedAnyFile = false;
+
+            auto parsePendingFile = [&](const char* path) {
+                std::ifstream ifs(path);
+                if (!ifs.is_open()) return;
+                consumedAnyFile = true;
+                std::string line;
+                while (std::getline(ifs, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                        line.pop_back();
+                    if (line.empty()) continue;
+                    // Format: key \t startUtc \t endUtc \t elapsedSec \t isNewSession
+                    const size_t t1 = line.find('\t');
+                    if (t1 == std::string::npos) continue;
+                    const size_t t2 = line.find('\t', t1 + 1);
+                    if (t2 == std::string::npos) continue;
+                    const size_t t3 = line.find('\t', t2 + 1);
+                    if (t3 == std::string::npos) continue;
+                    const size_t t4 = line.find('\t', t3 + 1);
+                    if (t4 == std::string::npos) continue;
+
+                    const std::string key = line.substr(0, t1);
+                    if (key.rfind("tico:", 0) != 0) continue;
+                    uint64_t startUtc = 0, endUtc = 0, elapsedSec = 0;
+                    int isNewSess = 0;
+                    try {
+                        startUtc   = std::stoull(line.substr(t1 + 1, t2 - t1 - 1));
+                        endUtc     = std::stoull(line.substr(t2 + 1, t3 - t2 - 1));
+                        elapsedSec = std::stoull(line.substr(t3 + 1, t4 - t3 - 1));
+                        isNewSess  = std::stoi(line.substr(t4 + 1));
+                    } catch (...) {
+                        continue;
+                    }
+                    if (elapsedSec > 86400ULL) elapsedSec = 0;
+                    auto& rec = ticoStore[key];
+                    rec.totalPlaySec += elapsedSec;
+                    if (isNewSess != 0 || rec.timesPlayed == 0) {
+                        rec.timesPlayed += 1u;
+                    }
+                    const uint64_t stampStart = (startUtc > 0) ? startUtc : endUtc;
+                    const uint64_t stampEnd   = (endUtc > 0) ? endUtc : startUtc;
+                    if (stampStart > 0 && (rec.firstPlayedPosix == 0 || stampStart < rec.firstPlayedPosix)) {
+                        rec.firstPlayedPosix = stampStart;
+                    }
+                    if (stampEnd > rec.lastPlayedPosix) {
+                        rec.lastPlayedPosix = stampEnd;
+                    }
+                    if (elapsedSec > 0) {
+                        const uint64_t dayUtc = (stampEnd > 0) ? stampEnd : chrysalis::clock::nowUtcSec();
+                        const std::string ymd = formatLocalYmd(dayUtc);
+                        if (ymd.size() == 10u) {
+                            rec.dailySec[ymd] += elapsedSec;
+                        }
+                    }
+                    dirty = true;
+                }
+            };
+
+            // 1. Recover any leftover .consuming journal from an interrupted prior run
+            {
+                std::error_code ec;
+                if (fs::exists(kTicoPendingConsume, ec) && !ec) {
+                    parsePendingFile(kTicoPendingConsume);
+                }
+            }
+            // 2. Atomically rename daemon's pending log to .consuming so concurrent appends are never lost
+            {
+                std::error_code ec;
+                if (fs::exists(kTicoPendingLog, ec) && !ec) {
+                    ec.clear();
+                    fs::remove(kTicoPendingConsume, ec);
+                    ec.clear();
+                    fs::rename(kTicoPendingLog, kTicoPendingConsume, ec);
+                    if (!ec) {
+                        parsePendingFile(kTicoPendingConsume);
+                    }
+                }
+            }
+            // 3. Apply any standalone-NRO launch-only records queued from UI thread
+            std::deque<std::pair<std::string, uint64_t>> manualLaunches;
+            {
+                std::lock_guard<std::mutex> lk(m_pdmMutex);
+                manualLaunches.swap(m_ticoManualLaunches);
+                m_ticoRefreshPending = false;
+            }
+            for (const auto& [k, nowUtc] : manualLaunches) {
+                if (k.rfind("tico:", 0) != 0) continue;
+                auto& rec = ticoStore[k];
+                rec.timesPlayed += 1u;
+                if (nowUtc > 0) {
+                    if (rec.firstPlayedPosix == 0 || nowUtc < rec.firstPlayedPosix)
+                        rec.firstPlayedPosix = nowUtc;
+                    if (nowUtc > rec.lastPlayedPosix)
+                        rec.lastPlayedPosix = nowUtc;
+                }
+                dirty = true;
+            }
+
+            if (dirty) {
+                if (saveTicoStore(ticoStore)) {
+                    std::error_code ec;
+                    fs::remove(kTicoPendingConsume, ec);
+                }
+            } else if (consumedAnyFile) {
+                std::error_code ec;
+                fs::remove(kTicoPendingConsume, ec);
+            }
+
+            if (initialLoad || dirty) {
+                const auto last7 = computeLast7Ymd(midnight);
+                std::unordered_map<std::string, std::array<float, 7>> dailyByKey;
+                std::array<float, 7> dailyTot{};
+                dailyByKey.reserve(ticoStore.size() * 2 + 1);
+                for (const auto& [k, rec] : ticoStore) {
+                    std::array<float, 7> hrs{};
+                    bool anyDay = false;
+                    for (int d = 0; d < 7; ++d) {
+                        if (last7[d].empty()) continue;
+                        auto dit = rec.dailySec.find(last7[d]);
+                        if (dit != rec.dailySec.end() && dit->second > 0) {
+                            const float h = static_cast<float>(dit->second) / 3600.f;
+                            hrs[d] = h;
+                            dailyTot[d] += h;
+                            anyDay = true;
+                        }
+                    }
+                    if (anyDay) dailyByKey.emplace(k, hrs);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(m_pdmMutex);
+                    m_ticoStats = ticoStore;
+                    m_ticoDailyHours = std::move(dailyByKey);
+                    m_ticoDailyTotal = dailyTot;
+                }
+                m_statsRevision.fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+
         auto drainPriority = [&]() {
             while (!m_stop.load()) {
+                bool wantTico = false;
                 uint64_t tid = 0;
                 {
                     std::lock_guard<std::mutex> lk(m_pdmMutex);
-                    if (m_pdmPriorityQueue.empty()) break;
-                    tid = m_pdmPriorityQueue.front();
-                    m_pdmPriorityQueue.pop_front();
-                    if (m_statsCache.find(tid) != m_statsCache.end()) continue;
+                    if (m_ticoRefreshPending || !m_ticoManualLaunches.empty()) {
+                        wantTico = true;
+                    } else if (!m_pdmPriorityQueue.empty()) {
+                        tid = m_pdmPriorityQueue.front();
+                        m_pdmPriorityQueue.pop_front();
+                        if (m_statsCache.find(tid) != m_statsCache.end()) continue;
+                    } else {
+                        break;
+                    }
+                }
+                if (wantTico) {
+                    syncTicoPlaytime(false);
+                    continue;
                 }
                 GameActivityStats gs = queryOneTitle(tid, true);
                 if (m_stop.load()) break;
@@ -849,6 +1165,9 @@ void SystemInfo::scanRecentPlayEventsAsync() {
             }
             m_statsRevision.fetch_add(1, std::memory_order_relaxed);
         };
+
+        // 0a. Load persisted Tico retro ROM playtime & consume any daemon-flushed session deltas (~1 ms)
+        syncTicoPlaytime(true);
 
         // 0. Load persisted PDM stats cache (~3-5 ms) so HOME opens with instant playtime & MostPlayed (H-01).
         int32_t cachedStartIdx = 0;
@@ -1223,7 +1542,8 @@ void SystemInfo::scanRecentPlayEventsAsync() {
                 {
                     std::unique_lock<std::mutex> lk(m_pdmMutex);
                     m_pdmCv.wait_for(lk, std::chrono::milliseconds(5), [&] {
-                        return m_stop.load() || !m_pdmPriorityQueue.empty();
+                        return m_stop.load() || !m_pdmPriorityQueue.empty() ||
+                               m_ticoRefreshPending || !m_ticoManualLaunches.empty();
                     });
                 }
             }
@@ -1247,17 +1567,29 @@ void SystemInfo::scanRecentPlayEventsAsync() {
                 maybePollTemp();
                 std::unique_lock<std::mutex> lk(m_pdmMutex);
                 m_pdmCv.wait_until(lk, nextTempPoll, [&] {
-                    return m_stop.load() || !m_pdmPriorityQueue.empty() || !thermalActive();
+                    return m_stop.load() || !m_pdmPriorityQueue.empty() ||
+                           m_ticoRefreshPending || !m_ticoManualLaunches.empty() || !thermalActive();
                 });
             } else {
                 std::unique_lock<std::mutex> lk(m_pdmMutex);
                 m_pdmCv.wait(lk, [&] {
-                    return m_stop.load() || !m_pdmPriorityQueue.empty() || thermalActive();
+                    return m_stop.load() || !m_pdmPriorityQueue.empty() ||
+                           m_ticoRefreshPending || !m_ticoManualLaunches.empty() || thermalActive();
                 });
                 if (thermalActive()) {
                     nextTempPoll = std::chrono::steady_clock::now();
                 }
             }
+        }
+
+        // Final fast flush on exit so standalone .nro launches queued just before shutdown are never lost.
+        bool needFinalTicoFlush = false;
+        {
+            std::lock_guard<std::mutex> lk(m_pdmMutex);
+            needFinalTicoFlush = m_ticoRefreshPending || !m_ticoManualLaunches.empty();
+        }
+        if (needFinalTicoFlush) {
+            syncTicoPlaytime(false, /*allowDuringStop=*/true);
         }
     });
 }
@@ -1288,10 +1620,51 @@ GameActivityStats SystemInfo::getGameActivity(uint64_t titleId) {
     return empty;
 }
 
+GameActivityStats SystemInfo::getTicoActivity(const std::string& key) const {
+    GameActivityStats out{};
+    if (key.empty()) return out;
+    std::lock_guard<std::mutex> lk(m_pdmMutex);
+    auto it = m_ticoStats.find(key);
+    if (it == m_ticoStats.end()) return out;
+    const auto& rec = it->second;
+    out.totalPlaySec     = rec.totalPlaySec;
+    out.timesPlayed      = rec.timesPlayed;
+    out.avgPlaySec       = (rec.timesPlayed > 0) ? (rec.totalPlaySec / rec.timesPlayed) : 0ULL;
+    out.firstPlayedPosix = rec.firstPlayedPosix;
+    out.lastPlayedPosix  = rec.lastPlayedPosix;
+    auto dit = m_ticoDailyHours.find(key);
+    if (dit != m_ticoDailyHours.end()) {
+        out.dailyHours = dit->second;
+    }
+    out.hasData = (out.totalPlaySec > 0 || out.timesPlayed > 0);
+    return out;
+}
+
+void SystemInfo::refreshTicoPlaytimeAsync() {
+    {
+        std::lock_guard<std::mutex> lk(m_pdmMutex);
+        m_ticoRefreshPending = true;
+    }
+    m_pdmCv.notify_one();
+}
+
+void SystemInfo::recordTicoLaunchOnlyAsync(const std::string& key, uint64_t nowUtc) {
+    if (key.rfind("tico:", 0) != 0) return;
+    {
+        std::lock_guard<std::mutex> lk(m_pdmMutex);
+        if (m_ticoManualLaunches.size() < 64u) {
+            m_ticoManualLaunches.emplace_back(key, nowUtc);
+        }
+    }
+    m_pdmCv.notify_one();
+}
+
 GameActivityStats SystemInfo::getOverallActivity() {
     std::lock_guard<std::mutex> lk(m_pdmMutex);
     GameActivityStats out{};
-    out.dailyHours = m_dailyTotal;
+    for (int d = 0; d < 7; ++d) {
+        out.dailyHours[d] = m_dailyTotal[d] + m_ticoDailyTotal[d];
+    }
     for (const auto& kv : m_statsCache) {
         const auto& st = kv.second;
         out.totalPlaySec += st.totalPlaySec;
@@ -1300,6 +1673,14 @@ GameActivityStats SystemInfo::getOverallActivity() {
             out.firstPlayedPosix = st.firstPlayedPosix;
         if (st.lastPlayedPosix > out.lastPlayedPosix)
             out.lastPlayedPosix = st.lastPlayedPosix;
+    }
+    for (const auto& [_, rec] : m_ticoStats) {
+        out.totalPlaySec += rec.totalPlaySec;
+        out.timesPlayed += rec.timesPlayed;
+        if (rec.firstPlayedPosix > 0 && (out.firstPlayedPosix == 0 || rec.firstPlayedPosix < out.firstPlayedPosix))
+            out.firstPlayedPosix = rec.firstPlayedPosix;
+        if (rec.lastPlayedPosix > out.lastPlayedPosix)
+            out.lastPlayedPosix = rec.lastPlayedPosix;
     }
     if (out.timesPlayed > 0)
         out.avgPlaySec = out.totalPlaySec / out.timesPlayed;
@@ -1311,7 +1692,7 @@ std::vector<PlayStatSummary> SystemInfo::topPlayedGames(size_t maxCount) const {
     std::vector<PlayStatSummary> out;
     {
         std::lock_guard<std::mutex> lk(m_pdmMutex);
-        out.reserve(m_statsCache.size());
+        out.reserve(m_statsCache.size() + m_ticoStats.size());
         for (const auto& [tid, st] : m_statsCache) {
             if (tid == 0 || (st.totalPlaySec == 0 && st.timesPlayed == 0)) continue;
             PlayStatSummary s;
@@ -1319,7 +1700,17 @@ std::vector<PlayStatSummary> SystemInfo::topPlayedGames(size_t maxCount) const {
             s.playTimeSeconds = st.totalPlaySec;
             s.playCount = st.timesPlayed;
             s.lastPlayedTimestamp = st.lastPlayedPosix;
-            out.push_back(s);
+            out.push_back(std::move(s));
+        }
+        for (const auto& [key, rec] : m_ticoStats) {
+            if (key.empty() || (rec.totalPlaySec == 0 && rec.timesPlayed == 0)) continue;
+            PlayStatSummary s;
+            s.titleId = 0;
+            s.entryKey = key;
+            s.playTimeSeconds = rec.totalPlaySec;
+            s.playCount = rec.timesPlayed;
+            s.lastPlayedTimestamp = rec.lastPlayedPosix;
+            out.push_back(std::move(s));
         }
     }
     std::sort(out.begin(), out.end(), [](const PlayStatSummary& a, const PlayStatSummary& b) {
@@ -1340,6 +1731,18 @@ std::unordered_map<uint64_t, uint64_t> SystemInfo::playSecondsSnapshot() const {
     for (const auto& [tid, st] : m_statsCache) {
         if (tid != 0 && st.totalPlaySec > 0) {
             out[tid] = st.totalPlaySec;
+        }
+    }
+    return out;
+}
+
+std::unordered_map<std::string, uint64_t> SystemInfo::ticoPlaySecondsSnapshot() const {
+    std::unordered_map<std::string, uint64_t> out;
+    std::lock_guard<std::mutex> lk(m_pdmMutex);
+    out.reserve(m_ticoStats.size() * 2 + 1);
+    for (const auto& [key, rec] : m_ticoStats) {
+        if (!key.empty() && rec.totalPlaySec > 0) {
+            out[key] = rec.totalPlaySec;
         }
     }
     return out;

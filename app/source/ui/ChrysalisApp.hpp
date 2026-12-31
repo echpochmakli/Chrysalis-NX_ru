@@ -274,7 +274,7 @@ private:
     void updateHomeScrollTargets();
     int cachedShotCountForTitle(uint64_t titleId);
     const std::vector<int>& cachedDetailsShotsForTitle(uint64_t titleId);
-    const GameActivityStats& cachedDetailsStatsForTitle(uint64_t titleId);
+    const GameActivityStats& cachedDetailsStatsForEntry(const LibraryEntry& ent);
     const GameActivityStats& cachedOverallStats();
     std::vector<const nxui::Texture*> collectFolderPeekIcons(const LibraryEntry& folder);
     static const char* layoutModeLabel(HomeLayoutMode m);
@@ -369,10 +369,11 @@ private:
     void drawHeroLayer(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry* ent, float radius);
     const LibraryEntry* selectedEntry() const;
 
-    // Subsystems
+    // Subsystems (m_dejavuFallbackData MUST stay declared before m_fonts so TTF fallback faces close first!)
     Config                  m_cfg;
-    ChrysalisTheme             m_theme;
-    ChrysalisFonts             m_fonts;
+    ChrysalisTheme          m_theme;
+    std::vector<uint8_t>    m_dejavuFallbackData;
+    ChrysalisFonts          m_fonts;
     DaemonBridge            m_daemon;
     SystemInfo              m_sys;
     AudioService            m_audio;
@@ -666,7 +667,7 @@ private:
     uint64_t                m_cachedDetailsShotsTid = 0;
     int                     m_cachedDetailsShotsAlbumTotal = -1;
     std::vector<int>        m_cachedDetailsGameShots;
-    uint64_t                m_cachedDetailsStatsTid = 0;
+    std::string             m_cachedDetailsStatsKey;
     uint64_t                m_cachedDetailsStatsRev = ~0ULL;
     GameActivityStats       m_cachedDetailsStats{};
     uint64_t                m_cachedOverallStatsRev = ~0ULL;

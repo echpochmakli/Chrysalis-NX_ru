@@ -232,9 +232,10 @@ SDL_Surface* Font::renderTextSurface(const std::string& text) const {
         if (TTF_GlyphMetrics32(face, cp, &minx, &maxx, &miny, &maxy, &advance) != 0)
             advance = TTF_FontHeight(face) / 2;
         SDL_Surface* g = TTF_RenderGlyph32_Blended(face, cp, white);
+        const bool isCombining = (cp >= 0x0300u && cp <= 0x036Fu);
         GlyphBlit blit;
         blit.surface = g;
-        blit.advance = advance > 0 ? advance : (g ? g->w : 0);
+        blit.advance = isCombining ? std::max(0, advance) : (advance > 0 ? advance : (g ? g->w : 0));
         blit.minx = minx;
         blit.faceAscent = TTF_FontAscent(face);
         totalAdvance += blit.advance;
@@ -260,8 +261,11 @@ SDL_Surface* Font::renderTextSurface(const std::string& text) const {
     for (auto& g : glyphs) {
         if (g.surface) {
             // TTF_RenderGlyph32_Blended already positions the glyph relative to its face's top/ascent!
+            const int rawX = (g.advance == 0)
+                ? (penX + g.minx)
+                : (penX + std::min(0, g.minx));
             SDL_Rect dst{
-                penX + std::min(0, g.minx),
+                std::clamp(rawX, 0, std::max(0, width - g.surface->w)),
                 baseline - g.faceAscent,
                 g.surface->w,
                 g.surface->h};

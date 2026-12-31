@@ -372,9 +372,117 @@ static uint64_t g_fullRamHomebrewDonorId = 0;
 static uint64_t g_fullRamLaunchStartTick = 0;
 static std::unordered_set<uint64_t> g_failedDonorTids;
 
+// Active foreground playtime tracker for Tico retro ROM sessions launched via Full-RAM chainloader.
+// Strictly main-loop-only (zero extra threads/locks), pauses cleanly on HOME suspend & Sleep Mode.
+static constexpr const char* kActiveFullRamMetaPath     = "sdmc:/switch/ChrysalisNX/cache/active_fullram.txt";
+static constexpr const char* kActiveFullRamMetaBak      = "sdmc:/switch/ChrysalisNX/cache/active_fullram.txt.bak";
+static constexpr const char* kTicoPlaytimePendingPath   = "sdmc:/switch/ChrysalisNX/cache/tico_playtime_pending.log";
+static std::string g_ticoSessionKey;
+static bool        g_ticoFgActive = false;
+static uint64_t    g_ticoFgStartTick = 0;
+static uint64_t    g_ticoFgStartUtc = 0;
+static bool        g_ticoSessionCounted = false;
+
+static uint64_t ticoNowUtcSec() {
+    u64 now = 0;
+    if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &now)) && now > 0) return static_cast<uint64_t>(now);
+    if (R_SUCCEEDED(timeGetCurrentTime(TimeType_LocalSystemClock, &now)) && now > 0) return static_cast<uint64_t>(now);
+    return 0ULL;
+}
+
+static void beginTicoPlaytimeTracking() {
+    g_ticoSessionKey.clear();
+    g_ticoFgActive = false;
+    g_ticoFgStartTick = 0;
+    g_ticoFgStartUtc = 0;
+    g_ticoSessionCounted = false;
+    if (g_sdCardRemoved.load(std::memory_order_acquire)) return;
+
+    FILE* f = std::fopen(kActiveFullRamMetaPath, "rb");
+    if (!f) f = std::fopen(kActiveFullRamMetaBak, "rb");
+    if (!f) return;
+    char line[512]{};
+    const bool ok = (std::fgets(line, sizeof(line), f) != nullptr);
+    std::fclose(f);
+    if (!ok) return;
+
+    std::string key(line);
+    while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == '\t'))
+        key.pop_back();
+    if (key.rfind("tico:", 0) != 0 || key.find('\t') != std::string::npos) return;
+
+    g_ticoSessionKey = std::move(key);
+    g_ticoFgActive = true;
+    g_ticoFgStartTick = armGetSystemTick();
+    g_ticoFgStartUtc = ticoNowUtcSec();
+    g_ticoSessionCounted = false;
+    switchu::FileLog::log("[tico-playtime] tracking started key=%s", g_ticoSessionKey.c_str());
+}
+
+static void resumeTicoPlaytimeTracking(const char* reason) {
+    if (g_ticoSessionKey.empty() || g_fullRamHomebrewDonorId == 0 || g_ticoFgActive) return;
+    g_ticoFgStartTick = armGetSystemTick();
+    g_ticoFgStartUtc = ticoNowUtcSec();
+    g_ticoFgActive = true;
+    switchu::FileLog::log("[tico-playtime] resumed (%s) key=%s",
+                          reason ? reason : "-", g_ticoSessionKey.c_str());
+}
+
+static void pauseAndFlushTicoPlaytime(const char* reason, bool isAppExit, bool abnormalShortCrash) {
+    if (g_ticoSessionKey.empty()) return;
+
+    uint64_t elapsedSec = 0;
+    if (g_ticoFgActive) {
+        const uint64_t nowTick = armGetSystemTick();
+        if (g_ticoFgStartTick != 0 && nowTick >= g_ticoFgStartTick) {
+            elapsedSec = armTicksToNs(nowTick - g_ticoFgStartTick) / 1'000'000'000ULL;
+            if (elapsedSec > 86400ULL) elapsedSec = 0; // Sanity cap against clock anomalies
+        }
+        g_ticoFgActive = false;
+    }
+
+    const bool skipBadLaunch = (abnormalShortCrash && !g_ticoSessionCounted && elapsedSec < 3ULL);
+    if (!skipBadLaunch && (elapsedSec >= 1ULL || (isAppExit && !g_ticoSessionCounted))) {
+        if (!g_sdCardRemoved.load(std::memory_order_acquire)) {
+            const uint64_t endUtc = ticoNowUtcSec();
+            const uint64_t startUtc = (g_ticoFgStartUtc > 0)
+                ? g_ticoFgStartUtc
+                : ((endUtc > elapsedSec) ? (endUtc - elapsedSec) : endUtc);
+            const int isNewSession = g_ticoSessionCounted ? 0 : 1;
+
+            std::error_code ec;
+            std::filesystem::create_directories("sdmc:/switch/ChrysalisNX/cache", ec);
+            if (FILE* f = std::fopen(kTicoPlaytimePendingPath, "ab")) {
+                std::fprintf(f, "%s\t%llu\t%llu\t%llu\t%d\n",
+                             g_ticoSessionKey.c_str(),
+                             static_cast<unsigned long long>(startUtc),
+                             static_cast<unsigned long long>(endUtc),
+                             static_cast<unsigned long long>(elapsedSec),
+                             isNewSession);
+                std::fflush(f);
+                std::fclose(f);
+                g_ticoSessionCounted = true;
+                switchu::FileLog::log("[tico-playtime] flushed (%s) key=%s +%llus newSess=%d exit=%d",
+                                      reason ? reason : "-", g_ticoSessionKey.c_str(),
+                                      static_cast<unsigned long long>(elapsedSec),
+                                      isNewSession, isAppExit ? 1 : 0);
+            }
+        }
+    }
+
+    if (isAppExit) {
+        g_ticoSessionKey.clear();
+        g_ticoFgActive = false;
+        g_ticoFgStartTick = 0;
+        g_ticoFgStartUtc = 0;
+        g_ticoSessionCounted = false;
+    }
+}
+
 static void restoreChainloaderState(const char* reason);
 
 static void clearFullRamHomebrewEcs(const char* reason) {
+    pauseAndFlushTicoPlaytime(reason ? reason : "clear-ecs", /*isAppExit=*/true, /*abnormalShortCrash=*/false);
     g_fullRamLaunchStartTick = 0;
     if (g_fullRamHomebrewDonorId != 0) {
         const uint64_t donor = g_fullRamHomebrewDonorId;
@@ -385,7 +493,8 @@ static void clearFullRamHomebrewEcs(const char* reason) {
                               donor, reason ? reason : "-", rc);
     }
     if (!reason || (std::strcmp(reason, "chrysalis-hb-args") != 0 && std::strcmp(reason, "re-launch") != 0)) {
-        std::remove("sdmc:/switch/ChrysalisNX/cache/active_fullram.txt");
+        std::remove(kActiveFullRamMetaPath);
+        std::remove(kActiveFullRamMetaBak);
     }
     restoreChainloaderState(reason);
 }
@@ -2218,6 +2327,7 @@ static bool takeForegroundFromRunningApp(const char* source) {
         return false;
 
     daemon::app::onHomeSuspend();
+    pauseAndFlushTicoPlaytime("home-suspend", false, false);
     maybeStopPlayTimer(source);
     return true;
 }
@@ -2290,6 +2400,7 @@ static Result launchPendingHomeMenu() {
         return 0;
 
     daemon::app::onHomeSuspend();
+    pauseAndFlushTicoPlaytime("home-suspend", false, false);
     maybeStopPlayTimer("home");
 
     const char* source = g_pendingHomeMenuSource ? g_pendingHomeMenuSource : "home";
@@ -2837,6 +2948,7 @@ static void startSleepSequence(const char* source, bool lowBattery = false) {
 
     closeMenuAloneApmSession("sleep");
     stopAllBtmsysOperations("sleep");
+    pauseAndFlushTicoPlaytime("sleep", false, false);
 
     // Clear queued navigation actions and pending Close Software handoff so
     // pre-sleep actions can never execute on wake past the Lock Screen.
@@ -2891,6 +3003,8 @@ static void startSleepSequence(const char* source, bool lowBattery = false) {
         }
         if (daemon::menu_la::isActive()) {
             pushNotification(smi::MenuMessage::WakeUp);
+        } else if (daemon::app::isRunning() && daemon::app::hasForeground()) {
+            resumeTicoPlaytimeTracking("sleep-fail");
         }
     }
 }
@@ -3271,6 +3385,7 @@ static void finishSleepSequence() {
     if (daemon::app::isRunning()) {
         if (daemon::app::hasForeground() || R_SUCCEEDED(daemon::app::resume())) {
             g_systemHasForeground = false;
+            resumeTicoPlaytimeTracking("wake-resume");
             return;
         }
     }
@@ -4543,6 +4658,7 @@ static bool handleAction(daemon::SystemAction& action) {
                 launchMenuWithRetry(smi::MenuStartMode::MainMenu, "resume-fail");
             } else {
                 g_systemHasForeground = false;
+                resumeTicoPlaytimeTracking("resume-app");
                 maybeStartPlayTimer("action");
                 switchu::daemon::presence::notifyStateChanged(true);
             }
@@ -4613,6 +4729,7 @@ static bool handleAction(daemon::SystemAction& action) {
                 switchu::FileLog::log("[action] parental auth → resume rc=0x%X", resumeRc);
                 if (R_SUCCEEDED(resumeRc)) {
                     g_systemHasForeground = false;
+                    resumeTicoPlaytimeTracking("pctl-resume");
                     maybeStartPlayTimer("pctl-resume");
                     switchu::daemon::presence::notifyStateChanged(true);
                     return true;
@@ -4787,6 +4904,7 @@ static bool handleAction(daemon::SystemAction& action) {
                             rc = daemon::app::launch(donor, uid, /*touchNsRecord=*/false);
                             if (R_SUCCEEDED(rc)) {
                                 g_systemHasForeground = false;
+                                beginTicoPlaytimeTracking();
                                 recordOperationResult(action.requestId,
                                                       smi::SystemMessage::LaunchHomebrewFullRam, rc, donor);
                                 maybeStartPlayTimer("chrysalis-hb-args");
@@ -5361,6 +5479,7 @@ static void mainLoop() {
 
     if (daemon::app::checkFinished()) {
         switchu::FileLog::log("[main] app exited");
+        bool abnormalShortCrash = false;
         if (g_fullRamHomebrewDonorId != 0) {
             const auto snap = daemon::app::session().snapshot();
             const uint64_t nowTick = armGetSystemTick();
@@ -5372,6 +5491,7 @@ static void mainLoop() {
                 std::filesystem::exists("sdmc:/config/ChrysalisNX/hbl_chained.txt", chEc) && !chEc;
             if (snap.lastExitReason != AppletApplicationExitReason_Normal &&
                 runMs < 5000ULL && !chainedRan) {
+                abnormalShortCrash = true;
                 g_failedDonorTids.insert(g_fullRamHomebrewDonorId);
                 switchu::FileLog::log(
                     "[homebrew-fullram] blacklisting bad donor=0x%016lX reason=%d runtime=%lums",
@@ -5379,6 +5499,7 @@ static void mainLoop() {
                     static_cast<unsigned long>(runMs));
             }
         }
+        pauseAndFlushTicoPlaytime("app-exit", /*isAppExit=*/true, abnormalShortCrash);
         g_pendingHomeNeedFreshFg = false;
         clearFullRamHomebrewEcs("app-exit");
         restoreNormalPerformance("app-exit");

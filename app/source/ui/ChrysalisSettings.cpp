@@ -1035,8 +1035,8 @@ static std::vector<SettingRow> buildTabSettingsRows(
                  Config::folderCoverStyleName(cfg.folderCoverStyle),
                  "Standalone folder cover choice: 2x2 Game Icons, Compact Console Icon, Full-Color HD Logo, or Minimal White.",
                  draw::icon::kFolder);
-        addToggle(SetId::PlatformBadges, "Home & Navigation", "Platform Micro-Badges", cfg.showPlatformBadges,
-                  "Show crisp top-left console logo badges (Switch, Homebrew & all 34 Tico retro systems) on game tiles.",
+        addToggle(SetId::PlatformBadges, "Home & Navigation", "Show Logos on Game Icons", cfg.showPlatformBadges,
+                  "Show or hide console logos (Switch, DS, 3DS, PSP, Homebrew & all retro systems) on game icons.",
                   draw::icon::kGamepad);
         addCycle(SetId::PlatformBadgeStyle, "Home & Navigation", "Platform Logo Style",
                  Config::platformBadgeStyleName(cfg.platformBadgeStyle),

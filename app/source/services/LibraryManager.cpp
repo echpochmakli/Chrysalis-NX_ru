@@ -2668,7 +2668,8 @@ void LibraryManager::applyLastPlayedOrder(std::vector<LibraryEntry*>& games, con
 
 std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId, const Config& cfg,
                                                      const std::string& searchFilter,
-                                                     const std::unordered_map<uint64_t, uint64_t>* playSecByTid) {
+                                                     const std::unordered_map<uint64_t, uint64_t>* playSecByTid,
+                                                     const std::unordered_map<std::string, uint64_t>* ticoPlaySecByKey) {
     std::vector<LibraryEntry*> out;
     // Only refresh custom folder LibraryEntry objects when building root HOME view so
     // non-root calls (e.g., Pick for Me or folder sub-views) NEVER invalidate m_visible pointers!
@@ -2873,16 +2874,23 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
         applyLastPlayedOrder(gamesOut, cfg);
     } else if (cfg.sortMode == SortMode::Alphabetical) {
         sortAlphabeticalStable(gamesOut);
-    } else if (cfg.sortMode == SortMode::MostPlayed && playSecByTid) {
+    } else if (cfg.sortMode == SortMode::MostPlayed && (playSecByTid || ticoPlaySecByKey)) {
         std::unordered_map<const LibraryEntry*, std::string> sortKeys;
         sortKeys.reserve(gamesOut.size() * 2 + 1);
         for (const auto* e : gamesOut) {
             sortKeys.emplace(e, toLowerStr(displayTitle(*e, cfg)));
         }
         auto getSec = [&](const LibraryEntry* e) -> uint64_t {
-            if (e->titleId == 0) return 0;
-            auto it = playSecByTid->find(e->titleId);
-            return (it != playSecByTid->end()) ? it->second : 0;
+            if (!e) return 0;
+            if (e->titleId != 0 && playSecByTid) {
+                auto it = playSecByTid->find(e->titleId);
+                return (it != playSecByTid->end()) ? it->second : 0;
+            }
+            if (e->kind == EntryKind::TicoRom && ticoPlaySecByKey) {
+                auto it = ticoPlaySecByKey->find(e->key);
+                return (it != ticoPlaySecByKey->end()) ? it->second : 0;
+            }
+            return 0;
         };
         std::stable_sort(gamesOut.begin(), gamesOut.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
             uint64_t sa = getSec(a), sb = getSec(b);

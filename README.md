@@ -58,7 +58,7 @@
 
 ### Artwork, Retro ROMs & Media
 - **Zero-Key Instant Art + SteamGridDB v2:** Automatic out-of-the-box heroes, logos, and box art with no API key required — plus optional SteamGridDB integration (auto-imports existing CardsNX / HeliumNX / SwitchU keys), a **5-Part Artwork Studio** (*Hero / Logo / Tile Cover / Box Art / Local SD*), and `Y` *Wrong Game? Search*.
-- **Switch, Homebrew & Tico ROMs:** Auto-discovers Switch titles, `.nro` homebrew, and **Tico** retro ROMs (PS2, PSP, 3DS, DS, GBA, SNES, N64, PS1, GameCube/Wii & more) with Full-RAM launching and optional ROMs on HOME + *Last Played*.
+- **Switch, Homebrew & Tico ROMs:** Auto-discovers Switch titles, `.nro` homebrew, and **Tico** retro ROMs (PS2, PSP, 3DS, DS, GBA, SNES, N64, PS1, GameCube/Wii & more) with Full-RAM launching, active playtime tracking, and optional ROMs on HOME + *Last Played*.
 - **Snapshots, Achievements & Stats:** Full-screen screenshot viewer, hardware-accelerated FFmpeg video player, per-game **RetroAchievements**, and a 7-day **Activity Log** & **Most Played** breakdown.
 
 ### Music, Social & Power-User Tools
@@ -126,7 +126,7 @@ cd Chrysalis-NX
 podman run --rm -v "$PWD":/work:Z -w /work ghcr.io/autorunhq/switch-dev:2026.10.05 ./build.sh
 
 # Package drop-in SD card release ZIP (dist/Chrysalis-NX-vX.Y.Z.zip):
-./scripts/package_release.sh 2.3.0
+./scripts/package_release.sh 2.3.1
 ```
 
 ---

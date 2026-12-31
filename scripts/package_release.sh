@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-2.3.0}"
+VERSION="${1:-2.3.1}"
 OUT_DIR="${ROOT}/dist"
 STAGE="${OUT_DIR}/sd_stage"
 ZIP_PATH="${OUT_DIR}/Chrysalis-NX-v${VERSION}.zip"

@@ -2406,8 +2406,13 @@ void rebuildPickPoolAndSpin(Config& cfg,
     outRevealAnim = 0.f;
 
     const auto playMap = sys.playSecondsSnapshot();
+    const auto ticoPlayMap = sys.ticoPlaySecondsSnapshot();
 
     auto playSecFor = [&](const LibraryEntry& e) -> uint64_t {
+        if (e.kind == EntryKind::TicoRom && !e.key.empty()) {
+            auto it = ticoPlayMap.find(e.key);
+            return (it != ticoPlayMap.end()) ? it->second : 0;
+        }
         if (e.titleId == 0) return 0;
         auto it = playMap.find(e.titleId);
         return (it != playMap.end()) ? it->second : 0;
@@ -2787,7 +2792,11 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
         if (m_pickCachedWinnerKey != winner->key || m_pickWinnerStatsRev != sRev) {
             m_pickCachedWinnerKey = winner->key;
             m_pickWinnerStatsRev = sRev;
-            m_pickWinnerPlaySec = (winner->titleId != 0) ? m_sys.getGameActivity(winner->titleId).totalPlaySec : 0;
+            if (winner->kind == EntryKind::TicoRom && !winner->key.empty()) {
+                m_pickWinnerPlaySec = m_sys.getTicoActivity(winner->key).totalPlaySec;
+            } else {
+                m_pickWinnerPlaySec = (winner->titleId != 0) ? m_sys.getGameActivity(winner->titleId).totalPlaySec : 0;
+            }
         }
         std::string meta = winner->platform + "   •   " +
                            (m_pickWinnerPlaySec > 0 ? ("Played " + SystemInfo::formatDuration(m_pickWinnerPlaySec))
@@ -3642,11 +3651,12 @@ std::vector<PlayStatSummary> buildPlaytimeRanking(SystemInfo& sys, const Library
     if (range == 0) {
         return sys.topPlayedGames(20);
     }
-    // Range 1 = Last 7 Days: aggregate 7-day dailyHours across top played + installed Switch titles
-    std::unordered_set<uint64_t> seen;
+    // Range 1 = Last 7 Days: aggregate 7-day dailyHours across Switch titles & Tico ROMs
+    std::unordered_set<uint64_t> seenTid;
+    std::unordered_set<std::string> seenKey;
     std::vector<PlayStatSummary> out;
     auto considerTid = [&](uint64_t tid) {
-        if (tid == 0 || !seen.insert(tid).second) return;
+        if (tid == 0 || !seenTid.insert(tid).second) return;
         const auto act = sys.getGameActivity(tid);
         float hrs = 0.f;
         for (float h : act.dailyHours) hrs += std::max(0.f, h);
@@ -3657,11 +3667,31 @@ std::vector<PlayStatSummary> buildPlaytimeRanking(SystemInfo& sys, const Library
         s.playTimeSeconds = sec7;
         s.playCount = act.timesPlayed;
         s.lastPlayedTimestamp = act.lastPlayedPosix;
-        out.push_back(s);
+        out.push_back(std::move(s));
     };
-    for (const auto& t : sys.topPlayedGames(40)) considerTid(t.titleId);
+    auto considerTico = [&](const std::string& key) {
+        if (key.empty() || !seenKey.insert(key).second) return;
+        const auto act = sys.getTicoActivity(key);
+        float hrs = 0.f;
+        for (float h : act.dailyHours) hrs += std::max(0.f, h);
+        const uint64_t sec7 = static_cast<uint64_t>(std::round(hrs * 3600.f));
+        if (sec7 == 0) return;
+        PlayStatSummary s{};
+        s.titleId = 0;
+        s.entryKey = key;
+        s.playTimeSeconds = sec7;
+        s.playCount = act.timesPlayed;
+        s.lastPlayedTimestamp = act.lastPlayedPosix;
+        out.push_back(std::move(s));
+    };
+    for (const auto& t : sys.topPlayedGames(40)) {
+        if (t.titleId != 0) considerTid(t.titleId);
+        else if (!t.entryKey.empty()) considerTico(t.entryKey);
+    }
     for (const auto& up : lib.allItems()) {
-        if (up && up->kind == EntryKind::SwitchTitle && up->titleId != 0) considerTid(up->titleId);
+        if (!up) continue;
+        if (up->kind == EntryKind::SwitchTitle && up->titleId != 0) considerTid(up->titleId);
+        else if (up->kind == EntryKind::TicoRom && !up->key.empty()) considerTico(up->key);
     }
     std::sort(out.begin(), out.end(), [](const PlayStatSummary& a, const PlayStatSummary& b) {
         return a.playTimeSeconds > b.playTimeSeconds;
@@ -3736,14 +3766,17 @@ void ChrysalisApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
     if (nav.down) { m_playtimeCursor = (m_playtimeCursor + 1) % n;     m_audio.play(SoundId::Move); return; }
 
     if (in.isDown(nxui::Button::A) || touchAct) {
-        const uint64_t tid = m_playtimeTop[m_playtimeCursor].titleId;
-        const LibraryEntry* target = m_lib.findByTitleId(tid);
+        const auto& pickedRow = m_playtimeTop[m_playtimeCursor];
+        const LibraryEntry* target = (pickedRow.titleId != 0)
+            ? m_lib.findByTitleId(pickedRow.titleId)
+            : (!pickedRow.entryKey.empty() ? m_lib.findMutableByKey(pickedRow.entryKey) : nullptr);
         if (!target) {
             showToast("This title is not currently installed on your Switch", 2.4f);
             m_audio.play(SoundId::Back);
             return;
         }
         const std::string targetKey = target->key;
+        const std::string targetTicoSys = (target->kind == EntryKind::TicoRom) ? target->ticoSystem : std::string{};
         m_overlay = OverlayScreen::None;
         m_settingsOpen = false;
         m_settingsSlide = 0.f;
@@ -3761,6 +3794,11 @@ void ChrysalisApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
             m_activeFolder.clear();
             m_searchQuery.clear();
             m_categoryFilter = CategoryFilter::All;
+            rebuildVisibleList(false);
+            idx = findIdx();
+        }
+        if (idx < 0 && !targetTicoSys.empty()) {
+            m_activeFolder = "tico:" + targetTicoSys;
             rebuildVisibleList(false);
             idx = findIdx();
         }
@@ -3840,7 +3878,7 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {card.x + 140.f, listTopY + 50.f, card.width - 280.f, 300.f},
                                  m_playtimeRange == 1 ? "No Activity in Last 7 Days" : "No Playtime Data Yet",
-                                 "Play Nintendo Switch titles and Horizon OS will automatically record your playtime statistics here.",
+                                 "Play Switch titles or Tico retro ROMs and Chrysalis will automatically record your playtime here.",
                                  m_playtimeRange == 1 ? "L / R  Switch to All-Time" : nullptr);
     } else {
         constexpr float rowH = 62.f;
@@ -3876,8 +3914,10 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
             ren.drawText(rnkStr, {rnk.center().x - rsz.x * 0.5f, rnk.center().y - rsz.y * 0.5f - 0.5f},
                          &m_fonts.small, idx < 3 ? rankCol : pal.textSecondary);
 
-            // 40x40 rounded game icon
-            const LibraryEntry* ent = m_lib.findByTitleId(row.titleId);
+            // 40x40 rounded game icon (Switch Title or Tico Retro ROM!)
+            const LibraryEntry* ent = (row.titleId != 0)
+                ? m_lib.findByTitleId(row.titleId)
+                : (!row.entryKey.empty() ? m_lib.findMutableByKey(row.entryKey) : nullptr);
             const nxui::Rect ic{rnk.right() + 10.f, rr.center().y - 20.f, 40.f, 40.f};
             if (ent) {
                 m_lib.requestIcon(*const_cast<LibraryEntry*>(ent));
@@ -3886,13 +3926,19 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
                 draw::drawTextureCoverRounded(ren, ent->iconTex.get(), ic, 10.f);
             } else {
                 ren.drawRoundedRect(ic, pal.cardBg, 10.f);
-                draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGamepad, ic.center(), pal.textMuted, 20.f);
+                draw::drawGlyphCentered(ren, m_fonts.icons,
+                                        (!row.entryKey.empty() ? draw::icon::kRetro : draw::icon::kGamepad),
+                                        ic.center(), pal.textMuted, 20.f);
             }
 
             // Title + Horizontal Accent-Gradient Playtime Bar
             std::string title;
             if (ent) {
                 title = LibraryManager::displayTitle(*ent, m_cfg);
+            } else if (!row.entryKey.empty()) {
+                const size_t sep = row.entryKey.rfind(':');
+                title = (sep != std::string::npos && sep + 1 < row.entryKey.size())
+                    ? row.entryKey.substr(sep + 1) : row.entryKey;
             } else {
                 char tidBuf[32]{};
                 std::snprintf(tidBuf, sizeof(tidBuf), "Title %016lX", static_cast<unsigned long>(row.titleId));

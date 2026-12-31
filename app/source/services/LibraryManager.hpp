@@ -122,7 +122,8 @@ public:
     // folderId == "" means Home top-level; otherwise "fav", "switch", "retro", "hb", "tico:<sys>", or "custom:<idx>"
     std::vector<LibraryEntry*> buildView(const std::string& folderId, const Config& cfg,
                                          const std::string& searchFilter = "",
-                                         const std::unordered_map<uint64_t, uint64_t>* playSecByTid = nullptr);
+                                         const std::unordered_map<uint64_t, uint64_t>* playSecByTid = nullptr,
+                                         const std::unordered_map<std::string, uint64_t>* ticoPlaySecByKey = nullptr);
     static void applyLastPlayedOrder(std::vector<LibraryEntry*>& games, const Config& cfg);
     std::string folderTitleForId(const std::string& folderId, const Config* cfg = nullptr) const;
     bool isRetroEntry(const LibraryEntry& e) const;

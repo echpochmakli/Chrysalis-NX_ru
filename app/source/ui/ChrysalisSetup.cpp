@@ -464,6 +464,13 @@ void ChrysalisApp::handleSetupWizardInput(const NavDirs& nav, float dt) {
                     return;
                 }
             }
+            if (m_setupSubRects[4].width > 1.f && m_setupSubRects[4].expanded(4.f).contains(tx, ty)) {
+                m_cfg.showPlatformBadges = !m_cfg.showPlatformBadges;
+                m_cfg.save();
+                m_audio.play(m_cfg.showPlatformBadges ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
+                return;
+            }
         } else if (m_setupStep == 4) {
             for (int i = 0; i < 8; ++i) {
                 if (m_setupCardRects[i].width > 1.f && m_setupCardRects[i].contains(tx, ty)) {
@@ -596,7 +603,14 @@ void ChrysalisApp::handleSetupWizardInput(const NavDirs& nav, float dt) {
             }
             break;
         }
-        case 3: { // Platform Logo Style + Standalone Folder Cover Icon (Live Visual Preview!)
+        case 3: { // Platform Logo Style + Show/Hide Tile Logos + Standalone Folder Cover Icon
+            if (in.isDown(nxui::Button::Y)) {
+                m_cfg.showPlatformBadges = !m_cfg.showPlatformBadges;
+                m_cfg.save();
+                m_audio.play(m_cfg.showPlatformBadges ? SoundId::ToggleOn : SoundId::ToggleOff);
+                triggerHapticTick(0.06f, 12);
+                break;
+            }
             if (in.isDown(nxui::Button::ZL) || nav.up) {
                 applyFolderCoverLive((m_cfg.folderCoverStyle + 3) % 4);
                 break;
@@ -1076,30 +1090,53 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
     } else if (m_setupStep == 3) {
         // ── STEP 3: LIVE VISUAL PLATFORM LOGO STYLE & FOLDER COVER PICKER ───
         drawStepHeading("Platform Logos & Folder Covers",
-                        "Preview logo styles live below — Left / Right picks logos, Up / Down flips folder covers.");
+                        "Left / Right picks logos  •  Y hides or shows logos on game icons  •  Up / Down flips folder covers.");
 
         // Live Interactive Preview Stage (uses REAL active atlas & draw helpers!)
         const nxui::Rect stage{card.x + 42.f, card.y + 106.f, card.width - 84.f, 152.f};
         ren.drawRoundedRect(stage, pal.cardSubtle, 20.f);
         ren.drawRoundedRectOutline(stage, pal.cardDivider, 20.f, 1.1f);
 
-        // Column 1: Live Hero Platform Pills + Micro-Badges
+        // Column 1: Live Hero Platform Pills + Toggleable Tile Logos
         {
             const float c1x = stage.x + 22.f;
-            ren.drawText("Hero Bar & Tile Badges", {c1x, stage.y + 12.f}, &m_fonts.micro, pal.textMuted);
+            ren.drawText("Hero & Tile Logos", {c1x, stage.y + 12.f}, &m_fonts.micro, pal.textMuted);
+            // Interactive toggle pill to show/hide console logos on game icons (Y or Tap!)
+            const nxui::Rect togR{stage.x + 164.f, stage.y + 7.f, 156.f, 24.f};
+            m_setupSubRects[4] = togR;
+            ren.drawRoundedRect(togR, m_cfg.showPlatformBadges ? pal.accentMint : pal.surfacePill, 12.f);
+            ren.drawRoundedRectOutline(togR, m_cfg.showPlatformBadges ? pal.accentMint : pal.surfacePillBorder, 12.f, 1.1f);
+            const char* togLbl = m_cfg.showPlatformBadges ? "Y  Icon Logos: On" : "Y  Icon Logos: Off";
+            const nxui::Vec2 tsz = m_fonts.micro.measure(togLbl);
+            ren.drawText(togLbl, {togR.center().x - tsz.x * 0.5f, togR.center().y - tsz.y * 0.5f - 0.5f},
+                         &m_fonts.micro, m_cfg.showPlatformBadges ? nxui::Color::white() : pal.textSecondary);
+
             const float pw1 = draw::drawPlatformStatPill(ren, c1x, stage.y + 38.f, 34.f, pal.badgePlatform,
                                                          "NS", false, false, "Switch", m_fonts);
             if (c1x + pw1 + 10.f < stage.x + 310.f) {
                 draw::drawPlatformStatPill(ren, c1x + pw1 + 10.f, stage.y + 38.f, 34.f, pal.badgePlatform,
                                            "psp", false, true, "PSP", m_fonts);
             }
-            // Live tile micro-badges preview row
+            // Live tile micro-badges preview row (reflects m_cfg.showPlatformBadges live!)
             const float by = stage.y + 92.f;
-            draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x,         by, "NS",  false, false);
-            draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x + 70.f,  by, "3DS", false, true);
-            draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x + 148.f, by, "WII", false, true);
-            draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x + 216.f, by, "PSP", false, true);
-            const char* modeHint = (m_cfg.platformBadgeStyle == 0) ? "Compact tile badges  •  HD logo headers"
+            if (m_cfg.showPlatformBadges) {
+                draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x,         by, "NS",  false, false);
+                draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x + 70.f,  by, "3DS", false, true);
+                draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x + 148.f, by, "WII", false, true);
+                draw::drawPlatformMicroBadge(ren, m_fonts.micro, c1x + 216.f, by, "PSP", false, true);
+            } else {
+                const nxui::Rect offR{c1x, by - 3.f, 290.f, 26.f};
+                ren.drawRoundedRect(offR, pal.surfacePill, 13.f);
+                ren.drawRoundedRectOutline(offR, pal.cardDivider, 13.f, 1.f);
+                const std::string offTxt = draw::ellipsize("Hidden on game icons (clean icons only)",
+                                                           m_fonts.micro, offR.width - 16.f);
+                const nxui::Vec2 osz = m_fonts.micro.measure(offTxt);
+                ren.drawText(offTxt, {offR.center().x - osz.x * 0.5f, offR.center().y - osz.y * 0.5f - 0.5f},
+                             &m_fonts.micro, pal.textMuted);
+            }
+            const char* modeHint = !m_cfg.showPlatformBadges
+                                 ? "Clean game icons  •  HD headers kept"
+                                 : (m_cfg.platformBadgeStyle == 0) ? "Compact tile badges  •  HD logo headers"
                                  : (m_cfg.platformBadgeStyle == 1) ? "HD Color Logo only (no text)"
                                  : (m_cfg.platformBadgeStyle == 2) ? "Minimal White Logo only (no text)"
                                                                    : "Clean Text badges only";
@@ -1347,7 +1384,9 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             {"HOME Layout",      layoutTitle(m_cfg.layoutMode),                   draw::icon::kGridView},
             {"Visual & Dock",    std::string(visualModeName(m_cfg.visualMode))
                                  + "  •  " + Config::dockIconStyleName(m_cfg.dockIconStyle), draw::icon::kPalette},
-            {"Logos & Folders",  std::string(Config::platformBadgeStyleName(m_cfg.platformBadgeStyle))
+            {"Logos & Folders",  std::string(m_cfg.showPlatformBadges
+                                     ? Config::platformBadgeStyleName(m_cfg.platformBadgeStyle)
+                                     : "Hidden on Icons")
                                  + "  •  " + Config::folderCoverStyleName(m_cfg.folderCoverStyle),
                                                                                   draw::icon::kGamepad},
             {"ROMs & Audio",     std::string(m_cfg.showPortsRetroOnHome ? "ROMs on HOME" : "Folders Only")
@@ -1443,7 +1482,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "X", "Skip Discord", &hw); hx += hw + 12.f;
             draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "R", "Next Step");
         } else {
-            float hx = (m_setupStep == 2 || m_setupStep == 3) ? 380.f
+            float hx = (m_setupStep == 3) ? 340.f
+                     : (m_setupStep == 2) ? 380.f
                      : ((m_setupStep == 5) ? 556.f : 458.f);
             const char* aLbl = (m_setupStep == 4) ? "Toggle / Cycle"
                              : (m_setupStep == 5) ? "Start Chrysalis"
@@ -1452,6 +1492,7 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             if (m_setupStep == 2) {
                 draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "ZL", "Dock Icons", &hw); hx += hw + 12.f;
             } else if (m_setupStep == 3) {
+                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "Y",  "Icon Logos",   &hw); hx += hw + 12.f;
                 draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "ZL", "Folder Cover", &hw); hx += hw + 12.f;
             }
             if (m_setupStep + 1 < kStepCount) {

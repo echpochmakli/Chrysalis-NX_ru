@@ -202,12 +202,36 @@ bool ChrysalisApp::onCreate() {
         (m_cfg.accentPreset == 5 && !m_cfg.adaptiveAccentGlow) ? 0 : m_cfg.accentPreset));
 
     nxui::shared_fonts::ensureLoaded();
-    auto loadFont = [&](nxui::Font& f, const char* relPath, int pt, bool attachCjk) {
+    // Preload bundled DejaVuSans.ttf once as an extended-Latin/Vietnamese fallback for Poppins
+    // (covers U+1E00..U+1EFF precomposed Vietnamese & U+0300..U+036F combining marks cleanly).
+    m_dejavuFallbackData.clear();
+    {
+        const std::string djPath = assetPath("fonts/DejaVuSans.ttf");
+        if (std::FILE* fp = std::fopen(djPath.c_str(), "rb")) {
+            if (std::fseek(fp, 0, SEEK_END) == 0) {
+                const long sz = std::ftell(fp);
+                if (sz > 0 && sz <= 4L * 1024L * 1024L) {
+                    std::rewind(fp);
+                    m_dejavuFallbackData.resize(static_cast<size_t>(sz));
+                    if (std::fread(m_dejavuFallbackData.data(), 1, m_dejavuFallbackData.size(), fp) != m_dejavuFallbackData.size()) {
+                        m_dejavuFallbackData.clear();
+                    }
+                }
+            }
+            std::fclose(fp);
+        }
+    }
+    auto loadFont = [&](nxui::Font& f, const char* relPath, int pt, bool attachFallbacks) {
         const std::string primary = assetPath(relPath);
-        if (!f.load(gpu, ren, primary, pt))
+        const bool loadedPrimary = f.load(gpu, ren, primary, pt);
+        if (!loadedPrimary)
             f.load(gpu, ren, assetPath("fonts/DejaVuSans.ttf"), pt);
-        if (attachCjk)
+        if (attachFallbacks) {
+            if (loadedPrimary && !m_dejavuFallbackData.empty()) {
+                f.addFallbackFromMemory(m_dejavuFallbackData.data(), m_dejavuFallbackData.size());
+            }
             nxui::shared_fonts::attachFallbacks(f);
+        }
     };
 
     loadFont(m_fonts.title,    "fonts/Poppins-Bold.ttf",          30, true);
@@ -1161,16 +1185,20 @@ const std::vector<int>& ChrysalisApp::cachedDetailsShotsForTitle(uint64_t titleI
     return m_cachedDetailsGameShots;
 }
 
-const GameActivityStats& ChrysalisApp::cachedDetailsStatsForTitle(uint64_t titleId) {
-    if (titleId == 0) {
+const GameActivityStats& ChrysalisApp::cachedDetailsStatsForEntry(const LibraryEntry& ent) {
+    if (ent.titleId == 0 && ent.kind != EntryKind::TicoRom) {
         static const GameActivityStats kEmpty{};
         return kEmpty;
     }
     const uint64_t rev = m_sys.statsRevision();
-    if (titleId != m_cachedDetailsStatsTid || rev != m_cachedDetailsStatsRev) {
-        m_cachedDetailsStatsTid = titleId;
+    if (ent.key != m_cachedDetailsStatsKey || rev != m_cachedDetailsStatsRev) {
+        m_cachedDetailsStatsKey = ent.key;
         m_cachedDetailsStatsRev = rev;
-        m_cachedDetailsStats = m_sys.getGameActivity(titleId);
+        if (ent.titleId != 0) {
+            m_cachedDetailsStats = m_sys.getGameActivity(ent.titleId);
+        } else {
+            m_cachedDetailsStats = m_sys.getTicoActivity(ent.key);
+        }
     }
     return m_cachedDetailsStats;
 }
@@ -1316,11 +1344,14 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
         prevKey = selectedEntry()->key;
 
     std::unordered_map<uint64_t, uint64_t> playSecByTid;
+    std::unordered_map<std::string, uint64_t> ticoPlaySecByKey;
     if (m_cfg.sortMode == SortMode::MostPlayed) {
         playSecByTid = m_sys.playSecondsSnapshot();
+        ticoPlaySecByKey = m_sys.ticoPlaySecondsSnapshot();
         m_lastMostPlayedStatsRev = m_sys.statsRevision();
     }
     const auto* playPtr = playSecByTid.empty() ? nullptr : &playSecByTid;
+    const auto* ticoPlayPtr = ticoPlaySecByKey.empty() ? nullptr : &ticoPlaySecByKey;
 
     auto sortCategoryGames = [&](std::vector<LibraryEntry*>& list) {
         if (m_cfg.sortMode == SortMode::LastPlayed) {
@@ -1330,11 +1361,18 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
                 return toLowerAscii(LibraryManager::displayTitle(*a, m_cfg)) <
                        toLowerAscii(LibraryManager::displayTitle(*b, m_cfg));
             });
-        } else if (m_cfg.sortMode == SortMode::MostPlayed && playPtr) {
+        } else if (m_cfg.sortMode == SortMode::MostPlayed && (playPtr || ticoPlayPtr)) {
             auto getSec = [&](const LibraryEntry* e) -> uint64_t {
-                if (!e || e->titleId == 0) return 0;
-                auto it = playPtr->find(e->titleId);
-                return (it != playPtr->end()) ? it->second : 0;
+                if (!e) return 0;
+                if (e->titleId != 0 && playPtr) {
+                    auto it = playPtr->find(e->titleId);
+                    return (it != playPtr->end()) ? it->second : 0;
+                }
+                if (e->kind == EntryKind::TicoRom && ticoPlayPtr) {
+                    auto it = ticoPlayPtr->find(e->key);
+                    return (it != ticoPlayPtr->end()) ? it->second : 0;
+                }
+                return 0;
             };
             std::stable_sort(list.begin(), list.end(), [&](const LibraryEntry* a, const LibraryEntry* b) {
                 uint64_t sa = getSec(a), sb = getSec(b);
@@ -1354,10 +1392,10 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
     if (m_activeFolder.empty() && m_searchQuery.empty() && m_categoryFilter != CategoryFilter::All) {
         switch (m_categoryFilter) {
             case CategoryFilter::Switch:
-                m_visible = m_lib.buildView("switch", m_cfg, "", playPtr);
+                m_visible = m_lib.buildView("switch", m_cfg, "", playPtr, ticoPlayPtr);
                 break;
             case CategoryFilter::Retro: {
-                m_visible = m_lib.buildView("retro", m_cfg, "", playPtr);
+                m_visible = m_lib.buildView("retro", m_cfg, "", playPtr, ticoPlayPtr);
                 std::unordered_set<std::string> seen;
                 seen.reserve(m_visible.size() + 64);
                 for (const auto* e : m_visible) if (e) seen.insert(e->key);
@@ -1369,10 +1407,10 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
                 break;
             }
             case CategoryFilter::Homebrew:
-                m_visible = m_lib.buildView("hb", m_cfg, "", playPtr);
+                m_visible = m_lib.buildView("hb", m_cfg, "", playPtr, ticoPlayPtr);
                 break;
             case CategoryFilter::Favorites:
-                m_visible = m_lib.buildView("fav", m_cfg, "", playPtr);
+                m_visible = m_lib.buildView("fav", m_cfg, "", playPtr, ticoPlayPtr);
                 break;
             case CategoryFilter::Playing: {
                 m_visible.clear();
@@ -1400,11 +1438,11 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
                 break;
             }
             default:
-                m_visible = m_lib.buildView(m_activeFolder, m_cfg, m_searchQuery, playPtr);
+                m_visible = m_lib.buildView(m_activeFolder, m_cfg, m_searchQuery, playPtr, ticoPlayPtr);
                 break;
         }
     } else {
-        m_visible = m_lib.buildView(m_activeFolder, m_cfg, m_searchQuery, playPtr);
+        m_visible = m_lib.buildView(m_activeFolder, m_cfg, m_searchQuery, playPtr, ticoPlayPtr);
     }
 
     // Always pin the currently playing/suspended game (or Full-RAM homebrew/Tico ROM)
@@ -1926,8 +1964,12 @@ void ChrysalisApp::launchSelectedEntry(const LibraryEntry& entry, const AccountU
     bool shouldExit = false;
     std::string msg = m_lib.launchEntry(entry, shouldExit);
     if (shouldExit) {
+        const uint64_t nowUtc = chrysalis::clock::nowUtcSec();
         if (entry.kind == EntryKind::SwitchTitle || entry.kind == EntryKind::TicoRom) {
-            m_cfg.recordRecentLaunch(entry.key, chrysalis::clock::nowUtcSec());
+            m_cfg.recordRecentLaunch(entry.key, nowUtc);
+        }
+        if (entry.kind == EntryKind::TicoRom) {
+            m_sys.recordTicoLaunchOnlyAsync(entry.key, nowUtc);
         }
         prepareSafePowerAction();
         m_discord.beginShutdown();
@@ -2198,6 +2240,7 @@ void ChrysalisApp::processDaemonNotifications() {
                 break;
             case M::ApplicationSuspended:
                 m_daemon.setSuspendedAppId(n.app_id);
+                m_sys.refreshTicoPlaytimeAsync();
                 rebuildVisibleList(false);
                 if (m_cfg.returnAnimStyle != 2) {
                     if (m_lockScreenOpen) m_returnCapPendingOnUnlock = true;
@@ -2207,6 +2250,7 @@ void ChrysalisApp::processDaemonNotifications() {
                 break;
             case M::ApplicationExited:
                 m_daemon.setSuspendedAppId(0);
+                m_sys.refreshTicoPlaytimeAsync();
                 rebuildVisibleList(true);
                 app().requestRedraw();
                 break;
@@ -3513,6 +3557,10 @@ void ChrysalisApp::onUpdate(float dt) {
                 m_cachedSelRaTotal = prog.numTotal;
                 if (sel->titleId != 0) {
                     auto st = m_sys.getGameActivity(sel->titleId);
+                    m_cachedSelPlaySec = st.totalPlaySec;
+                    m_cachedSelLaunches = st.timesPlayed;
+                } else if (sel->kind == EntryKind::TicoRom) {
+                    auto st = m_sys.getTicoActivity(sel->key);
                     m_cachedSelPlaySec = st.totalPlaySec;
                     m_cachedSelLaunches = st.timesPlayed;
                 }
@@ -5247,16 +5295,16 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeTrophy,
                                          draw::icon::kTrophy, raStr, m_fonts) + 10.f;
             }
-            if (sel->titleId != 0) {
+            if (sel->titleId != 0 || sel->kind == EntryKind::TicoRom) {
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeTime,
                                          draw::icon::kClock, SystemInfo::formatDuration(m_cachedSelPlaySec), m_fonts) + 10.f;
                 std::string sessStr = m_cachedSelLaunches > 0
                     ? (std::to_string(m_cachedSelLaunches) + (m_cachedSelLaunches == 1 ? " play" : " plays"))
-                    : ("v" + sel->version);
+                    : (sel->kind == EntryKind::TicoRom ? "0 plays" : ("v" + sel->version));
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeSessions,
                                          draw::icon::kHistory, sessStr, m_fonts) + 10.f;
-                // Per-game screenshot quick-badge (tapping jumps straight into Snapshots!)
-                const int shotCnt = cachedShotCountForTitle(sel->titleId);
+                // Per-game screenshot quick-badge (Switch titles only; tapping jumps straight into Snapshots!)
+                const int shotCnt = (sel->titleId != 0) ? cachedShotCountForTitle(sel->titleId) : 0;
                 if (shotCnt > 0 && px < 860.f) {
                     const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
                                                         draw::icon::kSnapshots, std::to_string(shotCnt), m_fonts);
@@ -5970,10 +6018,10 @@ void ChrysalisApp::renderCinemaCoversHome(nxui::Renderer& ren) {
             if (gameSt >= 1 && gameSt <= 5) {
                 px += draw::drawGameStatusStatPill(ren, px, py, ph, gameSt, m_fonts) + 8.f;
             }
-            if (sel->titleId != 0) {
+            if (sel->titleId != 0 || sel->kind == EntryKind::TicoRom) {
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeTime, draw::icon::kClock,
                                          SystemInfo::formatDuration(m_cachedSelPlaySec), m_fonts) + 8.f;
-                const int shotCnt = cachedShotCountForTitle(sel->titleId);
+                const int shotCnt = (sel->titleId != 0) ? cachedShotCountForTitle(sel->titleId) : 0;
                 if (shotCnt > 0) {
                     const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
                                                         draw::icon::kSnapshots, std::to_string(shotCnt), m_fonts);
@@ -6356,15 +6404,15 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
                 std::string raStr = std::to_string(m_cachedSelRaUnlocked) + "/" + std::to_string(m_cachedSelRaTotal);
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeTrophy, draw::icon::kTrophy, raStr, m_fonts) + 10.f;
             }
-            if (sel->titleId != 0) {
+            if (sel->titleId != 0 || sel->kind == EntryKind::TicoRom) {
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeTime, draw::icon::kClock,
                                          SystemInfo::formatDuration(m_cachedSelPlaySec), m_fonts) + 10.f;
                 std::string sessStr = m_cachedSelLaunches > 0
                     ? (std::to_string(m_cachedSelLaunches) + (m_cachedSelLaunches == 1 ? " play" : " plays"))
-                    : ("v" + sel->version);
+                    : (sel->kind == EntryKind::TicoRom ? "0 plays" : ("v" + sel->version));
                 px += draw::drawStatPill(ren, px, py, ph, pal.badgeSessions, draw::icon::kHistory,
                                          sessStr, m_fonts) + 10.f;
-                const int shotCnt = cachedShotCountForTitle(sel->titleId);
+                const int shotCnt = (sel->titleId != 0) ? cachedShotCountForTitle(sel->titleId) : 0;
                 if (shotCnt > 0 && px + 76.f < rightGuardX) {
                     const float sw = draw::drawStatPill(ren, px, py, ph, nxui::Color(0xFF6B8BFFu),
                                                         draw::icon::kSnapshots, std::to_string(shotCnt), m_fonts);
@@ -6507,7 +6555,7 @@ void ChrysalisApp::renderGameDetails(nxui::Renderer& ren) {
     }
 
     // Bottom Floating 4-Tab Switcher Pill using cached stats & RA progress (ZERO per-frame mutex/copy!)
-    const auto& stats = cachedDetailsStatsForTitle(active.titleId);
+    const auto& stats = cachedDetailsStatsForEntry(active);
     const RaGameProgress& raProg = m_detailsGlobalRa ? m_cachedGlobalRaProg : m_cachedDetailsRaProg;
     const bool raMatched = m_detailsGlobalRa ? (raProg.gameId > 0) : m_cachedDetailsRaMatched;
 
@@ -6593,7 +6641,7 @@ void ChrysalisApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& a
     ren.drawRoundedRect(infoCard, pal.cardBg, pal.cardRadius);
     ren.drawRoundedRectOutline(infoCard, pal.surfacePillBorder, pal.cardRadius, 1.f);
 
-    const auto& stats = cachedDetailsStatsForTitle(ent.titleId);
+    const auto& stats = cachedDetailsStatsForEntry(ent);
 
     std::string shortTitle = draw::ellipsize(LibraryManager::displayTitle(ent, m_cfg), m_fonts.title, 440.f);
     ren.drawText(shortTitle, {infoCard.x + 28.f, infoCard.y + 24.f}, &m_fonts.title, pal.accentMint);
@@ -6610,7 +6658,7 @@ void ChrysalisApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& a
     float pillRight = infoCard.right() - 24.f;
     pillRight = drawMiniPill(pillRight, draw::icon::kSparkle, pal.badgeTrophy,
                              ent.kind == EntryKind::TicoRom ? ent.platform : ("v" + ent.version));
-    if (ent.titleId != 0)
+    if (ent.titleId != 0 || ent.kind == EntryKind::TicoRom)
         drawMiniPill(pillRight, draw::icon::kClock, pal.badgeSessions, SystemInfo::formatDuration(stats.totalPlaySec));
 
     char metaBuf[256]{};
@@ -6651,8 +6699,15 @@ void ChrysalisApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& a
         if (m_cachedSoftInfo.valid && m_cachedSoftInfoKey == ent.key) {
             desc += " (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + " on " + m_cachedSoftInfo.location + ")";
         }
-        desc += " at " + ent.romPath + ".\n\n"
-                "Launches through Tico's native " + ent.ticoSystem + " emulator core with Full RAM. Switch to Manage with [L]/[R] for options.";
+        desc += " at " + ent.romPath + ". ";
+        if (stats.hasData) {
+            desc += "Played for " + SystemInfo::formatDuration(stats.totalPlaySec) + " across " +
+                    std::to_string(stats.timesPlayed) + (stats.timesPlayed == 1 ? " session" : " sessions") +
+                    " (last played " + SystemInfo::formatDate(stats.lastPlayedPosix) + ").\n\n";
+        } else {
+            desc += "Playtime and daily sessions are tracked automatically when launched in Full-RAM.\n\n";
+        }
+        desc += "Launches through Tico's native " + ent.ticoSystem + " emulator core. Switch tabs with [L]/[R] for Achievements, Activity Log & Manage.";
     } else if (ent.kind == EntryKind::HomebrewNro) {
         desc = "Homebrew application at " + ent.nroPath;
         if (m_cachedSoftInfo.valid && m_cachedSoftInfoKey == ent.key) {
@@ -6887,7 +6942,7 @@ void ChrysalisApp::renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rec
 
     const GameActivityStats& stats = m_detailsGlobalActivity
         ? cachedOverallStats()
-        : cachedDetailsStatsForTitle(ent.titleId);
+        : cachedDetailsStatsForEntry(ent);
 
     ren.drawText(m_detailsGlobalActivity ? "Activity Log  •  All Games" : "Activity Log",
                  {area.x + 32.f, area.y + 24.f}, &m_fonts.title, pal.accentMint);

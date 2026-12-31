@@ -53,10 +53,16 @@ char mapStyledUnicodeToAscii(uint32_t cp) {
 }
 
 bool isCleanPrintableCp(uint32_t cp) {
-    // Standard ASCII + Latin-1 Supplement + common punctuation (bullets, smart quotes, dashes)
+    // Standard ASCII + Latin-1 Supplement + Latin Extended-A/B (covers Đ/đ, Ơ/ơ, Ư/ư, European accents)
     if (cp >= 0x20 && cp <= 0x7E) return true;
     if (cp >= 0x00A0 && cp <= 0x024F) return true;
+    // Combining Diacritical Marks (NFD decomposed Latin / Vietnamese accents)
+    if (cp >= 0x0300 && cp <= 0x036F) return true;
+    // Latin Extended Additional (precomposed Vietnamese letters: ế, ệ, ạ, ợ, ự, ằ, ữ, etc.)
+    if (cp >= 0x1E00 && cp <= 0x1EFF) return true;
+    // Common punctuation & currency (bullets, smart quotes, dashes, ₫ Dong, € Euro)
     if (cp >= 0x2010 && cp <= 0x2027) return true;
+    if (cp == 0x20AB || cp == 0x20AC) return true;
     // Standard CJK / Hiragana / Katakana / Hangul (covered cleanly by Switch SharedFonts!)
     if (cp >= 0x3040 && cp <= 0x30FF) return true;
     if (cp >= 0x4E00 && cp <= 0x9FFF) return true;

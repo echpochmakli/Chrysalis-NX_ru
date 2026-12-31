@@ -38,6 +38,7 @@ struct GameActivityStats {
 
 struct PlayStatSummary {
     uint64_t titleId = 0;
+    std::string entryKey; // Non-empty for Tico ROMs (titleId == 0)
     uint64_t playTimeSeconds = 0;
     uint32_t playCount = 0;
     uint64_t lastPlayedTimestamp = 0;
@@ -107,13 +108,19 @@ public:
     // Non-blocking cached Horizon pdm:qry stats for a Switch Title ID!
     // Never blocks the UI thread — queues async lookup on miss & bumps statsRevision().
     GameActivityStats getGameActivity(uint64_t titleId);
+    // Non-blocking cached Tico retro ROM playtime & 7-day activity stats (persisted in tico_playtime.json)
+    GameActivityStats getTicoActivity(const std::string& key) const;
     uint64_t statsRevision() const { return m_statsRevision.load(std::memory_order_relaxed); }
-    // Overall console 7-day & lifetime activity (sums across all played titles)
+    // Overall console 7-day & lifetime activity (sums across both Switch & Tico played titles)
     GameActivityStats getOverallActivity();
-    // Top played games sorted descending by lifetime playTimeSeconds (for Most Played bar chart & sorting)
+    // Top played games (Switch + Tico) sorted descending by lifetime playTimeSeconds
     std::vector<PlayStatSummary> topPlayedGames(size_t maxCount = 10) const;
-    // Fast single-lock snapshot of cached lifetime play seconds by TitleID (for MostPlayed view sort)
+    // Fast single-lock snapshots of cached lifetime play seconds (for MostPlayed view sort)
     std::unordered_map<uint64_t, uint64_t> playSecondsSnapshot() const;
+    std::unordered_map<std::string, uint64_t> ticoPlaySecondsSnapshot() const;
+    // Async triggers (0 UI-thread SD I/O): ingest daemon-flushed Tico playtime or record standalone launch
+    void refreshTicoPlaytimeAsync();
+    void recordTicoLaunchOnlyAsync(const std::string& key, uint64_t nowUtc);
 
     // v2.0 Live SoC temperature polled safely on background thread every ~3s (-1.0f if unavailable)
     float socTempC() const { return m_socTempC.load(std::memory_order_relaxed); }
@@ -159,10 +166,23 @@ private:
     std::condition_variable m_pdmCv;
     std::deque<uint64_t> m_pdmPriorityQueue;
     std::unordered_set<uint64_t> m_pdmRequested;
+    struct TicoPlayRecord {
+        uint64_t totalPlaySec = 0;
+        uint32_t timesPlayed = 0;
+        uint64_t firstPlayedPosix = 0;
+        uint64_t lastPlayedPosix = 0;
+        std::unordered_map<std::string, uint64_t> dailySec; // "YYYY-MM-DD" -> seconds
+    };
+
     std::unordered_map<uint64_t, GameActivityStats> m_statsCache;
     std::unordered_map<uint64_t, std::array<float, 7>> m_dailyByTid;
     std::vector<uint64_t> m_discoveredTids;
     std::array<float, 7> m_dailyTotal{};
+    std::unordered_map<std::string, TicoPlayRecord> m_ticoStats;
+    std::unordered_map<std::string, std::array<float, 7>> m_ticoDailyHours;
+    std::array<float, 7> m_ticoDailyTotal{};
+    bool m_ticoRefreshPending = false;
+    std::deque<std::pair<std::string, uint64_t>> m_ticoManualLaunches;
     bool m_eventsScanned = false;
     uint64_t m_todayMidnightUtc = 0;
 };

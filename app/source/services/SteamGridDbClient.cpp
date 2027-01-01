@@ -3933,7 +3933,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
                     requestDiagFlush(false);
                 }
             } else {
-                slot.errorText = "VRAM full";
+                slot.errorText = "Видеопамять заполнена";
                 logDiag("[thumb] gpu fail used=%zu/%zu w=%d h=%d",
                         static_cast<size_t>(gpu.imageMemoryUsed()),
                         static_cast<size_t>(gpu.imageMemoryBudget()),
@@ -3941,8 +3941,8 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
                 requestDiagFlush(false);
                 std::lock_guard<std::mutex> lk(m_candMutex);
                 if (m_thumbGen.load(std::memory_order_acquire) == curGen) {
-                    char ebuf[64];
-                    std::snprintf(ebuf, sizeof(ebuf), "VRAM full (%zu/%zu MiB)",
+                    char ebuf[96];
+                    std::snprintf(ebuf, sizeof(ebuf), "Видеопамять заполнена (%zu/%zu МиБ)",
                                   static_cast<size_t>(gpu.imageMemoryUsed() / (1024u * 1024u)),
                                   static_cast<size_t>(gpu.imageMemoryBudget() / (1024u * 1024u)));
                     m_thumbLastError = ebuf;
@@ -3950,7 +3950,7 @@ void SteamGridDbClient::update(float dt, nxui::GpuDevice& gpu, nxui::Renderer& r
             }
         } else {
             slot.failed = true;
-            slot.errorText = tr.errorText.empty() ? std::string("Preview failed") : tr.errorText;
+            slot.errorText = tr.errorText.empty() ? std::string("Сбой предпросмотра") : tr.errorText;
         }
         slot.failedAtSec = slot.failed ? nowSteadySec() : 0;
         const bool okUpload = !slot.failed && slot.tex.valid();
@@ -6442,7 +6442,7 @@ void SteamGridDbClient::startGameSearch(const std::string& query) {
         auto cancel = std::make_shared<std::atomic<bool>>(false);
         m_gameSearchActiveCancel = cancel;
         m_gameSearchResults.clear();
-        m_gameSearchStatus = "Searching SteamGridDB...";
+        m_gameSearchStatus = "Поиск в SteamGridDB...";
         m_pendingGameSearch = GameSearchJob{gen, query, cancel};
         ensureGameSearchThreadLocked();
     }
@@ -6490,32 +6490,32 @@ void SteamGridDbClient::gameSearchWorkerLoop() {
         }
 
         std::vector<SgdbGameCandidate> out;
-        std::string status = "No matching games found.";
+        std::string status = "Игры не найдены.";
 
         const std::string clean = cleanGameTitle(job.query);
         if (apiKey.empty()) {
-            status = "Set your SteamGridDB API key in Settings first.";
+            status = "Укажите ключ API SteamGridDB в настройках.";
         } else if (m_authError.load()) {
-            status = "SteamGridDB API key rejected (HTTP 401/403). Check Settings.";
+            status = "Ключ SteamGridDB отклонён (HTTP 401/403). Проверьте настройки.";
         } else if (clean.empty()) {
-            status = "Enter a game title to search.";
+            status = "Введите название игры.";
         } else {
             if (!gsCurl) gsCurl = curl_easy_init();
             const std::string url =
                 "https://www.steamgriddb.com/api/v2/search/autocomplete/" + urlEncode(clean);
             HttpResult r = httpGetEx(url, true, apiKey, job.cancel.get(), true, /*bypassBackoff=*/true, gsCurl);
             if (r.status == 401 || r.status == 403) {
-                status = "Invalid SteamGridDB API key (HTTP " + std::to_string(r.status) + ").";
+                status = "Неверный ключ SteamGridDB (HTTP " + std::to_string(r.status) + ").";
             } else if (r.status == 429) {
-                status = "SteamGridDB rate-limited (HTTP 429). Try again shortly.";
+                status = "Лимит запросов SteamGridDB (HTTP 429). Повторите позже.";
             } else if (!r.ok()) {
                 if (r.curlRc != 0) {
-                    status = "Search failed (curl " + std::to_string(r.curlRc) + ": " +
+                    status = "Ошибка поиска (curl " + std::to_string(r.curlRc) + ": " +
                              curl_easy_strerror(static_cast<CURLcode>(r.curlRc)) + ").";
                 } else if (r.status > 0) {
-                    status = "Search failed (HTTP " + std::to_string(r.status) + ").";
+                    status = "Ошибка поиска (HTTP " + std::to_string(r.status) + ").";
                 } else {
-                    status = "Search failed (check Wi-Fi).";
+                    status = "Ошибка поиска. Проверьте Wi-Fi.";
                 }
             } else {
                 try {
@@ -6533,7 +6533,7 @@ void SteamGridDbClient::gameSearchWorkerLoop() {
                     }
                 } catch (...) {}
                 if (!out.empty()) {
-                    status = "Found " + std::to_string(out.size()) + " games — press A to bind";
+                    status = "Найдено: " + std::to_string(out.size()) + " игр. Нажмите A для привязки";
                 }
             }
         }
@@ -6547,7 +6547,7 @@ void SteamGridDbClient::gameSearchWorkerLoop() {
         } catch (const std::bad_alloc&) {
             trimRamCacheForPressure(0, 0);
             std::lock_guard<std::mutex> lk(m_gameSearchMutex);
-            m_gameSearchStatus = "Low memory — try searching again.";
+            m_gameSearchStatus = "Мало памяти. Повторите поиск.";
             m_gameSearchLoading.store(false);
         } catch (...) {
             std::lock_guard<std::mutex> lk(m_gameSearchMutex);
@@ -6793,10 +6793,10 @@ void SteamGridDbClient::fetchCandidates(const ArtRequest& req, ArtAssetType type
 
     const uint64_t gen = m_candGen.fetch_add(1) + 1;
     m_candLoading.store(true);
-    const char* label = (type == ArtAssetType::Logo)  ? "Logos"
-                      : (type == ArtAssetType::Cover) ? "Covers"
-                      : (type == ArtAssetType::Icon)  ? "Tile Covers"
-                                                      : "Heroes";
+    const char* label = (type == ArtAssetType::Logo)  ? "Логотипы"
+                      : (type == ArtAssetType::Cover) ? "Обложки"
+                      : (type == ArtAssetType::Icon)  ? "Плитки"
+                                                      : "Фоны";
     {
         std::lock_guard<std::mutex> lk(m_candMutex);
         // Cancel ONLY in-flight candidate searches — NEVER cancel in-flight applyCandidateAsync() jobs!
@@ -6804,7 +6804,7 @@ void SteamGridDbClient::fetchCandidates(const ArtRequest& req, ArtAssetType type
         auto cancel = std::make_shared<std::atomic<bool>>(false);
         m_candSearchCancel = cancel;
         m_candidates.clear();
-        m_candStatus = std::string("Searching ") + label + "...";
+        m_candStatus = std::string("Поиск: ") + label + "...";
         m_thumbWanted.clear();
         m_thumbCompletedUrls.clear();
         m_thumbReady.clear();
@@ -6847,7 +6847,7 @@ std::string SteamGridDbClient::candidateStatus() const {
     }
     if (!thumbErr.empty()) {
         if (!status.empty()) status += "  •  ";
-        status += "Preview error: " + thumbErr;
+        status += "Ошибка предпросмотра: " + thumbErr;
     }
     return status;
 }
@@ -6861,10 +6861,10 @@ void SteamGridDbClient::applyCandidateAsync(const ArtRequest& req, const std::st
     // without cancelling searches or concurrent applies for other slots!
     const uint64_t gen = m_applyGen.fetch_add(1) + 1;
     m_candApplying.store(true);
-    const char* label = (type == ArtAssetType::Logo)  ? "logo"
-                      : (type == ArtAssetType::Cover) ? "box art"
-                      : (type == ArtAssetType::Icon)  ? "tile cover"
-                                                      : "hero";
+    const char* label = (type == ArtAssetType::Logo)  ? "логотип"
+                      : (type == ArtAssetType::Cover) ? "обложка"
+                      : (type == ArtAssetType::Icon)  ? "плитка"
+                                                      : "фон";
     const std::string applyKey = req.key + "#" + std::to_string(static_cast<int>(type));
     {
         std::lock_guard<std::mutex> lk(m_candMutex);
@@ -6874,7 +6874,7 @@ void SteamGridDbClient::applyCandidateAsync(const ArtRequest& req, const std::st
         }
         auto cancel = std::make_shared<std::atomic<bool>>(false);
         m_candApplyCancels[applyKey] = cancel;
-        m_candStatus = std::string("Downloading selected ") + label + "...";
+        m_candStatus = std::string("Загрузка: ") + label + "...";
         std::deque<CandJob> kept;
         for (auto& j : m_candJobs) {
             if (!j.isApply || j.req.key != req.key || j.type != type) {
@@ -7011,7 +7011,7 @@ std::string SteamGridDbClient::candidateThumbError(const std::string& thumbUrl) 
     if (thumbUrl.empty()) return {};
     auto it = m_thumbGpuCache.find(thumbUrl);
     if (it != m_thumbGpuCache.end() && it->second.failed) {
-        return it->second.errorText.empty() ? std::string("Preview failed") : it->second.errorText;
+        return it->second.errorText.empty() ? std::string("Сбой предпросмотра") : it->second.errorText;
     }
     return {};
 }
@@ -7204,12 +7204,12 @@ void SteamGridDbClient::candWorkerLoop() {
                         } else if (rc != 0) {
                             failReason = "curl " + std::to_string(rc);
                         } else if (http >= 200 && http < 300) {
-                            failReason = "Decode err";
+                            failReason = "Сбой декодирования";
                         } else {
-                            failReason = "Net timeout";
+                            failReason = "Сеть не отвечает";
                         }
                     } else {
-                        failReason = "Decode err";
+                        failReason = "Сбой декодирования";
                     }
                 }
 
@@ -7318,14 +7318,14 @@ void SteamGridDbClient::candWorkerLoop() {
                         std::lock_guard<std::mutex> lk(m_candMutex);
                         m_appliedIconKeys.push_back(job.req.key);
                         if (m_applyGen.load() == job.gen) {
-                            m_candStatus = "Applied new Tile Cover!";
+                            m_candStatus = "Изображение плитки изменено";
                         }
                     } else {
                         std::lock_guard<std::mutex> lk(m_candMutex);
-                        if (m_applyGen.load() == job.gen) m_candStatus = "Failed saving Tile Cover to SD card.";
+                        if (m_applyGen.load() == job.gen) m_candStatus = "Не удалось сохранить плитку на SD.";
                     }
                 } else if (!stale) {
-                    std::string errMsg = "Download failed";
+                    std::string errMsg = "Ошибка загрузки";
                     if (!dlOk) {
                         if (curlRc != 0) {
                             errMsg += " (curl " + std::to_string(curlRc) + ": " +
@@ -7333,10 +7333,10 @@ void SteamGridDbClient::candWorkerLoop() {
                         } else if (status > 0) {
                             errMsg += " (HTTP " + std::to_string(status) + ")";
                         } else {
-                            errMsg += " (check Wi-Fi)";
+                            errMsg += " (проверьте Wi-Fi)";
                         }
                     } else {
-                        errMsg = "Image decode failed (unsupported or oversized image).";
+                        errMsg = "Не удалось открыть изображение. Формат не поддерживается или файл слишком велик.";
                     }
                     std::lock_guard<std::mutex> lk(m_candMutex);
                     if (m_applyGen.load() == job.gen) m_candStatus = std::move(errMsg);
@@ -7453,19 +7453,19 @@ void SteamGridDbClient::candWorkerLoop() {
                         }
                         m_pendingArtReloadKeys.push_back(job.req.key);
                     }
-                    const char* label = (job.type == ArtAssetType::Logo)  ? "Logo"
-                                      : (job.type == ArtAssetType::Cover) ? "Cover"
-                                                                          : "Hero";
+                    const char* label = (job.type == ArtAssetType::Logo)  ? "Логотип"
+                                      : (job.type == ArtAssetType::Cover) ? "Обложка"
+                                                                          : "Фон";
                     std::lock_guard<std::mutex> lk(m_candMutex);
                     if (m_applyGen.load() == job.gen) {
-                        m_candStatus = std::string("Applied new ") + label + "!";
+                        m_candStatus = std::string("Применено: ") + label + "!";
                     }
                 } else {
                     std::lock_guard<std::mutex> lk(m_candMutex);
-                    if (m_applyGen.load() == job.gen) m_candStatus = "Failed saving image to SD card.";
+                    if (m_applyGen.load() == job.gen) m_candStatus = "Не удалось сохранить изображение на SD.";
                 }
             } else if (!stale) {
-                std::string errMsg = "Download failed";
+                std::string errMsg = "Ошибка загрузки";
                 if (!dlOk) {
                     if (curlRc != 0) {
                         errMsg += " (curl " + std::to_string(curlRc) + ": " +
@@ -7473,10 +7473,10 @@ void SteamGridDbClient::candWorkerLoop() {
                     } else if (status > 0) {
                         errMsg += " (HTTP " + std::to_string(status) + ")";
                     } else {
-                        errMsg += " (check Wi-Fi)";
+                        errMsg += " (проверьте Wi-Fi)";
                     }
                 } else {
-                    errMsg = "Image decode failed (unsupported or oversized image).";
+                    errMsg = "Не удалось открыть изображение. Формат не поддерживается или файл слишком велик.";
                 }
                 std::lock_guard<std::mutex> lk(m_candMutex);
                 if (m_applyGen.load() == job.gen) m_candStatus = std::move(errMsg);
@@ -7495,7 +7495,7 @@ void SteamGridDbClient::candWorkerLoop() {
         }
 
         std::vector<SgdbCandidate> out;
-        std::string status = "No artwork found.";
+        std::string status = "Нет изображений.";
         bool netErr = false;
         long lastHttp = 0;
         int lastCurlRc = 0;
@@ -7577,32 +7577,32 @@ void SteamGridDbClient::candWorkerLoop() {
             }
         }
 
-        const char* kindPl = (job.type == ArtAssetType::Logo)  ? "logos"
-                           : (job.type == ArtAssetType::Cover) ? "box arts"
-                           : (job.type == ArtAssetType::Icon)  ? "tile covers"
-                                                               : "heroes";
+        const char* kindPl = (job.type == ArtAssetType::Logo)  ? "логотипов"
+                           : (job.type == ArtAssetType::Cover) ? "обложек"
+                           : (job.type == ArtAssetType::Icon)  ? "плиток"
+                                                               : "фонов";
         if (!out.empty()) {
-            status = "Found " + std::to_string(out.size()) + " " + kindPl + " — press A to apply";
+            status = "Найдено: " + std::to_string(out.size()) + " " + kindPl + " — A для применения";
         } else if (m_authError.load() || lastHttp == 401 || lastHttp == 403) {
-            status = "Invalid SteamGridDB API key (HTTP " + std::to_string(lastHttp ? lastHttp : 401L) + "). Check Settings.";
+            status = "Неверный ключ SteamGridDB (HTTP " + std::to_string(lastHttp ? lastHttp : 401L) + "). Проверьте настройки.";
         } else if (lastHttp == 429) {
-            status = "SteamGridDB rate-limited (HTTP 429). Try again in a moment.";
+            status = "Лимит запросов SteamGridDB (HTTP 429). Повторите позже.";
         } else if (apiKey.empty() && !m_zeroKeyFallback.load()) {
-            status = "Set your SteamGridDB API key in Settings first.";
+            status = "Укажите ключ API SteamGridDB в настройках.";
         } else if (netErr) {
             if (lastCurlRc != 0) {
-                status = "SGDB network error (curl " + std::to_string(lastCurlRc) + ": " +
+                status = "Ошибка сети SGDB (curl " + std::to_string(lastCurlRc) + ": " +
                          curl_easy_strerror(static_cast<CURLcode>(lastCurlRc)) + ").";
             } else if (lastHttp > 0) {
-                status = "SteamGridDB error (HTTP " + std::to_string(lastHttp) + ").";
+                status = "Ошибка SteamGridDB (HTTP " + std::to_string(lastHttp) + ").";
             } else {
-                status = "Network error searching SteamGridDB (check Wi-Fi).";
+                status = "Ошибка сети при поиске SteamGridDB. Проверьте Wi-Fi.";
             }
         } else if (!matchedGids.empty()) {
-            status = "No " + std::string(kindPl) + " on SteamGridDB for this game — press Y to try another match.";
+            status = "Не найдено: " + std::string(kindPl) + " в SteamGridDB для этой игры. Нажмите Y для поиска другой игры.";
         } else {
-            status = "No SGDB match for \"" + cleanGameTitle(!job.req.englishTitle.empty() ? job.req.englishTitle : job.req.title) +
-                     "\" — press Y to search manually.";
+            status = "Нет совпадений SGDB для \"" + cleanGameTitle(!job.req.englishTitle.empty() ? job.req.englishTitle : job.req.title) +
+                     "\" — Y для ручного поиска.";
         }
 
         const bool searchCancelled = m_stop.load() || (job.cancel && job.cancel->load()) ||

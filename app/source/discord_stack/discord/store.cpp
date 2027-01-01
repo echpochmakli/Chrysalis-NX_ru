@@ -886,9 +886,9 @@ std::string Store::ChannelName(const Channel& c) const {
     for (Snowflake uid : c.recipients) {
         const User* u = FindUser(uid);
         if (!out.empty()) out += ", ";
-        out += u ? u->DisplayName() : "Unknown";
+        out += u ? u->DisplayName() : "Неизвестно";
     }
-    return out.empty() ? "Unnamed" : out;
+    return out.empty() ? "Без названия" : out;
 }
 
 std::string Store::ChannelName(Snowflake id) const {
@@ -941,7 +941,7 @@ std::string Store::MemberName(Snowflake guildId, Snowflake userId) const {
         }
     }
     if (u) return u->DisplayName();
-    return "Unknown User";
+    return "Неизвестный пользователь";
 }
 
 std::string Store::AuthorName(const Message& m) const {
@@ -959,7 +959,7 @@ std::string Store::AuthorName(const Message& m) const {
         }
     }
     std::string n = m.author.DisplayName();
-    return n.empty() ? "Unknown User" : n;
+    return n.empty() ? "Неизвестный пользователь" : n;
 }
 
 uint32_t Store::AuthorColor(const Message& m) const {

@@ -1334,7 +1334,7 @@ std::string AudioService::nextTrack() {
 
 std::string AudioService::currentTrackName() const {
     if (m_setupMusicActive) {
-        return "Chrysalis Setup Theme";
+        return "Музыка настройки Chrysalis";
     }
     if (!m_activeConsoleBgmPath.empty()) {
         return fs::path(m_activeConsoleBgmPath).stem().string();
@@ -1342,9 +1342,9 @@ std::string AudioService::currentTrackName() const {
     if (shouldUseAmbientBgm()) {
         const bool night = m_loadedTrackPath.empty() ? (m_ambientManualOverride ? m_ambientIsNight : isNightHourNow())
                                                      : (m_loadedTrackPath == kAmbientNightKey);
-        return night ? "Starlight Lounge (Ambient)" : "Sunny Plaza (Ambient)";
+        return night ? "Starlight Lounge (фон)" : "Sunny Plaza (фон)";
     }
-    if (m_playlist.empty()) return "None";
+    if (m_playlist.empty()) return "Нет";
     int idx = std::clamp(m_trackIdx, 0, static_cast<int>(m_playlist.size()) - 1);
     return fs::path(m_playlist[idx]).stem().string();
 }

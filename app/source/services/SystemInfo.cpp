@@ -270,7 +270,7 @@ bool savePdmCache(uint64_t accHash, int32_t startIdx, int32_t endIdx, bool fullS
 }
 
 const char* weekdayShort(int wday) {
-    static constexpr const char* kNames[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char* kNames[7] = {"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
     return kNames[(wday >= 0 && wday < 7) ? wday : 0];
 }
 
@@ -630,7 +630,7 @@ void SystemInfo::loadAllProfiles(nxui::GpuDevice& gpu, nxui::Renderer& ren,
         UserAccountInfo acc;
         acc.uid = list[i];
         acc.uidHex = formatUidHex(list[i]);
-        acc.nickname = "Player " + std::to_string(i + 1);
+        acc.nickname = "Игрок " + std::to_string(i + 1);
 
         AccountProfile profile{};
         if (R_SUCCEEDED(accountGetProfile(&profile, list[i]))) {
@@ -1763,12 +1763,12 @@ static int sysUtilProgressCb(void* clientp, curl_off_t, curl_off_t, curl_off_t, 
 
 bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>* stop) {
     if (stop && stop->load()) {
-        outMsg = "Cancelled.";
+        outMsg = "Отменено.";
         return false;
     }
     CURL* curl = curl_easy_init();
     if (!curl) {
-        outMsg = "Could not initialize HTTP client.";
+        outMsg = "Ошибка запуска HTTP-клиента.";
         return false;
     }
     std::string headers;
@@ -1817,14 +1817,14 @@ bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>
     curl_easy_cleanup(curl);
 
     if (utcSec == 0) {
-        outMsg = "Clock sync failed — check Wi-Fi connection.";
+        outMsg = "Ошибка сверки часов. Проверьте Wi-Fi.";
         return false;
     }
 
     // Under QLaunch, route clock sync through the daemon's time:s worker (menu lacks NetworkSystemClock rights) (M-02).
     if (DaemonBridge::isQLaunchBuild() && DaemonBridge::sendPosixNetworkTimeStatic(utcSec)) {
         chrysalis::clock::seedTime(utcSec, chrysalis::clock::tzOffsetSec());
-        outMsg = "System clock synced via HTTPS (" + formatDate(utcSec) + ")!";
+        outMsg = "Время сверено по HTTPS (" + formatDate(utcSec) + ")!";
         return true;
     }
 
@@ -1836,13 +1836,13 @@ bool SystemInfo::syncClockFromHttps(std::string& outMsg, const std::atomic<bool>
         timeExit();
     }
     if (R_FAILED(rc1) && R_FAILED(rc2)) {
-        char buf[64]{};
-        std::snprintf(buf, sizeof(buf), "Could not set system clock (0x%08X).", rc1);
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "Не удалось установить время (0x%08X).", rc1);
         outMsg = buf;
         return false;
     }
     chrysalis::clock::seedTime(utcSec, chrysalis::clock::tzOffsetSec());
-    outMsg = "System clock synced via HTTPS (" + formatDate(utcSec) + ")!";
+    outMsg = "Время сверено по HTTPS (" + formatDate(utcSec) + ")!";
     return true;
 }
 
@@ -1856,7 +1856,7 @@ bool SystemInfo::setManualClock(int year, int month, int day, int hour, int minu
     cal.second = 0;
 
     if (R_FAILED(timeInitialize())) {
-        outMsg = "Time service busy.";
+        outMsg = "Служба времени занята.";
         return false;
     }
     u64 posixOut = 0;
@@ -1864,7 +1864,7 @@ bool SystemInfo::setManualClock(int year, int month, int day, int hour, int minu
     Result rc = timeToPosixTimeWithMyRule(&cal, &posixOut, 1, &totalOut);
     if (R_FAILED(rc) || totalOut <= 0 || posixOut == 0) {
         timeExit();
-        outMsg = "Invalid date/time.";
+        outMsg = "Неверная дата или время.";
         return false;
     }
     Result rcSet = timeSetCurrentTime(TimeType_UserSystemClock, static_cast<u64>(posixOut));
@@ -1879,19 +1879,19 @@ bool SystemInfo::setManualClock(int year, int month, int day, int hour, int minu
     timeExit();
     if (R_FAILED(rcSet)) {
         char buf[64]{};
-        std::snprintf(buf, sizeof(buf), "Set time failed (0x%08X).", rcSet);
+        std::snprintf(buf, sizeof(buf), "Ошибка установки времени (0x%08X).", rcSet);
         outMsg = buf;
         return false;
     }
     chrysalis::clock::seedTime(posixOut, tzOff);
-    outMsg = "System clock updated!";
+    outMsg = "Системное время обновлено";
     return true;
 }
 
 std::string SystemInfo::runPingTest(const std::atomic<bool>* stop) {
-    if (stop && stop->load()) return "Cancelled";
+    if (stop && stop->load()) return "Отменено";
     CURL* curl = curl_easy_init();
-    if (!curl) return "HTTP init failed";
+    if (!curl) return "Ошибка запуска HTTP";
     auto discard = +[](void*, size_t s, size_t n, void*) -> size_t { return s * n; };
     curl_easy_setopt(curl, CURLOPT_URL, "https://speed.cloudflare.com/__down?bytes=262144");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard);
@@ -1914,14 +1914,14 @@ std::string SystemInfo::runPingTest(const std::atomic<bool>* stop) {
     curl_easy_cleanup(curl);
 
     if (res != CURLE_OK) {
-        return std::string("Offline / error: ") + curl_easy_strerror(res);
+        return std::string("Нет сети / ошибка: ") + curl_easy_strerror(res);
     }
     const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     char buf[96]{};
     const int pingMs = std::max(1, static_cast<int>(connectSec * 1000.0));
     const double mbps = (dlSpeed * 8.0) / 1000000.0;
-    std::snprintf(buf, sizeof(buf), "Ping %d ms  •  %.1f Mbps  (total %lld ms)",
+    std::snprintf(buf, sizeof(buf), "Задержка %d мс  •  %.1f Мбит/с  (всего %lld мс)",
                   pingMs, mbps, static_cast<long long>(totalMs));
     return buf;
 }
@@ -1936,13 +1936,13 @@ std::string SystemInfo::runSdBenchmark(const std::atomic<bool>* stop) {
     const auto tw0 = std::chrono::steady_clock::now();
     {
         FILE* f = std::fopen(testPath.c_str(), "wb");
-        if (!f) return "SD write failed";
+        if (!f) return "Ошибка записи на SD";
         for (size_t i = 0; i < kChunks; ++i) {
             if ((stop && stop->load()) || std::fwrite(buf.data(), 1, kChunk, f) != kChunk) {
                 std::fclose(f);
                 std::error_code ec;
                 fs::remove(testPath, ec);
-                return (stop && stop->load()) ? "Cancelled" : "SD write incomplete";
+                return (stop && stop->load()) ? "Отменено" : "Неполная запись на SD";
             }
         }
         std::fflush(f);
@@ -1956,7 +1956,7 @@ std::string SystemInfo::runSdBenchmark(const std::atomic<bool>* stop) {
         if (!f) {
             std::error_code ec;
             fs::remove(testPath, ec);
-            return "SD read failed";
+            return "Ошибка чтения SD";
         }
         for (size_t i = 0; i < kChunks; ++i) {
             (void)std::fread(buf.data(), 1, kChunk, f);
@@ -1971,23 +1971,23 @@ std::string SystemInfo::runSdBenchmark(const std::atomic<bool>* stop) {
     const double wMBs = (writeSec > 0.001) ? ((kTotalBytes / (1024.0 * 1024.0)) / writeSec) : 0.0;
     const double rMBs = (readSec  > 0.001) ? ((kTotalBytes / (1024.0 * 1024.0)) / readSec)  : 0.0;
     char out[96]{};
-    std::snprintf(out, sizeof(out), "Read %.1f MB/s  •  Write %.1f MB/s", rMBs, wMBs);
+    std::snprintf(out, sizeof(out), "Чтение %.1f МБ/с  •  Запись %.1f МБ/с", rMBs, wMBs);
     return out;
 }
 
 std::string SystemInfo::formatDuration(uint64_t seconds) {
-    if (seconds == 0) return "Unplayed";
-    if (seconds < 60) return "< 1m";
+    if (seconds == 0) return "Нет запусков";
+    if (seconds < 60) return "< 1 мин";
     uint64_t totalMin = seconds / 60;
     uint64_t hrs = totalMin / 60;
     uint64_t mins = totalMin % 60;
     char buf[32]{};
     if (hrs > 0) {
-        std::snprintf(buf, sizeof(buf), "%lluh %llum",
+        std::snprintf(buf, sizeof(buf), "%llu ч %llu мин",
                       static_cast<unsigned long long>(hrs),
                       static_cast<unsigned long long>(mins));
     } else {
-        std::snprintf(buf, sizeof(buf), "%llum", static_cast<unsigned long long>(mins));
+        std::snprintf(buf, sizeof(buf), "%llu мин", static_cast<unsigned long long>(mins));
     }
     return buf;
 }

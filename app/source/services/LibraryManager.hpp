@@ -47,6 +47,12 @@ struct LibraryEntry {
     std::string englishTitle;  // Canonical US/UK English NACP title (for SGDB/Steam lookup on non-English locales)
     std::string publisher;
     std::string version;
+    std::string displayPlatform() const {
+        if (platform == "Port / Retro") return "Порты и ретро";
+        if (platform == "Custom Folder") return "Моя папка";
+        if (platform == "Folder") return "Папка";
+        return platform;
+    }
     std::string platform;      // "Switch", "Nintendo DS", "Nintendo 3DS", "Homebrew", etc.
     uint64_t titleId = 0;
     std::string nroPath;       // Homebrew .nro OR Tico module .nro
@@ -89,6 +95,13 @@ struct LibraryEntry {
 
 struct SoftwareStorageInfo {
     uint64_t sizeBytes = 0;
+    std::string displayLocation() const {
+        if (location == "Unknown") return "Неизвестно";
+        if (location == "System Memory") return "Память консоли";
+        if (location == "microSD Card") return "Карта microSD";
+        if (location == "Game Card") return "Игровая карта";
+        return location;
+    }
     std::string location = "Unknown"; // "microSD Card", "System Memory", "Game Card", etc.
     bool isGameCard = false;
     bool isOnSd = false;

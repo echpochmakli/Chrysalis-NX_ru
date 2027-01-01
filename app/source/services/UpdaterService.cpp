@@ -410,7 +410,7 @@ bool verifyExtractedBinaryMagic(const std::string& relPath, const std::string& d
 
     FILE* f = std::fopen(diskPath.c_str(), "rb");
     if (!f) {
-        outErr = "Failed to verify extracted binary: " + fs::path(relPath).filename().string();
+        outErr = "Не прошёл проверку файл: " + fs::path(relPath).filename().string();
         return false;
     }
     uint8_t hdr[0x20]{};
@@ -419,22 +419,22 @@ bool verifyExtractedBinaryMagic(const std::string& relPath, const std::string& d
 
     if (checkPfs0) {
         if (got < 4 || std::memcmp(hdr, "PFS0", 4) != 0) {
-            outErr = "Corrupt exefs.nsp (missing PFS0 magic)";
+            outErr = "Повреждён exefs.nsp (нет сигнатуры PFS0)";
             return false;
         }
     } else if (checkNso0) {
         if (got < 4 || std::memcmp(hdr, "NSO0", 4) != 0) {
-            outErr = "Corrupt NSO binary (missing NSO0 magic)";
+            outErr = "Повреждён NSO (нет сигнатуры NSO0)";
             return false;
         }
     } else if (checkMeta) {
         if (got < 4 || std::memcmp(hdr, "META", 4) != 0) {
-            outErr = "Corrupt main.npdm (missing META magic)";
+            outErr = "Повреждён main.npdm (нет сигнатуры META)";
             return false;
         }
     } else if (checkNro0) {
         if (got < 0x14 || std::memcmp(hdr + 0x10, "NRO0", 4) != 0) {
-            outErr = "Corrupt NRO binary (missing NRO0 magic)";
+            outErr = "Повреждён NRO (нет сигнатуры NRO0)";
             return false;
         }
     }
@@ -610,7 +610,7 @@ bool UpdaterService::httpGetJson(const std::shared_ptr<State>& st, void* curlHan
     outErr.clear();
     if (st->stop.load(std::memory_order_acquire)) return false;
     if (!isHttpsUrl(url)) {
-        outErr = "Refused non-HTTPS URL";
+        outErr = "Адрес без HTTPS отклонён";
         return false;
     }
 
@@ -619,7 +619,7 @@ bool UpdaterService::httpGetJson(const std::shared_ptr<State>& st, void* curlHan
     if (!curl) {
         curl = curl_easy_init();
         if (!curl) {
-            outErr = "Network init failed";
+            outErr = "Ошибка запуска сети";
             return false;
         }
         ownedHere = true;
@@ -662,12 +662,12 @@ bool UpdaterService::httpGetJson(const std::shared_ptr<State>& st, void* curlHan
 
     if (res != CURLE_OK) {
         outErr = (res == CURLE_COULDNT_RESOLVE_HOST || res == CURLE_COULDNT_CONNECT)
-               ? "No internet connection"
-               : std::string("Network error (") + std::to_string(static_cast<int>(res)) + ")";
+               ? "Нет подключения к интернету"
+               : std::string("Ошибка сети (") + std::to_string(static_cast<int>(res)) + ")";
         return false;
     }
     if (outCode == 403 || outCode == 429) {
-        outErr = "GitHub rate limit — try again later";
+        outErr = "Лимит запросов GitHub. Повторите позже";
         return false;
     }
     if (outCode < 200 || outCode >= 300) {
@@ -684,7 +684,7 @@ bool UpdaterService::resolveRedirect(const std::shared_ptr<State>& st, void* cur
     outErr.clear();
     if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) return false;
     if (!isHttpsUrl(url)) {
-        outErr = "Refused non-HTTPS URL";
+        outErr = "Адрес без HTTPS отклонён";
         return false;
     }
 
@@ -693,7 +693,7 @@ bool UpdaterService::resolveRedirect(const std::shared_ptr<State>& st, void* cur
     if (!curl) {
         curl = curl_easy_init();
         if (!curl) {
-            outErr = "Network init failed";
+            outErr = "Ошибка запуска сети";
             return false;
         }
         ownedHere = true;
@@ -740,14 +740,14 @@ bool UpdaterService::resolveRedirect(const std::shared_ptr<State>& st, void* cur
         if (isHttpsUrl(redir)) {
             outFinalUrl = redir;
         } else {
-            outErr = "Refused non-HTTPS redirect";
+            outErr = "Перенаправление без HTTPS отклонено";
         }
     } else if (res == CURLE_OK && code >= 200 && code < 300) {
         outFinalUrl = url;
     } else {
         outErr = (res != CURLE_OK)
-               ? (std::string("Redirect failed (") + std::to_string(static_cast<int>(res)) + ")")
-               : ("Download HTTP " + std::to_string(code));
+               ? (std::string("Ошибка перенаправления (") + std::to_string(static_cast<int>(res)) + ")")
+               : ("Загрузка: HTTP " + std::to_string(code));
     }
 
     if (hdrs) curl_slist_free_all(hdrs);
@@ -761,7 +761,7 @@ bool UpdaterService::downloadFile(const std::shared_ptr<State>& st, void* curlHa
     outErr.clear();
     if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) return false;
     if (!isHttpsUrl(url)) {
-        outErr = "Refused non-HTTPS download URL";
+        outErr = "Загрузка без HTTPS запрещена";
         return false;
     }
 
@@ -771,7 +771,7 @@ bool UpdaterService::downloadFile(const std::shared_ptr<State>& st, void* curlHa
 
     FILE* fp = std::fopen(dstPath.c_str(), "wb");
     if (!fp) {
-        outErr = "Failed to open SD cache file";
+        outErr = "Не удалось открыть файл кэша на SD";
         return false;
     }
     // 64 KiB stdio buffer for fast microSD sequential writes
@@ -788,7 +788,7 @@ bool UpdaterService::downloadFile(const std::shared_ptr<State>& st, void* curlHa
         if (!curl) {
             std::fclose(fp);
             fs::remove(dstPath, ec);
-            outErr = "Network init failed";
+            outErr = "Ошибка запуска сети";
             return false;
         }
         ownedHere = true;
@@ -836,24 +836,24 @@ bool UpdaterService::downloadFile(const std::shared_ptr<State>& st, void* curlHa
 
     if (st->cancel.load(std::memory_order_acquire) || st->stop.load(std::memory_order_acquire)) {
         fs::remove(dstPath, ec);
-        outErr = "Download cancelled";
+        outErr = "Загрузка отменена";
         return false;
     }
     if (res != CURLE_OK || code < 200 || code >= 300 || wctx.writeError || !flushOk || !closeOk) {
         fs::remove(dstPath, ec);
-        if (wctx.writeError || !flushOk || !closeOk) outErr = "SD card write failed";
-        else if (res != CURLE_OK) outErr = std::string("Download failed (") + std::to_string(static_cast<int>(res)) + ")";
-        else outErr = "Download HTTP " + std::to_string(code);
+        if (wctx.writeError || !flushOk || !closeOk) outErr = "Ошибка записи на SD";
+        else if (res != CURLE_OK) outErr = std::string("Ошибка загрузки (") + std::to_string(static_cast<int>(res)) + ")";
+        else outErr = "Загрузка: HTTP " + std::to_string(code);
         return false;
     }
     if (wctx.written < 1024 * 1024) {
         fs::remove(dstPath, ec);
-        outErr = "Downloaded file too small";
+        outErr = "Загруженный файл слишком мал";
         return false;
     }
     if (expectedSize > 0 && wctx.written != expectedSize) {
         fs::remove(dstPath, ec);
-        outErr = "Incomplete download (size mismatch)";
+        outErr = "Неполная загрузка (размер не совпадает)";
         return false;
     }
     return true;
@@ -864,7 +864,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
     outErr.clear();
     unzFile uf = unzOpen64(zipPath.c_str());
     if (!uf) {
-        outErr = "Invalid release ZIP archive";
+        outErr = "Неверный ZIP выпуска";
         return false;
     }
 
@@ -882,7 +882,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
 
     if (unzGoToFirstFile(uf) != UNZ_OK) {
         unzClose(uf);
-        outErr = "Empty ZIP archive";
+        outErr = "Архив ZIP пуст";
         return false;
     }
 
@@ -891,14 +891,14 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
         char nameBuf[512]{};
         if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
             unzClose(uf);
-            outErr = "Corrupt ZIP directory entry";
+            outErr = "Повреждена запись каталога ZIP";
             return false;
         }
         const std::string rel = normalizeZipEntryPath(nameBuf);
         if (rel.empty() || rel.back() == '/') continue;
         if (!isSafeZipPath(rel)) {
             unzClose(uf);
-            outErr = "Unsafe path inside ZIP";
+            outErr = "Небезопасный путь в ZIP";
             return false;
         }
         const std::string relLow = toLowerAscii(rel);
@@ -922,7 +922,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
             // Reject duplicate normalized target paths so Pass 3 .upd.bak rollback cannot corrupt (L-02).
             if (!seenLowerTargets.insert(toLowerAscii(dstPath)).second) {
                 unzClose(uf);
-                outErr = "Duplicate entry inside release ZIP";
+                outErr = "Повтор записи в ZIP выпуска";
                 return false;
             }
             totalUncompressed += static_cast<uint64_t>(fi.uncompressed_size);
@@ -933,7 +933,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
     if (!hasMainNso || !hasNro || totalToExtract == 0 ||
         (allowQLaunchOverwrite && (!hasExefsNsp || !hasMainNpdm))) {
         unzClose(uf);
-        outErr = "Release ZIP missing required Chrysalis binaries";
+        outErr = "В ZIP нет необходимых файлов Chrysalis";
         return false;
     }
 
@@ -944,7 +944,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
         const uint64_t needBytes = totalUncompressed + (16ULL * 1024ULL * 1024ULL);
         if (freeBytes < needBytes) {
             unzClose(uf);
-            outErr = "Not enough microSD space to extract update";
+            outErr = "Недостаточно места на microSD для распаковки";
             return false;
         }
     }
@@ -976,21 +976,21 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
 
     if (unzGoToFirstFile(uf) != UNZ_OK) {
         unzClose(uf);
-        outErr = "Failed to rewind ZIP";
+        outErr = "Не удалось вернуться в начало ZIP";
         return false;
     }
 
     do {
         if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
             stageOk = false;
-            outErr = "Update cancelled";
+            outErr = "Обновление отменено";
             break;
         }
         unz_file_info64 fi{};
         char nameBuf[512]{};
         if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
             stageOk = false;
-            outErr = "ZIP entry read error";
+            outErr = "Ошибка чтения записи ZIP";
             break;
         }
         const std::string rel = normalizeZipEntryPath(nameBuf);
@@ -1011,7 +1011,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
 
         if (unzOpenCurrentFile(uf) != UNZ_OK) {
             stageOk = false;
-            outErr = "Failed to open ZIP entry";
+            outErr = "Не удалось открыть запись ZIP";
             break;
         }
 
@@ -1019,7 +1019,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
         if (!out) {
             unzCloseCurrentFile(uf);
             stageOk = false;
-            outErr = "Failed to create temp file on SD";
+            outErr = "Не удалось создать временный файл на SD";
             break;
         }
 
@@ -1027,19 +1027,19 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
         while (true) {
             if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
                 fileOk = false;
-                outErr = "Update cancelled";
+                outErr = "Обновление отменено";
                 break;
             }
             const int n = unzReadCurrentFile(uf, buf.data(), static_cast<unsigned>(buf.size()));
             if (n < 0) {
                 fileOk = false;
-                outErr = "ZIP decompression error";
+                outErr = "Ошибка распаковки ZIP";
                 break;
             }
             if (n == 0) break;
             if (std::fwrite(buf.data(), 1, static_cast<size_t>(n), out) != static_cast<size_t>(n)) {
                 fileOk = false;
-                outErr = "SD card write failed during install";
+                outErr = "Ошибка записи на SD при установке";
                 break;
             }
         }
@@ -1050,7 +1050,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
         if (!fileOk || !flushOk || !closeOk || crcRes != UNZ_OK) {
             fs::remove(tmpPath, ec);
             stageOk = false;
-            if (outErr.empty()) outErr = (crcRes != UNZ_OK) ? "ZIP CRC32 mismatch" : "SD write failed";
+            if (outErr.empty()) outErr = (crcRes != UNZ_OK) ? "Не совпадает CRC32 в ZIP" : "Ошибка записи на SD";
             break;
         }
 
@@ -1079,7 +1079,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
             fs::remove(sf.tmpPath, ec);
             ec.clear();
         }
-        if (outErr.empty()) outErr = "Incomplete update extraction";
+        if (outErr.empty()) outErr = "Обновление распаковано не полностью";
         return false;
     }
 
@@ -1119,7 +1119,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
             fs::rename(sf.dstPath, sf.bakPath, ec);
             if (ec) {
                 allPromoted = false;
-                outErr = "Failed to back up " + fs::path(sf.dstPath).filename().string();
+                outErr = "Не удалось создать копию: " + fs::path(sf.dstPath).filename().string();
                 break;
             }
             sf.backedUp = true;
@@ -1128,7 +1128,7 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
         fs::rename(sf.tmpPath, sf.dstPath, ec);
         if (ec) {
             allPromoted = false;
-            outErr = "Failed to install " + fs::path(sf.dstPath).filename().string();
+            outErr = "Ошибка установки: " + fs::path(sf.dstPath).filename().string();
             break;
         }
         sf.promoted = true;
@@ -1136,14 +1136,14 @@ bool UpdaterService::extractAndInstallZip(const std::shared_ptr<State>& st,
 
     if (!allPromoted) {
         rollbackAll();
-        outErr += " (rolled back safely)";
+        outErr += " (изменения отменены)";
         return false;
     }
 
     // H-19: Check commitSdCard() BEFORE removing .upd.bak; roll back on SD commit failure!
     if (!switchu::commitSdCard("chrysalis_ota_update")) {
         rollbackAll();
-        outErr = "SD commit failed during update (rolled back safely)";
+        outErr = "Ошибка записи на SD при обновлении (изменения отменены)";
         return false;
     }
 
@@ -1302,7 +1302,7 @@ void UpdaterService::runCheck(const std::shared_ptr<State>& st, void* curlHandle
     } catch (...) {
         std::lock_guard<std::mutex> lk(st->mutex);
         st->snap.state = manual ? UpdateState::Error : UpdateState::Idle;
-        st->snap.errorText = "Failed to parse GitHub release";
+        st->snap.errorText = "Не удалось разобрать данные выпуска GitHub";
         st->snap.lastCheckManual = manual;
         st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
     }
@@ -1335,7 +1335,7 @@ void UpdaterService::runDownloadAndInstall(const std::shared_ptr<State>& st, voi
         if (freeBytes < needed) {
             std::lock_guard<std::mutex> lk(st->mutex);
             st->snap.state = UpdateState::Error;
-            st->snap.errorText = "Not enough microSD free space";
+            st->snap.errorText = "Недостаточно места на microSD";
             st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
             return;
         }
@@ -1355,7 +1355,7 @@ void UpdaterService::runDownloadAndInstall(const std::shared_ptr<State>& st, voi
         const bool cancelled = st->cancel.load(std::memory_order_acquire);
         st->snap.state = cancelled ? (st->snap.updateAvailable ? UpdateState::UpdateAvailable : UpdateState::UpToDate)
                                    : UpdateState::Error;
-        st->snap.errorText = cancelled ? "" : (err.empty() ? "Could not reach GitHub" : err);
+        st->snap.errorText = cancelled ? "" : (err.empty() ? "Нет связи с GitHub" : err);
         st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
     }
@@ -1367,7 +1367,7 @@ void UpdaterService::runDownloadAndInstall(const std::shared_ptr<State>& st, voi
             st->snap.errorText.clear();
         } else {
             st->snap.state = UpdateState::Error;
-            st->snap.errorText = err.empty() ? "Download failed" : err;
+            st->snap.errorText = err.empty() ? "Ошибка загрузки" : err;
         }
         st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
@@ -1379,7 +1379,7 @@ void UpdaterService::runDownloadAndInstall(const std::shared_ptr<State>& st, voi
         fs::remove(kZipPartPath, rmEc);
         std::lock_guard<std::mutex> lk(st->mutex);
         st->snap.state = UpdateState::Error;
-        st->snap.errorText = "Release ZIP SHA-256 checksum mismatch";
+        st->snap.errorText = "Не совпадает контрольная сумма SHA-256 архива ZIP";
         st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
     }
@@ -1392,7 +1392,7 @@ void UpdaterService::runDownloadAndInstall(const std::shared_ptr<State>& st, voi
         fs::remove(kZipPartPath, ec);
         std::lock_guard<std::mutex> lk(st->mutex);
         st->snap.state = UpdateState::Error;
-        st->snap.errorText = "Failed to stage update ZIP";
+        st->snap.errorText = "Не удалось подготовить ZIP обновления";
         st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
         return;
     }
@@ -1407,7 +1407,7 @@ void UpdaterService::runDownloadAndInstall(const std::shared_ptr<State>& st, voi
         st->snap.errorText.clear();
     } else {
         st->snap.state = UpdateState::Error;
-        st->snap.errorText = err.empty() ? "Install failed" : err;
+        st->snap.errorText = err.empty() ? "Ошибка установки" : err;
     }
     st->snap.revision = st->revision.fetch_add(1, std::memory_order_release) + 1;
 }

@@ -92,12 +92,12 @@ bool WebSocket::Connect(const std::string& url, const std::vector<std::string>& 
     std::string host, path;
     int port = 443;
     if (!ParseUrl(url, host, port, path)) {
-        err = "bad websocket url";
+        err = "Неверный адрес WebSocket";
         return false;
     }
     CURL* c = curl_easy_init();
     if (!c) {
-        err = "curl init failed";
+        err = "Ошибка запуска curl";
         return false;
     }
     curl_ = c;
@@ -126,7 +126,7 @@ bool WebSocket::Connect(const std::string& url, const std::vector<std::string>& 
         long osErr = 0;
         curl_easy_getinfo(c, CURLINFO_PRIMARY_IP, &ip);
         curl_easy_getinfo(c, CURLINFO_OS_ERRNO, &osErr);
-        err = Str::Format("connect: %s (rc=%d ip=%s errno=%ld)", curl_easy_strerror(rc), static_cast<int>(rc),
+        err = Str::Format("Соединение: %s (rc=%d ip=%s errno=%ld)", curl_easy_strerror(rc), static_cast<int>(rc),
                           ip && *ip ? ip : "none", osErr);
         Close();
         return false;
@@ -142,7 +142,7 @@ bool WebSocket::Connect(const std::string& url, const std::vector<std::string>& 
     for (const auto& h : headers) req += h + "\r\n";
     req += "\r\n";
     if (!SendAll(reinterpret_cast<const uint8_t*>(req.data()), req.size())) {
-        err = "handshake send failed";
+        err = "Ошибка отправки запроса соединения";
         Close();
         return false;
     }
@@ -162,7 +162,7 @@ bool WebSocket::Connect(const std::string& url, const std::vector<std::string>& 
                 size_t sp = head.find(' ');
                 int status = sp == std::string::npos ? 0 : atoi(head.c_str() + sp + 1);
                 if (status != 101) {
-                    err = Str::Format("handshake rejected (HTTP %d)", status);
+                    err = Str::Format("Соединение отклонено (HTTP %d)", status);
                     LOG("ws: %s", head.substr(0, 300).c_str());
                     Close();
                     return false;
@@ -180,7 +180,7 @@ bool WebSocket::Connect(const std::string& url, const std::vector<std::string>& 
         }
         break;
     }
-    err = (stopFlag_ && stopFlag_->load(std::memory_order_relaxed)) ? "aborted" : "handshake failed";
+    err = (stopFlag_ && stopFlag_->load(std::memory_order_relaxed)) ? "aborted" : "Ошибка согласования";
     Close();
     return false;
 }

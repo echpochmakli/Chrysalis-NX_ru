@@ -15,11 +15,11 @@ constexpr float kScreenW = 1280.f;
 constexpr float kScreenH = 720.f;
 
 constexpr const char* kQuickReplies[5] = {
-    "On Switch rn!",
-    "Hop on!",
-    "Be right there!",
+    "Сейчас на Switch!",
+    "Заходи!",
+    "Скоро буду!",
     "GG!",
-    "One sec!"
+    "Секунду!"
 };
 
 std::string normSearch(const std::string& s) {
@@ -92,11 +92,11 @@ std::string utf8Initial(const std::string& s) {
 
 // Native Chrysalis On-Screen Keyboard layout (zero Horizon swkbdShow!)
 struct KbdRowSpec {
-    const char* keys[10];
+    const char* keys[12];
     int count;
 };
 
-const KbdRowSpec* kbdRowsFor(bool shift, bool symbols) {
+const KbdRowSpec* kbdRowsFor(bool shift, bool symbols, bool russian) {
     static constexpr KbdRowSpec kLower[4] = {
         {{"q","w","e","r","t","y","u","i","o","p"}, 10},
         {{"a","s","d","f","g","h","j","k","l","'"}, 10},
@@ -115,7 +115,20 @@ const KbdRowSpec* kbdRowsFor(bool shift, bool symbols) {
         {{"ABC","*","\"",":",";","!","?","_","=","~"}, 10},
         {{"ABC","SPACE","BACK","SEND","","","","","",""}, 4}
     };
+    static constexpr KbdRowSpec kRuLower[4] = {
+        {{"й","ц","у","к","е","н","г","ш","щ","з","х","ъ"}, 12},
+        {{"ф","ы","в","а","п","р","о","л","д","ж","э","ё"}, 12},
+        {{"SHF","я","ч","с","м","и","т","ь","б","ю",",","."}, 12},
+        {{"123","SPACE","BACK","SEND"}, 4}
+    };
+    static constexpr KbdRowSpec kRuUpper[4] = {
+        {{"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З","Х","Ъ"}, 12},
+        {{"Ф","Ы","В","А","П","Р","О","Л","Д","Ж","Э","Ё"}, 12},
+        {{"SHF","Я","Ч","С","М","И","Т","Ь","Б","Ю",",","."}, 12},
+        {{"123","SPACE","BACK","SEND"}, 4}
+    };
     if (symbols) return kSym;
+    if (russian) return shift ? kRuUpper : kRuLower;
     return shift ? kUpper : kLower;
 }
 
@@ -164,7 +177,7 @@ void ChrysalisApp::rebuildChatBubbleLayout(float maxBubbleW) {
         CachedChatBubble b{};
         b.hasMedia = !ln.media.empty();
         std::string body = ln.text;
-        if (body.empty() && !b.hasMedia) body = ln.emojis.empty() ? "[attachment]" : "[emoji]";
+        if (body.empty() && !b.hasMedia) body = ln.emojis.empty() ? "[вложение]" : "[эмодзи]";
         if (!body.empty()) {
             b.wrapped = draw::wrapLines(body, m_fonts.small, maxBubbleW - 28.f, 5);
         }
@@ -173,7 +186,7 @@ void ChrysalisApp::rebuildChatBubbleLayout(float maxBubbleW) {
         for (const auto& wline : b.wrapped) {
             textW = std::max(textW, m_fonts.small.measure(wline).x);
         }
-        b.hdrLine = ln.mine ? (ln.pending ? "Sending..." : (ln.failed ? "Failed" : ln.time))
+        b.hdrLine = ln.mine ? (ln.pending ? "Отправка..." : (ln.failed ? "Ошибка" : ln.time))
                             : (ln.author + (ln.time.empty() ? "" : ("  •  " + ln.time)));
         textW = std::max(textW, m_fonts.micro.measure(b.hdrLine).x);
 
@@ -300,7 +313,7 @@ void ChrysalisApp::openSocialDrawer(bool jumpToAlert) {
         openDiscordChat(m_discordAlert.channelId,
                         m_discordAlert.chat.empty() ? m_discordAlert.title : m_discordAlert.chat,
                         m_discordAlert.chatAvatar.empty() ? m_discordAlert.avatarUrl : m_discordAlert.chatAvatar,
-                        m_discordAlert.guildId != 0 ? "Server Channel" : "Direct Message");
+                        m_discordAlert.guildId != 0 ? "Канал сервера" : "Личное сообщение");
         m_audio.play(SoundId::OpenModal);
         return;
     }
@@ -390,9 +403,9 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
         auto openTokenKbd = [&]() {
             cancelQrIfActive();
             m_socialQrModal = false;
-            openKeyboard("Enter Discord User Session Token...", [this](const std::string& tok) {
+            openKeyboard("Токен сеанса пользователя Discord...", [this](const std::string& tok) {
                 m_discord.signInWithUserToken(tok);
-                showToast("Signing in with Discord token...", 2.4f);
+                showToast("Вход в Discord по токену...", 2.4f);
             });
         };
         if (in.isDown(nxui::Button::L)) {
@@ -421,7 +434,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                     m_discord.switchAccount(accs[m_socialAccCursor].id);
                     resetDiscordSessionUiState();
                     m_socialQrModal = false;
-                    showToast("Switched Discord account to " + switchName, 2.2f);
+                    showToast("Выбран аккаунт Discord: " + switchName, 2.2f);
                     m_audio.play(SoundId::Select);
                 } else {
                     m_socialQrModal = true;
@@ -452,7 +465,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
             cancelQrIfActive();
             m_discord.signOut();
             resetDiscordSessionUiState();
-            showToast("Signed out of Discord", 2.0f);
+            showToast("Вы вышли из Discord", 2.0f);
             m_audio.play(SoundId::Back);
             return;
         }
@@ -483,10 +496,10 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                                 m_discord.switchAccount(accs[idx].id);
                                 resetDiscordSessionUiState();
                                 m_socialQrModal = false;
-                                showToast("Switched Discord account to " + switchName, 2.2f);
+                                showToast("Выбран аккаунт Discord: " + switchName, 2.2f);
                                 m_audio.play(SoundId::Select);
                             } else {
-                                showToast("Account already active", 1.6f);
+                                showToast("Аккаунт уже активен", 1.6f);
                                 m_audio.play(SoundId::Tab);
                             }
                         }
@@ -514,7 +527,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                     cancelQrIfActive();
                     m_discord.signOut();
                     resetDiscordSessionUiState();
-                    showToast("Signed out of Discord", 2.0f);
+                    showToast("Вы вышли из Discord", 2.0f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -579,7 +592,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
             m_socialFocus = 1;
             if (ty >= 624.f && ty <= 694.f) {
                 if (!m_discord.canSend(m_activeChannelId)) {
-                    showToast("Read-only channel (no permission to send)", 2.0f);
+                    showToast("Канал только для чтения", 2.0f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -588,7 +601,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                     m_quickReplyCursor = 0;
                     m_audio.play(SoundId::Tab);
                 } else {
-                    openKeyboard("Message " + m_activeChatTitle);
+                    openKeyboard("Написать " + m_activeChatTitle);
                 }
                 return;
             }
@@ -634,9 +647,9 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                 return;
             }
             if (m_socialAuthTokenRect.width > 0.f && m_socialAuthTokenRect.expanded(4.f).contains(tx, ty)) {
-                openKeyboard("Enter Discord User Session Token...", [this](const std::string& tok) {
+                openKeyboard("Токен сеанса пользователя Discord...", [this](const std::string& tok) {
                     m_discord.signInWithUserToken(tok);
-                    showToast("Signing in with Discord token...", 2.4f);
+                    showToast("Вход в Discord по токену...", 2.4f);
                 });
                 return;
             }
@@ -656,9 +669,9 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                     m_socialCursor = idx;
                     const auto& item = m_cachedSocialFriends[idx];
                     std::string sub = !item.activity.empty()
-                        ? (item.activityIsGame ? ("Playing " + item.activity) : item.activity)
-                        : (item.members > 0 ? (std::to_string(item.members) + " members")
-                        : (item.status.empty() ? "Offline" : item.status));
+                        ? (item.activityIsGame ? ("Играет в " + item.activity) : item.activity)
+                        : (item.members > 0 ? (std::to_string(item.members) + " уч.")
+                        : (item.status.empty() ? "Не в сети" : item.status));
                     if (item.channelId != 0) openDiscordChat(item.channelId, item.name, item.avatarUrl, sub);
                     else if (item.recipientId != 0) {
                         std::string nm = item.name, av = item.avatarUrl;
@@ -705,7 +718,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                         if (!ch.category) {
                             m_socialCursor = idx;
                             if (ch.voice) {
-                                showToast("Voice channels aren't supported on Switch", 2.0f);
+                                showToast("Голосовые каналы на Switch недоступны", 2.0f);
                                 m_audio.play(SoundId::Back);
                             } else {
                                 openDiscordChat(ch.id, "#" + ch.name, "", m_selectedGuildName);
@@ -738,16 +751,16 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
         }
         if (in.isDown(nxui::Button::A)) {
             if (!m_discord.canSend(m_activeChannelId)) {
-                showToast("Read-only channel (no permission to send)", 2.0f);
+                showToast("Канал только для чтения", 2.0f);
                 m_audio.play(SoundId::Back);
                 return;
             }
-            openKeyboard("Message " + m_activeChatTitle);
+            openKeyboard("Написать " + m_activeChatTitle);
             return;
         }
         if (in.isDown(nxui::Button::X)) {
             if (!m_discord.canSend(m_activeChannelId)) {
-                showToast("Read-only channel (no permission to send)", 2.0f);
+                showToast("Канал только для чтения", 2.0f);
                 m_audio.play(SoundId::Back);
                 return;
             }
@@ -817,9 +830,9 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
             }
             m_audio.play(SoundId::Select);
         } else if (in.isDown(nxui::Button::X)) {
-            openKeyboard("Enter Discord User Session Token...", [this](const std::string& tok) {
+            openKeyboard("Токен сеанса пользователя Discord...", [this](const std::string& tok) {
                 m_discord.signInWithUserToken(tok);
-                showToast("Signing in with Discord token...", 2.4f);
+                showToast("Вход в Discord по токену...", 2.4f);
             });
         }
         return;
@@ -837,9 +850,9 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
             if (in.isDown(nxui::Button::A)) {
                 const auto& item = list[m_socialCursor];
                 std::string sub = !item.activity.empty()
-                                    ? (item.activityIsGame ? ("Playing " + item.activity) : item.activity)
-                                : (item.members > 0 ? (std::to_string(item.members) + " members")
-                                : (item.status.empty() ? "Offline" : item.status));
+                                    ? (item.activityIsGame ? ("Играет в " + item.activity) : item.activity)
+                                : (item.members > 0 ? (std::to_string(item.members) + " уч.")
+                                : (item.status.empty() ? "Не в сети" : item.status));
                 if (item.channelId != 0) {
                     openDiscordChat(item.channelId, item.name, item.avatarUrl, sub);
                 } else if (item.recipientId != 0) {
@@ -892,7 +905,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
                     const auto& ch = chs[m_socialCursor];
                     if (!ch.category) {
                         if (ch.voice) {
-                            showToast("Voice channels aren't supported on Switch", 2.0f);
+                            showToast("Голосовые каналы на Switch недоступны", 2.0f);
                             m_audio.play(SoundId::Back);
                         } else {
                             openDiscordChat(ch.id, "#" + ch.name, "", m_selectedGuildName);
@@ -915,7 +928,7 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
         if (in.isDown(nxui::Button::X)) {
             m_social.refreshNow();
             m_cachedSocialSnap = m_social.snapshot();
-            showToast("Refreshing RA Friends...", 1.8f);
+            showToast("Обновление друзей RA...", 1.8f);
             m_audio.play(SoundId::Select);
         }
     }
@@ -928,8 +941,20 @@ void ChrysalisApp::handleSocialInput(const NavDirs& nav, float dt) {
 void ChrysalisApp::handleKeyboardInput(const NavDirs& nav, float dt) {
     (void)dt;
     auto& in = app().input();
-    const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols);
+    const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols, m_kbdRussian);
 
+    // ZR and the language button in the preview bar share one action.
+    if (in.isDown(nxui::Button::ZR) ||
+        (in.touchUp() && in.touchDuration() < 0.35f &&
+         in.touchX() >= 940.f && in.touchX() < 1020.f &&
+         in.touchY() >= 388.f && in.touchY() <= 440.f)) {
+        m_kbdRussian = !m_kbdRussian;
+        m_kbdSymbols = false;
+        m_kbdCol = std::min(m_kbdCol, kbdRowsFor(m_kbdShift, false, m_kbdRussian)[m_kbdRow].count - 1);
+        m_audio.play(SoundId::Tab);
+        return;
+    }
+    m_kbdCol = std::min(m_kbdCol, rows[m_kbdRow].count - 1);
     auto submitMessage = [&]() {
         if (!m_kbdText.empty() || (m_kbdAllowEmpty && m_kbdOnSubmit)) {
             std::string submitted = m_kbdText;
@@ -1059,7 +1084,7 @@ void ChrysalisApp::handleKeyboardInput(const NavDirs& nav, float dt) {
             if (r >= 0 && r < 4) {
                 const float innerW = kw - 36.f;
                 if (r < 3) {
-                    int c = std::clamp(static_cast<int>((tx - (kx + 18.f)) / (innerW / 10.f)), 0, 9);
+                    int c = std::clamp(static_cast<int>((tx - (kx + 18.f)) / ((innerW + 8.f) / rows[r].count)), 0, rows[r].count - 1);
                     m_kbdRow = r; m_kbdCol = c;
                     triggerKey(r, c);
                 } else {
@@ -1076,7 +1101,7 @@ void ChrysalisApp::handleKeyboardInput(const NavDirs& nav, float dt) {
 
 void ChrysalisApp::renderKeyboardOverlay(nxui::Renderer& ren) {
     const auto& pal = m_theme.palette();
-    const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols);
+    const KbdRowSpec* rows = kbdRowsFor(m_kbdShift, m_kbdSymbols, m_kbdRussian);
 
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.45f));
 
@@ -1086,7 +1111,7 @@ void ChrysalisApp::renderKeyboardOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(card, pal.accentMint.withAlpha(0.7f), 26.f, 1.5f);
 
     // Top input preview bar + SEND button
-    const nxui::Rect inp{card.x + 18.f, card.y + 14.f, card.width - 168.f, 52.f};
+    const nxui::Rect inp{card.x + 18.f, card.y + 14.f, card.width - 260.f, 52.f};
     ren.drawRoundedRect(inp, pal.cardSubtle, 16.f);
     ren.drawRoundedRectOutline(inp, pal.cardDivider, 16.f, 1.2f);
 
@@ -1139,13 +1164,17 @@ void ChrysalisApp::renderKeyboardOverlay(nxui::Renderer& ren) {
         }
     }
 
-    const nxui::Rect sendBtn{inp.right() + 12.f, inp.y, 120.f, 52.f};
+    const nxui::Rect language{inp.right() + 12.f, inp.y, 80.f, 52.f};
+    ren.drawRoundedRect(language, pal.cardSubtle, 16.f);
+    ren.drawText(m_kbdRussian ? "ZR  EN" : "ZR  РУ", {language.x + 12.f, language.y + 16.f},
+                 &m_fonts.body, pal.textPrimary);
+    const nxui::Rect sendBtn{language.right() + 12.f, inp.y, 120.f, 52.f};
     const bool canSend = !m_kbdText.empty() || m_kbdAllowEmpty;
     ren.drawRoundedRect(sendBtn, canSend ? pal.accentMint : pal.cardSubtle, 16.f);
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSend,
-                            {sendBtn.x + 28.f, sendBtn.center().y},
+                            {sendBtn.x + 18.f, sendBtn.center().y},
                             canSend ? nxui::Color::white() : pal.textMuted, 20.f);
-    ren.drawText("Send", {sendBtn.x + 48.f, sendBtn.center().y - 10.f}, &m_fonts.body,
+    ren.drawText(m_kbdOnSubmit ? "Готово" : "Отправить", {sendBtn.x + 36.f, sendBtn.center().y - 8.f}, &m_fonts.small,
                  canSend ? nxui::Color::white() : pal.textMuted);
 
     // 4 Rows of crisp rounded Chrysalis keys
@@ -1158,12 +1187,12 @@ void ChrysalisApp::renderKeyboardOverlay(nxui::Renderer& ren) {
     for (int r = 0; r < 4; ++r) {
         const float y = gridTop + r * (rowH + gap);
         if (r < 3) {
-            const float kw = (innerW - 9.f * gap) / 10.f;
-            for (int c = 0; c < 10; ++c) {
+            const float kw = (innerW + gap) / rows[r].count - gap;
+            for (int c = 0; c < rows[r].count; ++c) {
                 const nxui::Rect kr{innerX + c * (kw + gap), y, kw, rowH};
                 const bool sel = (m_kbdRow == r && m_kbdCol == c);
-                const std::string lbl = rows[r].keys[c];
-                const bool special = (lbl == "SHF" || lbl == "ABC");
+                const std::string lbl = m_kbdRussian && m_kbdSymbols && r == 2 && c == 0 ? "АБВ" : rows[r].keys[c];
+                const bool special = (lbl == "SHF" || lbl == "ABC" || lbl == "АБВ");
                 nxui::Color bg = sel ? pal.accentMint
                                : (special && m_kbdShift) ? pal.accentMint.withAlpha(0.28f)
                                : pal.cardSubtle;
@@ -1180,7 +1209,9 @@ void ChrysalisApp::renderKeyboardOverlay(nxui::Renderer& ren) {
                 const float kw = innerW * kFrac[c] - (c < 3 ? gap : 0.f);
                 const nxui::Rect kr{x, y, kw, rowH};
                 const bool sel = (m_kbdRow == 3 && m_kbdCol == c);
-                const std::string lbl = rows[3].keys[c];
+                const std::string lbl = c == 1 ? "Пробел" : c == 2 ? "Стереть"
+                                      : c == 3 ? (m_kbdOnSubmit ? "Готово" : "Отправить")
+                                      : (m_kbdSymbols && m_kbdRussian ? "АБВ" : rows[3].keys[c]);
                 nxui::Color bg = sel ? pal.accentMint
                                : (c == 3 && canSend) ? pal.accentMint.withAlpha(0.26f)
                                : pal.cardSubtle;
@@ -1194,7 +1225,7 @@ void ChrysalisApp::renderKeyboardOverlay(nxui::Renderer& ren) {
         }
     }
 
-    ren.drawText("A: Type   •   X: Backspace   •   Y: Space   •   L: Shift   •   +: Send   •   B: Cancel",
+    ren.drawText("A: ввод   •   X: стереть   •   Y: пробел   •   L: регистр   •   ZL: символы   •   ZR: язык   •   +: готово   •   B: отмена",
                  {card.x + 26.f, card.bottom() - 19.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -1231,7 +1262,7 @@ void ChrysalisApp::renderDiscordAlertBanner(nxui::Renderer& ren) {
 
     const nxui::Rect replyPill{r.right() - 88.f, r.center().y - 15.f, 76.f, 30.f};
     ren.drawRoundedRect(replyPill, pal.badgeTrophy.withAlpha(0.92f * alpha), 15.f);
-    ren.drawText("L Reply", {replyPill.x + 12.f, replyPill.center().y - 8.5f},
+    ren.drawText("L Ответ", {replyPill.x + 12.f, replyPill.center().y - 8.5f},
                  &m_fonts.micro, nxui::Color::white().withAlpha(alpha));
 }
 
@@ -1296,7 +1327,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
 
     // Interactive Switch Main Profile Pill (top-right of [L] header — press [-] or tap!)
     {
-        const std::string swName = draw::ellipsize(m_sys.profileName(), m_fonts.small, 94.f);
+        const std::string swName = draw::ellipsize(m_sys.displayProfileName(), m_fonts.small, 94.f);
         const nxui::Vec2 nsz = m_fonts.small.measure(swName);
         const float pillW = std::clamp(nsz.x + 76.f, 124.f, 178.f);
         const nxui::Rect pill{panel.right() - pillW - 18.f, hy - 18.f, pillW, 36.f};
@@ -1363,7 +1394,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
     ren.drawRoundedRect(tabBar, pal.cardSubtle, 22.f);
 
     const float tabW = (tabBar.width - 12.f) / 3.f;
-    static constexpr const char* kTabLabels[3] = {"Friends", "Servers", "RA"};
+    static constexpr const char* kTabLabels[3] = {"Друзья", "Серверы", "RA"};
     static constexpr uint32_t kTabGlyphs[3] = {draw::icon::kHeadset, draw::icon::kForum, draw::icon::kTrophy};
     for (int t = 0; t < 3; ++t) {
         const nxui::Rect tr{tabBar.x + 6.f + t * tabW, tabBar.y + 5.f, tabW - 3.f, 34.f};
@@ -1405,7 +1436,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
 
     if (m_socialQrModal || (m_socialTab != 2 && st == DiscordService::State::QrLogin)) {
         // Cached QR Code Sign-In + Multi-Account Switcher + Token Login!
-        ren.drawText("Discord Accounts & Login", {listBox.x + 20.f, listBox.y + 16.f},
+        ren.drawText("Аккаунты Discord и вход", {listBox.x + 20.f, listBox.y + 16.f},
                      &m_fonts.heading, pal.textPrimary);
         const std::string qrUrl = m_discord.qrUrl();
         if (st == DiscordService::State::QrLogin && !qrUrl.empty()) {
@@ -1440,12 +1471,12 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
                     }
                 }
             } else {
-                const std::string errTxt = "QR unavailable — press X for token";
+                const std::string errTxt = "QR недоступен. X — токен";
                 nxui::Vec2 esz = m_fonts.micro.measure(errTxt);
                 ren.drawText(errTxt, {qrCard.center().x - esz.x * 0.5f, qrCard.center().y - esz.y * 0.5f},
                              &m_fonts.micro, nxui::Color(0x20242CFFu));
             }
-            std::string rawQst = m_discord.qrStatus().empty() ? "Scan with Discord Mobile App" : m_discord.qrStatus();
+            std::string rawQst = m_discord.qrStatus().empty() ? "Сканируйте в приложении Discord" : m_discord.qrStatus();
             const std::string& qst = draw::ellipsize(rawQst, m_fonts.small, listBox.width - 32.f);
             nxui::Vec2 qsz = m_fonts.small.measure(qst);
             ren.drawText(qst, {listBox.center().x - qsz.x * 0.5f, qrCard.bottom() + 16.f},
@@ -1455,7 +1486,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
             m_socialQrBackBtnRect = btnCancel;
             ren.drawRoundedRect(btnCancel, pal.cardSubtle, 15.f);
             ren.drawRoundedRectOutline(btnCancel, pal.cardDivider, 15.f, 1.f);
-            const std::string cancelLbl = "B: Cancel QR   •   X: Token Login";
+            const std::string cancelLbl = "B: отмена   •   X: вход по токену";
             nxui::Vec2 csz = m_fonts.micro.measure(cancelLbl);
             ren.drawText(cancelLbl, {btnCancel.center().x - csz.x * 0.5f, btnCancel.center().y - csz.y * 0.5f},
                          &m_fonts.micro, pal.textSecondary);
@@ -1464,7 +1495,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
             const int accN = static_cast<int>(accs.size());
             float ty = listBox.y + 54.f;
             if (accN > 0) {
-                ren.drawText("Saved Accounts (Up/Down + A to Switch):",
+                ren.drawText("Аккаунты (↑/↓ и A для выбора):",
                              {listBox.x + 20.f, ty}, &m_fonts.micro, pal.textMuted);
                 ty += 22.f;
                 const int maxShow = std::min(accN, 4);
@@ -1489,18 +1520,18 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
                     ren.drawText(draw::ellipsize(a.name(), m_fonts.small, ar.width - 120.f),
                                  {aav.right() + 10.f, ar.center().y - 8.f}, &m_fonts.small, pal.textPrimary);
                     if (curAcc) {
-                        ren.drawText("ACTIVE", {ar.right() - 56.f, ar.center().y - 6.5f},
+                        ren.drawText("АКТИВЕН", {ar.right() - 56.f, ar.center().y - 6.5f},
                                      &m_fonts.micro, pal.accentMint);
                     }
                     ty += 50.f;
                 }
             } else {
-                ren.drawText("Not signed in to Discord", {listBox.x + 20.f, ty + 10.f}, &m_fonts.body, pal.textPrimary);
+                ren.drawText("Вход в Discord не выполнен", {listBox.x + 20.f, ty + 10.f}, &m_fonts.body, pal.textPrimary);
                 ty += 42.f;
             }
 
             if (!m_alertHistory.empty() && ty < listBox.bottom() - 180.f) {
-                ren.drawText("Recent Notifications:", {listBox.x + 20.f, ty + 6.f}, &m_fonts.micro, pal.textMuted);
+                ren.drawText("Недавние уведомления:", {listBox.x + 20.f, ty + 6.f}, &m_fonts.micro, pal.textMuted);
                 ty += 24.f;
                 int shownH = 0;
                 for (const auto& al : m_alertHistory) {
@@ -1516,14 +1547,14 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
             const nxui::Rect btnQr{listBox.x + 20.f, listBox.bottom() - 142.f, listBox.width - 40.f, 40.f};
             m_socialQrAddBtnRect = btnQr;
             ren.drawRoundedRect(btnQr, nxui::Color(0x5865F2FFu), 15.f);
-            ren.drawText("Y / A: Add Account via QR Code",
+            ren.drawText("Y / A: добавить по QR-коду",
                          {btnQr.x + 20.f, btnQr.center().y - 8.f}, &m_fonts.small, nxui::Color::white());
 
             const nxui::Rect btnTok{listBox.x + 20.f, listBox.bottom() - 94.f, listBox.width - 40.f, 38.f};
             m_socialQrTokenBtnRect = btnTok;
             ren.drawRoundedRect(btnTok, pal.accentMint.withAlpha(0.18f), 15.f);
             ren.drawRoundedRectOutline(btnTok, pal.accentMint.withAlpha(0.75f), 15.f, 1.2f);
-            ren.drawText("X: Sign In with User Token",
+            ren.drawText("X: войти по токену",
                          {btnTok.x + 20.f, btnTok.center().y - 8.f}, &m_fonts.small, pal.textPrimary);
 
             const float segY = listBox.bottom() - 48.f;
@@ -1537,28 +1568,28 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
                 ren.drawText(lbl, {r.center().x - sz.x * 0.5f, r.center().y - sz.y * 0.5f},
                              &m_fonts.micro, pal.textSecondary);
             };
-            drawMiniBtn(m_socialQrReconnectRect, "R: Reconnect");
-            drawMiniBtn(m_socialQrSignOutRect, "-: Sign Out");
-            drawMiniBtn(m_socialQrBackBtnRect, "B: Back");
+            drawMiniBtn(m_socialQrReconnectRect, "R: переподключить");
+            drawMiniBtn(m_socialQrSignOutRect, "-: выйти");
+            drawMiniBtn(m_socialQrBackBtnRect, "B: назад");
         }
     } else if (m_socialTab != 2 && !dcReady) {
         // Connecting / Signed Out / Failed state
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeadset,
                                 {listBox.center().x, listBox.center().y - 54.f},
                                 nxui::Color(0x5865F2FFu), 44.f);
-        std::string title = (st == DiscordService::State::Connecting) ? "Connecting to Discord..."
-                          : (st == DiscordService::State::TokenLogin) ? "Verifying Discord Token..."
-                          : (st == DiscordService::State::Failed)     ? "Discord Connection Error"
-                                                                      : "Sign In to Discord";
+        std::string title = (st == DiscordService::State::Connecting) ? "Подключение к Discord..."
+                          : (st == DiscordService::State::TokenLogin) ? "Проверка токена Discord..."
+                          : (st == DiscordService::State::Failed)     ? "Ошибка связи с Discord"
+                                                                      : "Войти в Discord";
         nxui::Vec2 tsz = m_fonts.heading.measure(title);
         ren.drawText(title, {listBox.center().x - tsz.x * 0.5f, listBox.center().y - 10.f},
                      &m_fonts.heading, pal.textPrimary);
 
         std::string desc = (st == DiscordService::State::Connecting || st == DiscordService::State::TokenLogin)
-            ? "Loading your live Friends, DMs, and Servers..."
+            ? "Загрузка друзей, переписки и серверов..."
             : !m_discord.error().empty()
                 ? m_discord.error()
-                : "Press A to scan a Discord QR code with your phone (or press X to paste a session token).";
+                : "A — сканировать QR-код Discord телефоном. X — ввести токен сеанса.";
         auto lines = draw::wrapLines(desc, m_fonts.small, listBox.width - 44.f, 4);
         float ly = listBox.center().y + 24.f;
         for (const auto& ln : lines) {
@@ -1570,7 +1601,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
             const nxui::Rect cta{listBox.center().x - 120.f, ly + 14.f, 240.f, 40.f};
             m_socialAuthCtaRect = cta;
             ren.drawRoundedRect(cta, nxui::Color(0x5865F2FFu), 20.f);
-            std::string ctaLbl = (st == DiscordService::State::Failed) ? "A: Retry / Y: QR" : "A: Sign In with QR";
+            std::string ctaLbl = (st == DiscordService::State::Failed) ? "A: повтор / Y: QR" : "A: вход по QR-коду";
             nxui::Vec2 csz = m_fonts.small.measure(ctaLbl);
             ren.drawText(ctaLbl, {cta.center().x - csz.x * 0.5f, cta.center().y - csz.y * 0.5f},
                          &m_fonts.small, nxui::Color::white());
@@ -1579,7 +1610,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
             m_socialAuthTokenRect = tokBtn;
             ren.drawRoundedRect(tokBtn, pal.accentMint.withAlpha(0.18f), 18.f);
             ren.drawRoundedRectOutline(tokBtn, pal.accentMint.withAlpha(0.75f), 18.f, 1.2f);
-            const char* tokLbl = "X: Sign In with Token";
+            const char* tokLbl = "X: вход по токену";
             nxui::Vec2 tks = m_fonts.small.measure(tokLbl);
             ren.drawText(tokLbl, {tokBtn.center().x - tks.x * 0.5f, tokBtn.center().y - tks.y * 0.5f},
                          &m_fonts.small, pal.textPrimary);
@@ -1630,11 +1661,11 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
 
             std::string sub;
             if (playing) sub = f.activity;
-            else if (f.members > 0) sub = std::to_string(f.members) + " members";
-            else if (f.status == "online") sub = "Online";
-            else if (f.status == "idle")   sub = "Away";
-            else if (f.status == "dnd")    sub = "Do Not Disturb";
-            else sub = "Offline";
+            else if (f.members > 0) sub = std::to_string(f.members) + " уч.";
+            else if (f.status == "online") sub = "В сети";
+            else if (f.status == "idle")   sub = "Неактивен";
+            else if (f.status == "dnd")    sub = "Не беспокоить";
+            else sub = "Не в сети";
 
             float subX = av.right() + 12.f;
             if (isGame) {
@@ -1698,7 +1729,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
             // Server Header + Text Channels
             const nxui::Rect hdr{listBox.x + 10.f, listBox.y + 8.f, listBox.width - 20.f, 36.f};
             ren.drawRoundedRect(hdr, pal.cardSubtle, 12.f);
-            ren.drawText("B: Servers  •  " + draw::ellipsize(m_selectedGuildName, m_fonts.small, hdr.width - 110.f),
+            ren.drawText("B: серверы  •  " + draw::ellipsize(m_selectedGuildName, m_fonts.small, hdr.width - 110.f),
                          {hdr.x + 12.f, hdr.center().y - 8.5f}, &m_fonts.small, pal.accentMint);
 
             const auto& chs = m_cachedSocialChannels;
@@ -1722,7 +1753,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
                     ren.drawRoundedRect(row, pal.accentMint.withAlpha(0.18f), 11.f);
                     ren.drawRoundedRectOutline(row, pal.accentMint, 11.f, 1.4f);
                 }
-                std::string label = (ch.voice ? "[Voice] " : "# ") + ch.name;
+                std::string label = (ch.voice ? "[Голос] " : "# ") + ch.name;
                 ren.drawText(draw::ellipsize(label, m_fonts.small, row.width - 42.f),
                              {row.x + 14.f, row.center().y - 8.5f}, &m_fonts.small,
                              ch.unread ? pal.textPrimary : pal.textSecondary);
@@ -1736,7 +1767,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
         // TAB 2: RetroAchievements Friends (uses cached snapshot — zero per-frame deep copy!)
         const auto& snap = m_cachedSocialSnap;
         if (snap.raFriends.empty()) {
-            ren.drawText("Follow players on RetroAchievements.org!",
+            ren.drawText("Подпишитесь на игроков на RetroAchievements.org!",
                          {listBox.x + 28.f, listBox.center().y - 10.f}, &m_fonts.small, pal.textSecondary);
         } else {
             ren.pushClipRect(listBox);
@@ -1770,7 +1801,7 @@ void ChrysalisApp::renderSocialDrawer(nxui::Renderer& ren) {
         }
     }
 
-    ren.drawText("A: Chat  •  ZL/ZR: Tabs  •  -: Switch User  •  Y: Discord  •  L: Close",
+    ren.drawText("A: чат  •  ZL/ZR: вкладки  •  -: профиль  •  Y: Discord  •  L: закрыть",
                  {panel.x + 18.f, panel.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 
     // 5. Right-Side Floating Chrysalis Live Chat Card!
@@ -1807,7 +1838,7 @@ void ChrysalisApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
     // Back hint pill on right
     const nxui::Rect backPill{hdr.right() - 94.f, hdr.center().y - 16.f, 90.f, 32.f};
     ren.drawRoundedRect(backPill, pal.cardSubtle, 16.f);
-    ren.drawText("B: Rail", {backPill.x + 22.f, backPill.center().y - 8.5f}, &m_fonts.small, pal.textSecondary);
+    ren.drawText("B: список", {backPill.x + 22.f, backPill.center().y - 8.5f}, &m_fonts.small, pal.textSecondary);
 
     ren.drawRect({card.x + 20.f, hdr.bottom() + 4.f, card.width - 40.f, 1.f}, pal.cardDivider);
 
@@ -1819,11 +1850,11 @@ void ChrysalisApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
     ren.pushClipRect(msgArea);
     if (loading && lines.empty()) {
         m_chatMaxScrollLines = 0;
-        ren.drawText("Loading messages...", {msgArea.center().x - 80.f, msgArea.center().y - 10.f},
+        ren.drawText("Загрузка сообщений...", {msgArea.center().x - 80.f, msgArea.center().y - 10.f},
                      &m_fonts.body, pal.textSecondary);
     } else if (lines.empty()) {
         m_chatMaxScrollLines = 0;
-        ren.drawText("No messages yet — press A to say hi!",
+        ren.drawText("Здесь пусто. Нажмите A и поздоровайтесь!",
                      {msgArea.center().x - 140.f, msgArea.center().y - 10.f}, &m_fonts.body, pal.textSecondary);
     } else {
         const float maxBubbleW = msgArea.width * 0.72f;
@@ -1882,7 +1913,7 @@ void ChrysalisApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
                         draw::drawTextureCoverRounded(ren, mtex, imgR, 12.f);
                     } else {
                         ren.drawRoundedRect(imgR, pal.cardSubtle, 12.f);
-                        ren.drawText(md.animated ? "Loading GIF..." : "Loading image...",
+                        ren.drawText(md.animated ? "Загрузка GIF..." : "Загрузка изображения...",
                                      {imgR.x + 12.f, imgR.center().y - 7.f}, &m_fonts.micro, pal.textMuted);
                     }
                     if (md.animated) {
@@ -1927,24 +1958,24 @@ void ChrysalisApp::renderDiscordChatPane(nxui::Renderer& ren, float slide) {
     draw::drawGlyphCentered(ren, m_fonts.icons, chanCanSend ? draw::icon::kChat : draw::icon::kLock,
                             {comp.x + 24.f, comp.center().y}, chanCanSend ? pal.accentMint : pal.textMuted, 19.f);
     if (chanCanSend) {
-        ren.drawText("A: Type message to " + draw::ellipsize(m_activeChatTitle, m_fonts.small, comp.width - 190.f) + "...",
+        ren.drawText("A: написать " + draw::ellipsize(m_activeChatTitle, m_fonts.small, comp.width - 190.f) + "...",
                      {comp.x + 44.f, comp.center().y - 8.5f}, &m_fonts.small, pal.textSecondary);
     } else {
-        ren.drawText("Read-only channel (no permission to send messages)",
+        ren.drawText("Только чтение. Нет прав на отправку сообщений",
                      {comp.x + 44.f, comp.center().y - 8.5f}, &m_fonts.small, pal.textMuted);
     }
 
     if (chanCanSend) {
         const nxui::Rect qrBtn{comp.right() + 10.f, comp.y, 114.f, 48.f};
         ren.drawRoundedRect(qrBtn, m_quickReplyOpen ? pal.accentMint : nxui::Color(0x5865F2FFu), 24.f);
-        nxui::Vec2 qrsz = m_fonts.small.measure("X: Quick");
-        ren.drawText("X: Quick", {qrBtn.center().x - qrsz.x * 0.5f, qrBtn.center().y - qrsz.y * 0.5f - 0.5f},
+        nxui::Vec2 qrsz = m_fonts.small.measure("X: ответ");
+        ren.drawText("X: ответ", {qrBtn.center().x - qrsz.x * 0.5f, qrBtn.center().y - qrsz.y * 0.5f - 0.5f},
                      &m_fonts.small, nxui::Color::white());
     }
 
     ren.drawText(chanCanSend
-                     ? "Up/Down: Scroll   •   A: Keyboard   •   X: Quick Reply   •   B / Left: Back to Friends"
-                     : "Up/Down: Scroll   •   B / Left: Back to Friends",
+                     ? "↑/↓: листать   •   A: клавиатура   •   X: быстрый ответ   •   B / ←: к друзьям"
+                     : "↑/↓: листать   •   B / ←: к друзьям",
                  {card.x + 24.f, card.bottom() - 22.f}, &m_fonts.micro, pal.textMuted);
 }
 

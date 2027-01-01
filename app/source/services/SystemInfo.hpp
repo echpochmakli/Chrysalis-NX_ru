@@ -67,7 +67,7 @@ struct SystemStatusSnapshot {
     int localDay = 1;
     std::string clockText = "12:00 PM";
     std::string dateText  = "";
-    std::array<std::string, 7> dayLabels{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    std::array<std::string, 7> dayLabels{"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"};
     float brightness = 0.7f;
 
     // Hardware telemetry (Tier B)
@@ -92,6 +92,7 @@ public:
     void forcePollNow() { m_pollTimer = 99.f; }
 
     const SystemStatusSnapshot& status() const { return m_status; }
+    std::string displayProfileName() const { return m_accounts.empty() ? "Игрок" : m_profileName; }
     const std::string& profileName() const { return m_profileName; }
     const nxui::Texture* profileAvatar() const {
         return (m_profileAvatar && m_profileAvatar->valid()) ? m_profileAvatar : nullptr;

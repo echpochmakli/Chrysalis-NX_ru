@@ -365,17 +365,17 @@ struct StatusBadgeMetrics {
 bool resolveStatusBadge(nxui::Font& font, uint8_t status, bool compact, StatusBadgeMetrics& out) {
     switch (status) {
         case 1: // Playing
-            out.label  = compact ? "PLAY" : "Playing";
+            out.label  = compact ? "ИГРАЮ" : "Играю";
             out.bg     = nxui::Color(0x12BD96FFu);
             out.border = nxui::Color(0xA6FFE888u);
             break;
         case 2: // Backlog
-            out.label  = compact ? "LOG" : "Backlog";
+            out.label  = compact ? "ПЛАН" : "В планах";
             out.bg     = nxui::Color(0xE28B1AFFu);
             out.border = nxui::Color(0xFFE0A888u);
             break;
         case 3: // Beaten
-            out.label  = compact ? "BEAT" : "Beaten";
+            out.label  = compact ? "ПРОЙД." : "Пройдено";
             out.bg     = nxui::Color(0x22B862FFu);
             out.border = nxui::Color(0xAEFFD088u);
             break;
@@ -385,7 +385,7 @@ bool resolveStatusBadge(nxui::Font& font, uint8_t status, bool compact, StatusBa
             out.border = nxui::Color(0xFFE680C0u);
             break;
         case 5: // Dropped
-            out.label  = compact ? "DROP" : "Dropped";
+            out.label  = compact ? "БРОШ." : "Заброшено";
             out.bg     = nxui::Color(0xC45B6AFFu);
             out.border = nxui::Color(0xFFB8C277u);
             break;
@@ -656,7 +656,7 @@ void drawFloatingTileCallout(nxui::Renderer& ren, const nxui::Rect& tileRect,
                              const ChrysalisPalette& pal, ChrysalisFonts& fonts) {
     if (title.empty()) return;
     const float maxOuterW = std::max(120.f, std::min(340.f, clampMaxX - clampMinX));
-    const std::string suffix = isPlaying ? "  •  Resume" : "";
+    const std::string suffix = isPlaying ? "  •  Продолжить" : "";
     const float sufW = isPlaying ? fonts.micro.measure(suffix).x : 0.f;
     const std::string fitTitle = ellipsize(title, fonts.small, std::max(72.f, maxOuterW - 28.f - sufW));
     const nxui::Vec2 tsz = fonts.small.measure(fitTitle);
@@ -1276,11 +1276,11 @@ float drawPlatformStatPill(nxui::Renderer& ren, float x, float y, float height,
 float measureGameStatusStatPill(uint8_t status, ChrysalisFonts& fonts) {
     const char* label = nullptr;
     switch (status) {
-        case 1: label = "Playing"; break;
-        case 2: label = "Backlog"; break;
-        case 3: label = "Beaten";  break;
+        case 1: label = "Играю"; break;
+        case 2: label = "В планах"; break;
+        case 3: label = "Пройдено";  break;
         case 4: label = "100%";    break;
-        case 5: label = "Dropped"; break;
+        case 5: label = "Заброшено"; break;
         default: return 0.f;
     }
     const nxui::Vec2 tSz = fonts.small.measure(label);
@@ -1293,11 +1293,11 @@ float drawGameStatusStatPill(nxui::Renderer& ren, float x, float y, float height
     uint32_t glyph = 0;
     nxui::Color bg{};
     switch (status) {
-        case 1: label = "Playing"; glyph = icon::kPlay;        bg = nxui::Color(0x12BD96FFu); break;
-        case 2: label = "Backlog"; glyph = icon::kBookmark;    bg = nxui::Color(0xE28B1AFFu); break;
-        case 3: label = "Beaten";  glyph = icon::kCheckCircle; bg = nxui::Color(0x22B862FFu); break;
+        case 1: label = "Играю"; glyph = icon::kPlay;        bg = nxui::Color(0x12BD96FFu); break;
+        case 2: label = "В планах"; glyph = icon::kBookmark;    bg = nxui::Color(0xE28B1AFFu); break;
+        case 3: label = "Пройдено";  glyph = icon::kCheckCircle; bg = nxui::Color(0x22B862FFu); break;
         case 4: label = "100%";    glyph = icon::kTrophy;      bg = nxui::Color(0xD8980EFFu); break;
-        case 5: label = "Dropped"; glyph = icon::kClose;       bg = nxui::Color(0xC45B6AFFu); break;
+        case 5: label = "Заброшено"; glyph = icon::kClose;       bg = nxui::Color(0xC45B6AFFu); break;
         default: return 0.f;
     }
     return drawStatPill(ren, x, y, height, bg, glyph, label, fonts);
@@ -1698,8 +1698,8 @@ void drawChrysalisGameTile(nxui::Renderer& ren, const nxui::Rect& r,
         const float dotX = pp.x + 11.f;
         ren.drawCircle({dotX, pp.center().y}, 4.8f, pal.accentMint.withAlpha(0.28f * pulse));
         ren.drawCircle({dotX, pp.center().y}, 3.1f, pal.accentMint);
-        nxui::Vec2 psz = fonts.micro.measure("PLAYING");
-        ren.drawText("PLAYING", {dotX + 7.f, pp.center().y - psz.y * 0.5f - 0.5f},
+        nxui::Vec2 psz = fonts.micro.measure("ИГРАЮ");
+        ren.drawText("ИГРАЮ", {dotX + 7.f, pp.center().y - psz.y * 0.5f - 0.5f},
                      &fonts.micro, nxui::Color::white());
     }
     (void)gameStatus; // Keep game icons clean; full-size status pill is shown in the hero/info bar
@@ -1841,13 +1841,13 @@ void drawTopStatusPills(nxui::Renderer& ren, const SystemStatusSnapshot& status,
 
     // Optional subtle SoC Temp + GPU MHz pill nestled cleanly left of top-right status pill
     if (showSocTemp && (status.socTempC > 0 || status.gpuMhz > 0)) {
-        char thBuf[32]{};
+        char thBuf[48]{};
         if (status.socTempC > 0 && status.gpuMhz > 0)
-            std::snprintf(thBuf, sizeof(thBuf), "%dC · %dMHz", status.socTempC, status.gpuMhz);
+            std::snprintf(thBuf, sizeof(thBuf), "%d°C · %d МГц", status.socTempC, status.gpuMhz);
         else if (status.socTempC > 0)
-            std::snprintf(thBuf, sizeof(thBuf), "%dC", status.socTempC);
+            std::snprintf(thBuf, sizeof(thBuf), "%d°C", status.socTempC);
         else
-            std::snprintf(thBuf, sizeof(thBuf), "%dMHz", status.gpuMhz);
+            std::snprintf(thBuf, sizeof(thBuf), "%d МГц", status.gpuMhz);
         nxui::Vec2 tsz = fonts.small.measure(thBuf);
         const float tw = tsz.x + 28.f;
         const nxui::Rect tp{rightPill.x - tw - 10.f, 22.f, tw, 38.f};
@@ -2004,12 +2004,12 @@ void drawBottomDock(nxui::Renderer& ren, const DockLayout& layout,
         DockAction::Browser, DockAction::Music, DockAction::VisualMode, DockAction::Settings,
     };
 
-    const char* layoutLabel = "Grid View";
+    const char* layoutLabel = "Сетка";
     switch (layoutMode) {
-        case HomeLayoutMode::HeroShelf:    layoutLabel = "Grid View";         break;
-        case HomeLayoutMode::FullGrid:     layoutLabel = "Cover Flow";        break;
-        case HomeLayoutMode::CinemaCovers: layoutLabel = "PlayStation (Top)"; break;
-        case HomeLayoutMode::DeckStage:    layoutLabel = "Hero View";         break;
+        case HomeLayoutMode::HeroShelf:    layoutLabel = "Сетка";         break;
+        case HomeLayoutMode::FullGrid:     layoutLabel = "Карусель";        break;
+        case HomeLayoutMode::CinemaCovers: layoutLabel = "PlayStation (сверху)"; break;
+        case HomeLayoutMode::DeckStage:    layoutLabel = "Баннер";         break;
     }
 
     (void)dockIcons;
@@ -2391,10 +2391,10 @@ void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
         nxui::Color col;
     };
     const Seg segs[4] = {
-        {"Games", g, pal.accentMint},
-        {"Album", a, nxui::Color(0xFF6B7EFFu)},
-        {"Cache", c, nxui::Color(0x49AEF8FFu)},
-        {"Other", o, nxui::Color(0x8C97ADFFu)},
+        {"Игры", g, pal.accentMint},
+        {"Альбом", a, nxui::Color(0xFF6B7EFFu)},
+        {"Кэш", c, nxui::Color(0x49AEF8FFu)},
+        {"Прочее", o, nxui::Color(0x8C97ADFFu)},
     };
 
     // Draw individual rounded segments inside recessed bar track with crisp 2px separation
@@ -2443,11 +2443,11 @@ void drawSegmentedStorageBar(nxui::Renderer& r, nxui::Font& font,
             nxui::Color col;
         };
         const LegendItem items[5] = {
-            {"Games", g, pal.accentMint},
-            {"Album", a, nxui::Color(0xFF6B7EFFu)},
-            {"Cache", c, nxui::Color(0x49AEF8FFu)},
-            {"Other", o, nxui::Color(0x8C97ADFFu)},
-            {"Free",  freeFrac, pal.isDark ? nxui::Color(0x525B6EFFu) : nxui::Color(0xB8C2D4FFu)},
+            {"Игры", g, pal.accentMint},
+            {"Альбом", a, nxui::Color(0xFF6B7EFFu)},
+            {"Кэш", c, nxui::Color(0x49AEF8FFu)},
+            {"Прочее", o, nxui::Color(0x8C97ADFFu)},
+            {"Свободно",  freeFrac, pal.isDark ? nxui::Color(0x525B6EFFu) : nxui::Color(0xB8C2D4FFu)},
         };
 
         for (const auto& it : items) {
@@ -2900,9 +2900,9 @@ void drawPortraitCoverTile(nxui::Renderer& r, nxui::Font& font,
         const nxui::Rect pp{inner.center().x - pw * 0.5f, inner.bottom() - ph - 8.f, pw, ph};
         r.drawRoundedRect(pp, pal.accentMint, ph * 0.5f);
         if (font.valid()) {
-            const nxui::Vec2 psz = font.measure("PLAYING");
+            const nxui::Vec2 psz = font.measure("ИГРАЮ");
             const float sc = (psz.y > 13.f && psz.y > 1.f) ? (11.5f / psz.y) : 1.0f;
-            r.drawText("PLAYING",
+            r.drawText("ИГРАЮ",
                        {pp.center().x - (psz.x * sc) * 0.5f,
                         pp.center().y - (psz.y * sc) * 0.5f - 0.5f},
                        &font, nxui::Color::white(), sc);

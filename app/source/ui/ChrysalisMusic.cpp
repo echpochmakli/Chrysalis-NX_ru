@@ -1,3 +1,4 @@
+#include "core/RussianText.hpp"
 #include "ui/ChrysalisApp.hpp"
 #include "third_party/qrcodegen.hpp"
 #include <nxui/Application.hpp>
@@ -22,25 +23,25 @@ std::string fmtMs(uint32_t ms) {
 
 const char* repeatShortLabel(YtRepeatMode m) {
     switch (m) {
-        case YtRepeatMode::One: return "Rep: 1";
-        case YtRepeatMode::All: return "Rep: All";
-        default:                return "Rep: Off";
+        case YtRepeatMode::One: return "Повт.: 1";
+        case YtRepeatMode::All: return "Повт.: все";
+        default:                return "Без повт.";
     }
 }
 
 const char* repeatToastLabel(YtRepeatMode m) {
     switch (m) {
-        case YtRepeatMode::One: return "Repeat: 1 Song";
-        case YtRepeatMode::All: return "Repeat: Queue";
-        default:                return "Repeat: Off";
+        case YtRepeatMode::One: return "Повтор трека";
+        case YtRepeatMode::All: return "Повтор очереди";
+        default:                return "Без повтора";
     }
 }
 
 const char* searchFilterLabel(int f) {
     switch (f) {
-        case 1: return "Songs";
-        case 2: return "Playlists";
-        default: return "All";
+        case 1: return "Треки";
+        case 2: return "Плейлисты";
+        default: return "Все";
     }
 }
 
@@ -50,6 +51,13 @@ switube::YtSearchFilter toYtSearchFilter(int f) {
         case 2: return switube::YtSearchFilter::Playlists;
         default: return switube::YtSearchFilter::All;
     }
+}
+
+// Localize the default label from older saves without renaming user playlists.
+std::string playlistLabel(const YtSavedPlaylist& pl) {
+    if ((pl.id == "liked" || pl.browseId == "VLLM") && pl.name == "Liked Songs")
+        return "Понравившиеся";
+    return pl.name;
 }
 
 bool playlistHasTrack(const YtSavedPlaylist& pl, const std::string& trackId) {
@@ -76,7 +84,7 @@ void ChrysalisApp::switchMusicService(int service) {
             m_musicFeedLoaded = true;
             m_ytMusic.requestHomeFeed();
         }
-        showToast("Switched to YouTube Music", 1.5f);
+        showToast("Выбран YouTube Music", 1.5f);
     } else {
         m_spotify.initialize();
         m_spotify.setWatching(true);
@@ -86,7 +94,7 @@ void ChrysalisApp::switchMusicService(int service) {
             m_spotifyTab = 4;
             m_spotifyCursor = 0;
         }
-        showToast("Switched to Spotify Connect", 1.5f);
+        showToast("Выбран Spotify Connect", 1.5f);
     }
     m_audio.play(SoundId::Tab);
     triggerHapticTick(0.05f, 10);
@@ -232,25 +240,25 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             if (opt == 0) {
                 switube::YtTrack trackCopy = m_playlistPickerTrack;
                 m_playlistPickerOpen = false;
-                openKeyboard("New Playlist Name...", [this, trackCopy](const std::string& name) {
+                openKeyboard("Название плейлиста...", [this, trackCopy](const std::string& name) {
                     int idx = m_ytMusic.createPlaylist(name);
                     if (idx >= 0) {
                         if (!trackCopy.id.empty()) {
                             m_ytMusic.addTrackToPlaylist(idx, trackCopy);
-                            showToast("Created \"" + name + "\" & saved " + trackCopy.title, 2.4f);
+                            showToast("Создан плейлист \"" + name + "\", добавлено: " + trackCopy.title, 2.4f);
                         } else {
-                            showToast("Created playlist \"" + name + "\"", 2.0f);
+                            showToast("Создан плейлист \"" + name + "\"", 2.0f);
                         }
                     }
                 });
             } else {
                 int plIdx = opt - 1;
                 if (plIdx >= 0 && plIdx < static_cast<int>(snap.playlists.size())) {
-                    const std::string plName = snap.playlists[plIdx].name;
+                    const std::string plName = playlistLabel(snap.playlists[plIdx]);
                     bool added = m_ytMusic.addTrackToPlaylist(plIdx, m_playlistPickerTrack);
                     m_playlistPickerOpen = false;
-                    showToast(added ? ("Saved to \"" + plName + "\"")
-                                    : ("Already in \"" + plName + "\""), 2.0f);
+                    showToast(added ? ("Сохранено в \"" + plName + "\"")
+                                    : ("Уже в \"" + plName + "\""), 2.0f);
                     m_audio.play(SoundId::Select);
                 }
             }
@@ -295,24 +303,24 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     };
 
     auto openCreatePlaylistPrompt = [&]() {
-        openKeyboard("New Playlist Name...", [this](const std::string& name) {
+        openKeyboard("Название плейлиста...", [this](const std::string& name) {
             int idx = m_ytMusic.createPlaylist(name);
             if (idx >= 0) {
-                showToast("Created playlist \"" + name + "\"", 2.0f);
+                showToast("Создан плейлист \"" + name + "\"", 2.0f);
             }
         });
     };
 
     auto openSaveQueuePrompt = [&]() {
         if (snap.queue.empty()) {
-            showToast("Queue is empty — play some songs first!", 2.0f);
+            showToast("Очередь пуста. Включите музыку", 2.0f);
             return;
         }
-        openKeyboard("Save Current Queue as Playlist...", [this](const std::string& name) {
+        openKeyboard("Сохранить очередь как плейлист...", [this](const std::string& name) {
             auto cur = m_ytMusic.snapshot();
             int idx = m_ytMusic.saveTracksAsPlaylist(name, cur.queue);
             if (idx >= 0) {
-                showToast("Saved Queue (" + std::to_string(cur.queue.size()) + " songs) as \"" + name + "\"", 2.4f);
+                showToast("Очередь (" + std::to_string(cur.queue.size()) + " тр.) сохранена как \"" + name + "\"", 2.4f);
             }
         });
     };
@@ -320,7 +328,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::B)) {
         if (m_musicTab == 4 && snap.account.oauthPolling) {
             m_ytMusic.cancelOAuthQrLogin();
-            showToast("Cancelled Google QR Sign In", 1.8f);
+            showToast("Вход в Google по QR-коду отменён", 1.8f);
             m_audio.play(SoundId::Back);
         } else if (m_musicTab == 3 && m_musicOpenPlaylist >= 0) {
             m_musicOpenPlaylist = -1;
@@ -336,12 +344,12 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
 
     // [Y] Search YouTube Music using our native Chrysalis On-Screen Keyboard!
     if (in.isDown(nxui::Button::Y)) {
-        std::string prompt = std::string("Search YouTube Music (") + searchFilterLabel(m_musicSearchFilter) + ")...";
+        std::string prompt = std::string("Поиск в YouTube Music (") + searchFilterLabel(m_musicSearchFilter) + ")...";
         openKeyboard(prompt, [this](const std::string& q) {
             m_musicTab = 0;
             m_musicCursor = 0;
             m_ytMusic.requestSearch(q, toYtSearchFilter(m_musicSearchFilter));
-            showToast("Searching YouTube Music: " + q, 2.0f);
+            showToast("Поиск в YouTube Music: " + q, 2.0f);
         });
         return;
     }
@@ -372,7 +380,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::Minus)) {
         m_ytMusic.stop();
         m_audio.setExternalMusicActive(false);
-        showToast("YouTube Music stopped — HOME BGM resumed", 2.0f);
+        showToast("YouTube Music остановлен. Снова играет музыка HOME", 2.0f);
         m_audio.play(SoundId::Back);
         return;
     }
@@ -383,7 +391,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             std::string rmTitle = snap.queue[rmIdx].title;
             if (m_ytMusic.removeFromQueue(rmIdx)) {
                 m_musicCursor = std::max(0, std::min(m_musicCursor, static_cast<int>(snap.queue.size()) - 2));
-                showToast("Removed from Queue: " + rmTitle, 1.8f);
+                showToast("Удалено из очереди: " + rmTitle, 1.8f);
                 m_audio.play(SoundId::Back);
             }
             return;
@@ -394,7 +402,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             !snap.playlists[m_musicOpenPlaylist].browseId.empty()) {
             const auto& pl = snap.playlists[m_musicOpenPlaylist];
             m_ytMusic.saveRemotePlaylist(pl.browseId, pl.name, pl.coverUrl);
-            showToast("Syncing playlist \"" + pl.name + "\" from YouTube...", 2.2f);
+            showToast("Синхронизация плейлиста \"" + playlistLabel(pl) + "\" с YouTube...", 2.2f);
             m_audio.play(SoundId::Select);
             return;
         }
@@ -486,15 +494,15 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     }
 
     auto promptOAuthCreds = [this, &snap](bool startQrAfter) {
-        openKeyboard("Google Cloud TV OAuth Client ID...", [this, startQrAfter](const std::string& cid) {
+        openKeyboard("Client ID Google Cloud TV OAuth...", [this, startQrAfter](const std::string& cid) {
             if (cid.empty()) {
-                showToast("Client ID cancelled", 1.6f);
+                showToast("Ввод Client ID отменён", 1.6f);
                 return;
             }
-            openKeyboard("Google Cloud TV OAuth Client Secret (optional)...",
+            openKeyboard("Client Secret Google Cloud TV OAuth (необязательно)...",
                          [this, cid, startQrAfter](const std::string& csec) {
                 m_ytMusic.setOAuthCredentials(cid, csec);
-                showToast("Saved Google OAuth credentials!", 2.0f);
+                showToast("Данные Google OAuth сохранены", 2.0f);
                 if (startQrAfter) {
                     m_ytMusic.startOAuthQrLogin();
                 }
@@ -504,12 +512,12 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
     };
 
     auto promptImportPlaylistUrl = [this]() {
-        openKeyboard("Paste YouTube Playlist URL or PL... ID...", [this](const std::string& raw) {
+        openKeyboard("Ссылка на плейлист YouTube или ID вида PL...", [this](const std::string& raw) {
             if (raw.empty()) return;
             m_musicTab = 0;
             m_musicCursor = 0;
             m_ytMusic.requestImportPlaylistByUrl(raw);
-            showToast("Loading YouTube playlist...", 2.2f);
+            showToast("Загрузка плейлиста YouTube...", 2.2f);
         });
     };
 
@@ -570,7 +578,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
         } else if (m_musicTab == 4) {
             if (snap.account.oauthPolling) {
                 m_ytMusic.cancelOAuthQrLogin();
-                showToast("Cancelled Google QR Sign In", 1.8f);
+                showToast("Вход в Google по QR-коду отменён", 1.8f);
                 m_audio.play(SoundId::Back);
                 return;
             }
@@ -581,7 +589,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                             promptOAuthCreds(true);
                         } else {
                             m_ytMusic.startOAuthQrLogin();
-                            showToast("Requesting Google QR code...", 2.0f);
+                            showToast("Запрос QR-кода Google...", 2.0f);
                         }
                         m_audio.play(SoundId::Select);
                         break;
@@ -597,11 +605,11 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                         break;
                     }
                     case 3: // Paste Browser Cookie / Token via keyboard
-                        openKeyboard("Paste music.youtube.com Cookie (with __Secure-3PAPISID)...",
+                        openKeyboard("Cookie music.youtube.com с __Secure-3PAPISID...",
                                      [this](const std::string& raw) {
                             if (raw.empty()) return;
                             m_ytMusic.signInWithCookie(raw);
-                            showToast("Verifying YouTube Music cookie...", 2.2f);
+                            showToast("Проверка cookie YouTube Music...", 2.2f);
                         });
                         m_audio.play(SoundId::Select);
                         break;
@@ -616,7 +624,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                         m_musicTab = 0;
                         m_musicCursor = 0;
                         m_ytMusic.requestLikedSongs();
-                        showToast("Loading your YouTube Liked Songs...", 2.2f);
+                        showToast("Загрузка понравившихся треков YouTube...", 2.2f);
                         m_audio.play(SoundId::Select);
                         break;
                     case 1: // Sync All YouTube Playlists & Speed Dial -> jump straight to Playlists tab!
@@ -624,14 +632,14 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                         m_musicCursor = 0;
                         m_musicOpenPlaylist = -1;
                         m_ytMusic.requestAutoSyncAccount();
-                        showToast("Syncing Liked Songs, Playlists & Speed Dial...", 2.4f);
+                        showToast("Синхронизация отметок, плейлистов и быстрого доступа...", 2.4f);
                         m_audio.play(SoundId::Select);
                         break;
                     case 2: // Refresh Personalized Home Feed
                         m_musicTab = 0;
                         m_musicCursor = 0;
                         m_ytMusic.requestHomeFeed();
-                        showToast("Refreshing personalized Home Feed...", 2.0f);
+                        showToast("Обновление рекомендаций...", 2.0f);
                         m_audio.play(SoundId::Select);
                         break;
                     case 3: // Import Playlist by URL / ID
@@ -640,13 +648,13 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                         break;
                     case 4: // Sign Out
                         openConfirmModal(
-                            "Sign Out of YouTube Music?",
-                            "Disconnect \"" + snap.account.accountName +
-                                "\" from Chrysalis? Your local saved playlists and offline downloads are kept.",
-                            "Sign Out", true,
+                            "Выйти из YouTube Music?",
+                            "Отключить \"" + snap.account.accountName +
+                                "\" от Chrysalis? Локальные плейлисты и скачанные треки сохранятся.",
+                            "Выйти", true,
                             [this]() {
                                 m_ytMusic.signOut();
-                                showToast("Signed out of YouTube Music", 2.0f);
+                                showToast("Вы вышли из YouTube Music", 2.0f);
                             });
                         m_audio.play(SoundId::Select);
                         break;
@@ -663,8 +671,8 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                 int idx = m_ytMusic.saveTracksAsPlaylist(snap.browseTitle, snap.browseItems,
                                                          snap.browsePlaylistId, snap.browsePlaylistCover);
                 if (idx >= 0) {
-                    showToast("Saved playlist \"" + snap.browseTitle + "\" (" +
-                              std::to_string(snap.browseItems.size()) + " songs)!", 2.4f);
+                    showToast("Сохранён плейлист \"" + snap.browseTitle + "\" (" +
+                              std::to_string(snap.browseItems.size()) + " тр.)!", 2.4f);
                     m_audio.play(SoundId::Select);
                 }
                 return;
@@ -673,7 +681,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                 const auto& item = snap.browseItems[std::clamp(m_musicCursor, 0, n - 1)];
                 if (item.isPlaylist) {
                     m_ytMusic.saveRemotePlaylist(item.id, item.title, item.imageUrl);
-                    showToast("Saving YouTube playlist \"" + item.title + "\"...", 2.2f);
+                    showToast("Сохранение плейлиста YouTube \"" + item.title + "\"...", 2.2f);
                     m_audio.play(SoundId::Select);
                 } else if (!item.isArtist) {
                     openPickerForTrack(item);
@@ -692,23 +700,23 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                     int delIdx = m_musicCursor - 1;
                     const auto& targetPl = snap.playlists[delIdx];
                     if (targetPl.id == "liked" || targetPl.browseId == "VLLM") {
-                        showToast("Liked Songs cannot be deleted", 1.8f);
+                        showToast("Плейлист «Понравившиеся» нельзя удалить", 1.8f);
                         return;
                     }
                     std::string delName = targetPl.name;
                     const bool syncedRemote = !targetPl.browseId.empty() && snap.account.signedIn;
                     std::string warnMsg = syncedRemote
-                        ? ("Permanently delete \"" + delName + "\" from BOTH Chrysalis AND your YouTube account?")
-                        : ("Remove local playlist \"" + delName + "\" (" +
-                           std::to_string(targetPl.tracks.size()) + " songs)?");
+                        ? ("Безвозвратно удалить \"" + delName + "\" из Chrysalis и из аккаунта YouTube?")
+                        : ("Удалить локальный плейлист \"" + delName + "\" (" +
+                           std::to_string(targetPl.tracks.size()) + " тр.)?");
                     openConfirmModal(
-                        syncedRemote ? "Delete YouTube Playlist?" : "Delete Saved Playlist?",
+                        syncedRemote ? "Удалить плейлист с YouTube?" : "Удалить сохранённый плейлист?",
                         warnMsg,
-                        "Delete Playlist", true,
+                        "Удалить плейлист", true,
                         [this, delIdx, delName]() {
                             if (m_ytMusic.deletePlaylist(delIdx)) {
                                 m_musicCursor = std::max(0, m_musicCursor - 1);
-                                showToast("Deleted playlist \"" + delName + "\"", 2.0f);
+                                showToast("Удалён плейлист \"" + delName + "\"", 2.0f);
                             }
                         });
                 }
@@ -717,7 +725,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                 int trIdx = std::clamp(m_musicCursor, 0, n - 1);
                 std::string trName = snap.playlists[m_musicOpenPlaylist].tracks[trIdx].title;
                 if (m_ytMusic.removeTrackFromPlaylist(m_musicOpenPlaylist, trIdx)) {
-                    showToast("Removed \"" + trName + "\" from playlist", 1.8f);
+                    showToast("Удалено: \"" + trName + "\" из плейлиста", 1.8f);
                     m_audio.play(SoundId::Back);
                 }
                 return;
@@ -754,7 +762,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                 const auto& item = snap.browseItems[m_musicCursor];
                 if (!item.isPlaylist && !item.isArtist) {
                     m_ytMusic.addToQueue(item);
-                    showToast("Added to Queue: " + item.title, 1.8f);
+                    showToast("В очереди: " + item.title, 1.8f);
                     m_audio.play(SoundId::Select);
                 }
             } else if (m_musicTab == 1) {
@@ -763,12 +771,12 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             } else if (m_musicTab == 2) {
                 const auto& item = snap.recent[m_musicCursor];
                 m_ytMusic.addToQueue(item);
-                showToast("Added to Queue: " + item.title, 1.8f);
+                showToast("В очереди: " + item.title, 1.8f);
                 m_audio.play(SoundId::Select);
             } else if (m_musicTab == 3 && m_musicOpenPlaylist >= 0) {
                 const auto& item = snap.playlists[m_musicOpenPlaylist].tracks[m_musicCursor];
                 m_ytMusic.addToQueue(item);
-                showToast("Added to Queue: " + item.title, 1.8f);
+                showToast("В очереди: " + item.title, 1.8f);
                 m_audio.play(SoundId::Select);
             }
             return;
@@ -808,7 +816,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
             tx >= m_musicProgBarRect.x && tx <= m_musicProgBarRect.right() &&
             ty >= m_musicProgBarRect.y - 12.f && ty <= m_musicProgBarRect.bottom() + 12.f) {
             if (!snap.offline) {
-                showToast("Seeking is supported for offline downloads", 1.8f);
+                showToast("Перемотка доступна для скачанных треков", 1.8f);
                 return;
             }
             float frac = std::clamp((tx - m_musicProgBarRect.x) / m_musicProgBarRect.width, 0.f, 0.99f);
@@ -842,13 +850,13 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
         }
         if (m_musicShuffleBtnRect.contains(tx, ty)) {
             bool on = m_ytMusic.toggleShuffle();
-            showToast(on ? "Shuffle: ON" : "Shuffle: OFF", 1.6f);
+            showToast(on ? "В случайном порядке" : "По порядку", 1.6f);
             m_audio.play(on ? SoundId::ToggleOn : SoundId::ToggleOff);
             return;
         }
         if (m_musicSaveNowRect.contains(tx, ty)) {
             if (!snap.current.id.empty()) openPickerForTrack(snap.current);
-            else showToast("Play a song first to save it to a playlist!", 2.0f);
+            else showToast("Сначала включите трек, чтобы добавить его в плейлист", 2.0f);
             return;
         }
         // Left Secondary Row 2: Offline Download | Stop (V1-M25: stop active offline file & guard concurrent downloads!)
@@ -862,30 +870,30 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                         m_audio.setExternalMusicActive(false);
                     }
                     if (m_ytMusic.deleteDownloadedTrack(delId)) {
-                        showToast("Removed offline copy: " + delTitle, 2.0f);
+                        showToast("Локальная копия удалена: " + delTitle, 2.0f);
                         m_audio.play(SoundId::Back);
                     } else {
-                        showToast("Could not remove offline copy", 2.0f);
+                        showToast("Не удалось удалить локальную копию", 2.0f);
                         m_audio.play(SoundId::Back);
                     }
                     m_musicCurDlRev = ~0ULL;
                 } else if (snap.downloading) {
-                    showToast("Already saving an offline track — please wait", 1.8f);
+                    showToast("Дождитесь загрузки текущего трека", 1.8f);
                 } else {
                     m_ytMusic.downloadTrack(snap.current);
                     m_musicCurDlRev = ~0ULL;
-                    showToast("Saving offline to microSD: " + snap.current.title, 2.2f);
+                    showToast("Сохранение на microSD: " + snap.current.title, 2.2f);
                     m_audio.play(SoundId::Select);
                 }
             } else {
-                showToast("Play a song first to download it offline!", 2.0f);
+                showToast("Сначала включите трек для скачивания", 2.0f);
             }
             return;
         }
         if (m_musicStopBtnRect.contains(tx, ty)) {
             m_ytMusic.stop();
             m_audio.setExternalMusicActive(false);
-            showToast("YouTube Music stopped — HOME BGM resumed", 2.0f);
+            showToast("YouTube Music остановлен. Снова играет музыка HOME", 2.0f);
             m_audio.play(SoundId::Back);
             return;
         }
@@ -893,18 +901,18 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
         // Right Search filter pill tap (cycles All -> Songs -> Playlists)
         if (m_musicSearchFilterRect.contains(tx, ty)) {
             m_musicSearchFilter = (m_musicSearchFilter + 1) % 3;
-            showToast(std::string("Search Filter: ") + searchFilterLabel(m_musicSearchFilter), 1.6f);
+            showToast(std::string("Фильтр поиска: ") + searchFilterLabel(m_musicSearchFilter), 1.6f);
             m_audio.play(SoundId::Tab);
             return;
         }
         // Right Search bar tap
         if (tx >= 510.f && tx <= 1244.f && ty >= 24.f && ty <= 82.f) {
-            std::string prompt = std::string("Search YouTube Music (") + searchFilterLabel(m_musicSearchFilter) + ")...";
+            std::string prompt = std::string("Поиск в YouTube Music (") + searchFilterLabel(m_musicSearchFilter) + ")...";
             openKeyboard(prompt, [this](const std::string& q) {
                 m_musicTab = 0;
                 m_musicCursor = 0;
                 m_ytMusic.requestSearch(q, toYtSearchFilter(m_musicSearchFilter));
-                showToast("Searching YouTube Music: " + q, 2.0f);
+                showToast("Поиск в YouTube Music: " + q, 2.0f);
             });
             return;
         }
@@ -941,7 +949,7 @@ void ChrysalisApp::handleMusicInput(const NavDirs& nav, float dt) {
                 int idx = m_ytMusic.saveTracksAsPlaylist(snap.browseTitle, snap.browseItems,
                                                          snap.browsePlaylistId, snap.browsePlaylistCover);
                 if (idx >= 0) {
-                    showToast("Saved playlist \"" + snap.browseTitle + "\"!", 2.2f);
+                    showToast("Сохранён плейлист \"" + snap.browseTitle + "\"!", 2.2f);
                     m_audio.play(SoundId::Select);
                 }
             } else if (m_musicTab == 1) {
@@ -1031,8 +1039,8 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
 
     // Header: YT Music | Spotify Switcher + Status Badge
     drawMusicServiceSwitcher(ren, leftCard);
-    std::string stateBadge = snap.loadingPlay ? "Buffering..."
-                           : (snap.playing ? (snap.paused ? "Paused" : (snap.offline ? "Offline SD" : "Live Stream")) : "Idle");
+    std::string stateBadge = snap.loadingPlay ? "Буферизация..."
+                           : (snap.playing ? (snap.paused ? "Пауза" : (snap.offline ? "С SD" : "Трансляция")) : "Ожидание");
     nxui::Vec2 sbsz = m_fonts.micro.measure(stateBadge);
     const nxui::Rect sbPill{leftCard.right() - sbsz.x - 36.f, leftCard.y + 22.f, sbsz.x + 20.f, 26.f};
     ren.drawRoundedRect(sbPill, snap.playing ? pal.accentMint.withAlpha(0.22f) : pal.cardSubtle, 13.f);
@@ -1081,9 +1089,9 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     }
 
     // Track Title & Artist
-    std::string nowTitle = snap.current.title.empty() ? "Pick a song to stream" : snap.current.title;
+    std::string nowTitle = snap.current.title.empty() ? "Выберите трек" : snap.current.title;
     std::string nowArtist = snap.current.artist.empty()
-        ? "Search, browse, or open Saved Playlists on the right"
+        ? "Воспользуйтесь поиском или откройте плейлисты справа"
         : snap.current.artist;
     nowTitle = draw::ellipsize(nowTitle, m_fonts.heading, leftCard.width - 48.f);
     nowArtist = draw::ellipsize(nowArtist, m_fonts.small, leftCard.width - 48.f);
@@ -1120,9 +1128,9 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     const float btnW = (leftCard.width - 76.f) / 3.f;
     struct CtrlBtn { const char* lbl; nxui::Color bg; };
     const CtrlBtn ctrls[3] = {
-        {"ZL  Prev", pal.cardSubtle},
-        {snap.playing && !snap.paused ? "X  Pause" : "X  Play", nxui::Color(0xFF4258FFu)},
-        {"ZR  Next", pal.cardSubtle},
+        {"ZL  Назад", pal.cardSubtle},
+        {snap.playing && !snap.paused ? "X  Пауза" : "X  Пуск", nxui::Color(0xFF4258FFu)},
+        {"ZR  Далее", pal.cardSubtle},
     };
     for (int i = 0; i < 3; ++i) {
         const nxui::Rect br{leftCard.x + 28.f + i * (btnW + 10.f), ctrlY, btnW, 44.f};
@@ -1165,7 +1173,7 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kShuffle,
                             {m_musicShuffleBtnRect.x + 18.f, m_musicShuffleBtnRect.center().y},
                             shufOn ? pal.accentMint : pal.textSecondary, 16.f);
-    ren.drawText(shufOn ? "Shuf: On" : "Shuffle",
+    ren.drawText(shufOn ? "Случайно" : "Перемешать",
                  {m_musicShuffleBtnRect.x + 33.f, m_musicShuffleBtnRect.center().y - 7.5f},
                  &m_fonts.small, shufOn ? pal.accentMint : pal.textSecondary);
 
@@ -1174,7 +1182,7 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(m_musicSaveNowRect, pal.accentMint.withAlpha(0.75f), 18.f, 1.3f);
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPlaylistAdd,
                             {m_musicSaveNowRect.x + 18.f, m_musicSaveNowRect.center().y}, pal.accentMint, 17.f);
-    ren.drawText("R3 Save", {m_musicSaveNowRect.x + 33.f, m_musicSaveNowRect.center().y - 7.5f},
+    ren.drawText("R3 Сохранить", {m_musicSaveNowRect.x + 33.f, m_musicSaveNowRect.center().y - 7.5f},
                  &m_fonts.small, pal.textPrimary);
 
     // Secondary Row 2: Offline Download | - Stop
@@ -1196,15 +1204,15 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                             isSavedOff ? draw::icon::kCheckCircle : draw::icon::kDownload,
                             {m_musicDlBtnRect.x + 20.f, m_musicDlBtnRect.center().y},
                             isSavedOff ? pal.accentMint : pal.textSecondary, 17.f);
-    const std::string dlLbl = snap.downloading ? "Saving..."
-                            : (isSavedOff ? "Saved Offline" : "Save Offline");
+    const std::string dlLbl = snap.downloading ? "Запись..."
+                            : (isSavedOff ? "Скачано" : "Скачать");
     ren.drawText(dlLbl, {m_musicDlBtnRect.x + 36.f, m_musicDlBtnRect.center().y - 7.5f},
                  &m_fonts.small, isSavedOff ? pal.accentMint : pal.textPrimary);
 
     // Stop button
     ren.drawRoundedRect(m_musicStopBtnRect, pal.cardSubtle, 18.f);
     ren.drawRoundedRectOutline(m_musicStopBtnRect, pal.cardDivider, 18.f, 1.0f);
-    const std::string stopTxt = "-  Stop Stream";
+    const std::string stopTxt = "-  Остановить";
     nxui::Vec2 stsz = m_fonts.small.measure(stopTxt);
     ren.drawText(stopTxt, {m_musicStopBtnRect.center().x - stsz.x * 0.5f,
                            m_musicStopBtnRect.center().y - stsz.y * 0.5f - 0.5f},
@@ -1216,14 +1224,14 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRect(volCard, pal.cardSubtle.withAlpha(0.72f), 17.f);
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kVolume,
                             {volCard.x + 18.f, volCard.center().y}, pal.accentMint, 17.f);
-    ren.drawText("Media", {volCard.x + 32.f, volCard.center().y - 7.5f}, &m_fonts.micro, pal.textSecondary);
+    ren.drawText("Медиа", {volCard.x + 32.f, volCard.center().y - 7.5f}, &m_fonts.micro, pal.textSecondary);
     m_musicVolBarRect = {volCard.x + 76.f, volCard.y + 4.f, volCard.width - 84.f, volCard.height - 8.f};
     draw::drawSliderBar(ren, m_fonts.micro, m_theme, m_musicVolBarRect, m_cfg.mediaVolume, nullptr, false);
 
     // Status / Error line
     std::string foot = !snap.errorText.empty() ? snap.errorText
                      : (!snap.statusText.empty() ? snap.statusText
-                     : "Tap bar to Seek   •   R-Stick: Media Vol   •   B: Hide");
+                     : "Шкала: перемотка   •   R-стик: громкость   •   B: скрыть");
     foot = draw::ellipsize(foot, m_fonts.micro, leftCard.width - 40.f);
     nxui::Vec2 fsz = m_fonts.micro.measure(foot);
     ren.drawText(foot, {leftCard.center().x - fsz.x * 0.5f, leftCard.bottom() - 22.f},
@@ -1240,11 +1248,11 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRect(searchPill, pal.cardSubtle, 24.f);
     ren.drawRoundedRectOutline(searchPill, pal.cardDivider, 24.f, 1.2f);
     draw::drawButtonChip(ren, searchPill.x + 14.f, searchPill.center().y, "Y", pal, m_fonts);
-    ren.drawText("Search YouTube Music (songs, artists, playlists, OSTs)...",
+    ren.drawText("Поиск в YouTube Music (треки, исполнители, плейлисты, OST)...",
                  {searchPill.x + 52.f, searchPill.center().y - 9.5f}, &m_fonts.body, pal.textSecondary);
 
     // Search Filter Toggle Pill on right side of Search Bar (All / Songs / Playlists)
-    std::string fLbl = std::string("Filter: ") + searchFilterLabel(m_musicSearchFilter);
+    std::string fLbl = std::string("Фильтр: ") + searchFilterLabel(m_musicSearchFilter);
     nxui::Vec2 flsz = m_fonts.small.measure(fLbl);
     m_musicSearchFilterRect = {searchPill.right() - flsz.x - 32.f, searchPill.y + 7.f, flsz.x + 24.f, 34.f};
     ren.drawRoundedRect(m_musicSearchFilterRect, pal.accentMint.withAlpha(0.18f), 17.f);
@@ -1281,13 +1289,19 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                      &m_fonts.small, act ? nxui::Color::white() : pal.textPrimary);
     };
 
-    drawTabPill(0, snap.browseTitle, nxui::Color(0xFF4258FFu));
-    drawTabPill(1, "Up Next (" + std::to_string(snap.queue.size()) + ")", pal.accentMint);
-    drawTabPill(2, "Recent (" + std::to_string(snap.recent.size()) + ")", pal.badgeSessions);
-    drawTabPill(3, "Playlists (" + std::to_string(snap.playlists.size()) + ")", pal.badgeTrophy);
+    // Keep internal feed/search markers unchanged for navigation.
+    std::string browseLabel = snap.browseTitle;
+    if (snap.browsePlaylistId.empty()) {
+        if (browseLabel == "Home Feed") browseLabel = "Главная";
+        else if (browseLabel.rfind("Search:", 0) == 0) browseLabel.replace(0, 7, "Поиск:");
+    }
+    drawTabPill(0, browseLabel, nxui::Color(0xFF4258FFu));
+    drawTabPill(1, "Далее (" + std::to_string(snap.queue.size()) + ")", pal.accentMint);
+    drawTabPill(2, "Недавние (" + std::to_string(snap.recent.size()) + ")", pal.badgeSessions);
+    drawTabPill(3, "Плейлисты (" + std::to_string(snap.playlists.size()) + ")", pal.badgeTrophy);
     std::string acctLbl = snap.account.signedIn
-        ? (snap.account.accountName.empty() ? "Connected" : snap.account.accountName)
-        : "Sign In";
+        ? (snap.account.accountName.empty() ? "Подключено" : snap.account.accountName)
+        : "Войти";
     drawTabPill(4, acctLbl, pal.accentMint, snap.account.signedIn);
 
     // Track / Playlist List Container
@@ -1308,11 +1322,11 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSparkle,
                                 {listBox.x + 22.f, listBox.y + 18.f}, pal.accentMint, 16.f);
         std::string sdHdr = snap.account.signedIn && !snap.account.accountName.empty()
-            ? ("Speed Dial  •  " + snap.account.accountName)
-            : "Speed Dial";
+            ? ("Быстрый доступ  •  " + snap.account.accountName)
+            : "Быстрый доступ";
         ren.drawText(draw::ellipsize(sdHdr, m_fonts.small, listBox.width - 210.f),
                      {listBox.x + 34.f, listBox.y + 10.f}, &m_fonts.small, pal.textPrimary);
-        const std::string sdHint = m_musicSpeedDialFocused ? "Left/Right + A: Play" : "Up / Tap: Jump to Speed Dial";
+        const std::string sdHint = m_musicSpeedDialFocused ? "←/→ + A: пуск" : "↑ / касание: быстрый доступ";
         nxui::Vec2 hsz = m_fonts.micro.measure(sdHint);
         ren.drawText(sdHint, {listBox.right() - hsz.x - 14.f, listBox.y + 11.f},
                      &m_fonts.micro, m_musicSpeedDialFocused ? pal.accentMint : pal.textMuted);
@@ -1344,7 +1358,7 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
             if (card.isPlaylist) {
                 const nxui::Rect tag{tr.x + 6.f, tr.y + 6.f, 54.f, 18.f};
                 ren.drawRoundedRect(tag, nxui::Color(0x10141CD8u), 9.f);
-                ren.drawText("PLAYLIST", {tag.x + 6.f, tag.y + 3.f}, &m_fonts.micro, pal.accentMint);
+                ren.drawText("ПЛЕЙЛИСТ", {tag.x + 6.f, tag.y + 3.f}, &m_fonts.micro, pal.accentMint);
             }
             ren.drawText(draw::ellipsize(card.title, m_fonts.micro, tr.width - 12.f),
                          {tr.x + 7.f, tr.bottom() - 21.f}, &m_fonts.micro, nxui::Color::white());
@@ -1365,8 +1379,8 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
         ren.drawRoundedRectOutline(m_musicBannerBtnRect, pal.accentMint, 14.f, 1.4f);
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kBookmark,
                                 {m_musicBannerBtnRect.x + 22.f, m_musicBannerBtnRect.center().y}, pal.accentMint, 19.f);
-        std::string bTxt = "R3 / Tap: Save \"" + snap.browseTitle + "\" (" +
-                           std::to_string(snap.browseItems.size()) + " tracks) to My Playlists";
+        std::string bTxt = "R3 / касание: сохранить \"" + snap.browseTitle + "\" (" +
+                           std::to_string(snap.browseItems.size()) + " тр.) в плейлисты";
         ren.drawText(draw::ellipsize(bTxt, m_fonts.small, m_musicBannerBtnRect.width - 54.f),
                      {m_musicBannerBtnRect.x + 42.f, m_musicBannerBtnRect.center().y - 8.f},
                      &m_fonts.small, pal.textPrimary);
@@ -1377,7 +1391,7 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
         ren.drawRoundedRectOutline(m_musicBannerBtnRect, pal.accentMint.withAlpha(0.75f), 14.f, 1.2f);
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPlaylistAdd,
                                 {m_musicBannerBtnRect.x + 22.f, m_musicBannerBtnRect.center().y}, pal.accentMint, 20.f);
-        ren.drawText("+ / Tap: Save Current Queue (" + std::to_string(snap.queue.size()) + " tracks) as a Saved Playlist",
+        ren.drawText("+ / касание: сохранить очередь (" + std::to_string(snap.queue.size()) + " тр.) как плейлист",
                      {m_musicBannerBtnRect.x + 42.f, m_musicBannerBtnRect.center().y - 8.f},
                      &m_fonts.small, pal.textPrimary);
         contentTopY += 48.f;
@@ -1390,16 +1404,16 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
         ren.drawRoundedRect(m_musicBannerBtnRect, pal.cardDivider, 14.f);
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kBack,
                                 {m_musicBannerBtnRect.x + 20.f, m_musicBannerBtnRect.center().y}, pal.textPrimary, 18.f);
-        ren.drawText("B  Back", {m_musicBannerBtnRect.x + 36.f, m_musicBannerBtnRect.center().y - 8.f},
+        ren.drawText("B  Назад", {m_musicBannerBtnRect.x + 36.f, m_musicBannerBtnRect.center().y - 8.f},
                      &m_fonts.small, pal.textPrimary);
 
-        std::string plHdr = pl.name + "  (" + std::to_string(pl.tracks.size()) + " tracks)";
+        std::string plHdr = playlistLabel(pl) + "  (" + std::to_string(pl.tracks.size()) + " тр.)";
         ren.drawText(draw::ellipsize(plHdr, m_fonts.body, bar.width - 260.f),
                      {m_musicBannerBtnRect.right() + 14.f, bar.center().y - 9.5f}, &m_fonts.body, pal.textPrimary);
 
         m_musicBannerRightBtnRect = {bar.right() - 122.f, bar.y + 3.f, 118.f, bar.height - 6.f};
         ren.drawRoundedRect(m_musicBannerRightBtnRect, pal.accentMint, 16.f);
-        const std::string pAll = pl.browseId.empty() ? "Play All" : "Play / R:Sync";
+        const std::string pAll = pl.browseId.empty() ? "Слушать всё" : "Пуск / R: синхр.";
         nxui::Vec2 pasz = m_fonts.micro.measure(pAll);
         ren.drawText(pAll, {m_musicBannerRightBtnRect.center().x - pasz.x * 0.5f,
                             m_musicBannerRightBtnRect.center().y - pasz.y * 0.5f},
@@ -1421,8 +1435,8 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
             ren.drawRoundedRect(hdr, pal.cardSubtle, 16.f);
             draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTv,
                                     {hdr.x + 32.f, hdr.center().y}, nxui::Color(0xFF4258FFu), 28.f);
-            ren.drawText("Google TV QR Sign In", {hdr.x + 58.f, hdr.y + 10.f}, &m_fonts.heading, pal.textPrimary);
-            ren.drawText("Scan QR on your phone or visit google.com/device and enter the code below",
+            ren.drawText("Вход в Google TV по QR-коду", {hdr.x + 58.f, hdr.y + 10.f}, &m_fonts.heading, pal.textPrimary);
+            ren.drawText("Сканируйте QR-код или откройте google.com/device и введите код ниже",
                          {hdr.x + 58.f, hdr.y + 38.f}, &m_fonts.small, pal.textSecondary);
 
             if (!acc.qrUrl.empty()) {
@@ -1461,11 +1475,11 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                 // Right instructions + giant user code pill
                 const float rx = qrCard.right() + 28.f;
                 const float rw = rowsArea.right() - rx - 24.f;
-                ren.drawText("1. Open on your phone:", {rx, qrCard.y + 6.f}, &m_fonts.small, pal.textSecondary);
+                ren.drawText("1. Откройте на телефоне:", {rx, qrCard.y + 6.f}, &m_fonts.small, pal.textSecondary);
                 ren.drawText(draw::ellipsize(acc.qrUrl, m_fonts.body, rw),
                              {rx, qrCard.y + 28.f}, &m_fonts.body, pal.accentMint);
 
-                ren.drawText("2. Enter this code:", {rx, qrCard.y + 68.f}, &m_fonts.small, pal.textSecondary);
+                ren.drawText("2. Введите код:", {rx, qrCard.y + 68.f}, &m_fonts.small, pal.textSecondary);
                 const nxui::Rect codePill{rx, qrCard.y + 92.f, rw, 58.f};
                 ren.drawRoundedRect(codePill, pal.accentMint.withAlpha(0.16f), 16.f);
                 ren.drawRoundedRectOutline(codePill, pal.accentMint, 16.f, 2.0f);
@@ -1474,19 +1488,19 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                              {codePill.center().x - csz.x * 0.5f, codePill.center().y - csz.y * 0.5f - 1.f},
                              &m_fonts.title, pal.textPrimary);
 
-                ren.drawText("Waiting for approval on your phone...",
+                ren.drawText("Подтвердите вход на телефоне...",
                              {rx, codePill.bottom() + 16.f}, &m_fonts.small, pal.textSecondary);
 
                 m_musicAccountCancelRect = {rx, codePill.bottom() + 48.f, 210.f, 44.f};
                 ren.drawRoundedRect(m_musicAccountCancelRect, pal.cardSubtle, 22.f);
                 ren.drawRoundedRectOutline(m_musicAccountCancelRect, nxui::Color(0xF25C68FFu), 22.f, 1.5f);
-                nxui::Vec2 bsz = m_fonts.small.measure("B / Tap: Cancel");
-                ren.drawText("B / Tap: Cancel",
+                nxui::Vec2 bsz = m_fonts.small.measure("B / касание: отмена");
+                ren.drawText("B / касание: отмена",
                              {m_musicAccountCancelRect.center().x - bsz.x * 0.5f,
                               m_musicAccountCancelRect.center().y - bsz.y * 0.5f},
                              &m_fonts.small, nxui::Color(0xF25C68FFu));
             } else {
-                const std::string waitTxt = "Contacting Google OAuth...";
+                const std::string waitTxt = "Подключение к Google OAuth...";
                 nxui::Vec2 wsz = m_fonts.heading.measure(waitTxt);
                 ren.drawText(waitTxt, {rowsArea.center().x - wsz.x * 0.5f, rowsArea.center().y - 12.f},
                              &m_fonts.heading, pal.textSecondary);
@@ -1509,17 +1523,17 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                     ren.drawRoundedRect(av, nxui::Color(0xFF4258FFu), 26.f);
                     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPerson, av.center(), nxui::Color::white(), 26.f);
                 }
-                std::string dispName = acc.accountName.empty() ? "YouTube Account" : acc.accountName;
+                std::string dispName = acc.accountName.empty() ? "Аккаунт YouTube" : acc.accountName;
                 ren.drawText(draw::ellipsize(dispName, m_fonts.heading, hdr.width - 230.f),
                              {av.right() + 14.f, hdr.y + 14.f}, &m_fonts.heading, pal.textPrimary);
                 std::string subLine = (acc.mode == switube::YtAuthMode::Cookie)
-                    ? "Signed in via Browser Cookie (Home + Liked + Playlists)"
-                    : "Signed in via Google OAuth (Liked + Playlists)";
+                    ? "Вход по cookie (лента, отметки и плейлисты)"
+                    : "Вход через Google OAuth (отметки и плейлисты)";
                 if (!acc.accountHandle.empty()) subLine = acc.accountHandle + "  •  " + subLine;
                 ren.drawText(draw::ellipsize(subLine, m_fonts.small, hdr.width - 230.f),
                              {av.right() + 14.f, hdr.y + 44.f}, &m_fonts.small, pal.textSecondary);
 
-                const std::string badge = acc.busy ? "Syncing..." : "Connected";
+                const std::string badge = acc.busy ? "Синхронизация..." : "Подключено";
                 nxui::Vec2 bsz = m_fonts.micro.measure(badge);
                 const nxui::Rect bp{hdr.right() - bsz.x - 32.f, hdr.center().y - 14.f, bsz.x + 20.f, 28.f};
                 ren.drawRoundedRect(bp, pal.accentMint, 14.f);
@@ -1531,9 +1545,9 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                 const nxui::Rect av{hdr.x + 14.f, hdr.center().y - 24.f, 48.f, 48.f};
                 ren.drawRoundedRect(av, nxui::Color(0xFF4258FFu), 24.f);
                 draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPerson, av.center(), nxui::Color::white(), 26.f);
-                ren.drawText("Connect Your YouTube Music Account",
+                ren.drawText("Подключите YouTube Music",
                              {av.right() + 14.f, hdr.y + 14.f}, &m_fonts.heading, pal.textPrimary);
-                ren.drawText("Sign in via QR Code (Google OAuth) or Browser Cookie to load Liked Songs & Playlists",
+                ren.drawText("Войдите по QR-коду (Google OAuth) или cookie, чтобы загрузить плейлисты и понравившиеся треки",
                              {av.right() + 14.f, hdr.y + 44.f}, &m_fonts.small, pal.textSecondary);
             }
 
@@ -1542,52 +1556,52 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
             if (!acc.signedIn) {
                 rows = {
                     {draw::icon::kTv, nxui::Color(0xFF4258FFu),
-                     "QR Code Sign In (Google TV OAuth)",
+                     "Вход по QR-коду (Google TV OAuth)",
                      acc.oauthClientId.empty()
-                         ? "Scan QR on your phone via google.com/device (prompts for TV OAuth Client ID)"
-                         : "Client ID ready — tap to show QR code & approve on your phone!",
+                         ? "Сканируйте код на телефоне через google.com/device. Нужен TV OAuth Client ID"
+                         : "Client ID задан. Нажмите для показа QR-кода и подтвердите вход на телефоне",
                      "QR"},
                     {draw::icon::kCode, pal.badgeSessions,
-                     "Set Google OAuth Client ID & Secret",
+                     "Ввести Client ID и Secret Google OAuth",
                      acc.oauthClientId.empty()
-                         ? "Optional: paste your Google Cloud 'TVs & Limited Input' OAuth credentials"
-                         : ("Configured: " + draw::ellipsize(acc.oauthClientId, m_fonts.small, 320.f)),
-                     acc.oauthClientId.empty() ? "Setup" : "Edit"},
+                         ? "Необязательно: данные OAuth Google Cloud для TVs & Limited Input"
+                         : ("Задано: " + draw::ellipsize(acc.oauthClientId, m_fonts.small, 320.f)),
+                     acc.oauthClientId.empty() ? "Настроить" : "Изменить"},
                     {draw::icon::kSdStorage, pal.accentMint,
-                     "Import Browser Cookie from SD (yt_cookie.txt)",
-                     "Recommended! Drop music.youtube.com Cookie into /switch/ChrysalisNX/yt_cookie.txt via MTP",
-                     "Best"},
+                     "Импорт cookie с SD (yt_cookie.txt)",
+                     "Поместите cookie music.youtube.com в /switch/ChrysalisNX/yt_cookie.txt через MTP",
+                     "Совет"},
                     {draw::icon::kSave, pal.badgeTime,
-                     "Paste Browser Cookie / Token (Keyboard)",
-                     "Enter music.youtube.com Cookie (must contain __Secure-3PAPISID or SAPISID)",
-                     "Token"},
+                     "Ввести cookie или токен с клавиатуры",
+                     "Cookie music.youtube.com должен содержать __Secure-3PAPISID или SAPISID",
+                     "Токен"},
                     {draw::icon::kQueueMusic, pal.badgeTrophy,
-                     "Import Any YouTube Playlist by Link / ID",
-                     "Paste a public or unlisted PL... playlist link (works without signing in!)",
-                     "Link"}
+                     "Импорт плейлиста YouTube по ссылке или ID",
+                     "Укажите ссылку на открытый или доступный по ссылке плейлист PL... Вход не нужен",
+                     "Ссылка"}
                 };
             } else {
                 rows = {
                     {draw::icon::kFavorite, nxui::Color(0xFF4258FFu),
-                     "Open My Liked Songs (YouTube Music)",
-                     "Fetches your Liked Songs & syncs them into your local Liked Songs playlist",
-                     "Sync"},
+                     "Понравившиеся треки YouTube Music",
+                     "Синхронизировать отметки с локальным плейлистом «Понравившиеся»",
+                     "Синхр."},
                     {draw::icon::kQueueMusic, pal.badgeTrophy,
-                     "Sync All YouTube Playlists & Speed Dial",
-                     "Pulls all your YouTube playlists into the Playlists tab & refreshes Speed Dial",
-                     "Sync"},
+                     "Синхронизация плейлистов и быстрого доступа",
+                     "Загрузить все плейлисты YouTube и обновить быстрый доступ",
+                     "Синхр."},
                     {draw::icon::kRefresh, pal.accentMint,
-                     "Refresh Personalized Home Feed",
-                     "Reloads Home Feed using your connected account & switches to Browse",
-                     "Home"},
+                     "Обновить рекомендации",
+                     "Загрузить ленту аккаунта и перейти к обзору",
+                     "Главная"},
                     {draw::icon::kBookmark, pal.badgeTime,
-                     "Import YouTube Playlist by Link / ID",
-                     "Paste any YouTube / YouTube Music playlist URL or PL... ID",
-                     "Link"},
+                     "Импорт плейлиста YouTube по ссылке или ID",
+                     "Вставьте ссылку YouTube / YouTube Music или ID вида PL...",
+                     "Ссылка"},
                     {draw::icon::kPower, nxui::Color(0xE04858FFu),
-                     "Sign Out (Disconnect Account)",
-                     "Clears saved YouTube auth token/cookie (keeps local playlists & offline downloads)",
-                     "Logout"}
+                     "Выйти из аккаунта",
+                     "Удалить данные входа YouTube. Локальные плейлисты и скачанные треки сохранятся",
+                     "Выйти"}
                 };
             }
 
@@ -1650,8 +1664,8 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
             if (idx == 0) {
                 ren.drawRoundedRect(th, pal.accentMint, 12.f);
                 draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kAdd, th.center(), nxui::Color::white(), 26.f);
-                ren.drawText("Create New Playlist", {th.right() + 14.f, row.y + 8.f}, &m_fonts.body, pal.accentMint);
-                ren.drawText("Name a custom playlist & add songs from anywhere with R3",
+                ren.drawText("Создать плейлист", {th.right() + 14.f, row.y + 8.f}, &m_fonts.body, pal.accentMint);
+                ren.drawText("Дайте плейлисту имя и добавляйте треки кнопкой R3",
                              {th.right() + 14.f, row.y + 33.f}, &m_fonts.small, pal.textSecondary);
             } else {
                 const auto& pl = snap.playlists[idx - 1];
@@ -1670,15 +1684,16 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                                             th.center(), nxui::Color::white(), 24.f);
                 }
 
-                ren.drawText(draw::ellipsize(pl.name, m_fonts.body, row.width - 176.f),
+                ren.drawText(draw::ellipsize(playlistLabel(pl), m_fonts.body, row.width - 176.f),
                              {th.right() + 14.f, row.y + 8.f}, &m_fonts.body, pal.textPrimary);
                 const int dispCount = std::max<int>(static_cast<int>(pl.tracks.size()), pl.remoteTrackCount);
                 std::string sub = std::to_string(dispCount) +
-                                  (dispCount == 1 ? " song" : " songs") +
-                                  (pl.browseId.empty() ? "  •  Custom Playlist" : "  •  Synced from YouTube");
+                                  countForm(dispCount, " трек", " трека", " треков") +
+                                  (pl.browseId.empty() ? "  •  Мой плейлист" : "  •  Из YouTube");
                 ren.drawText(sub, {th.right() + 14.f, row.y + 33.f}, &m_fonts.small, pal.textSecondary);
 
-                const std::string tag = sel ? "A: Open  •  R3: Del" : "Open";
+                const std::string tag = sel && pl.id != "liked" && pl.browseId != "VLLM"
+                    ? "A: открыть  •  R3: удалить" : "Открыть";
                 nxui::Vec2 tsz = m_fonts.micro.measure(tag);
                 ren.drawText(tag, {row.right() - tsz.x - 14.f, row.center().y - tsz.y * 0.5f},
                              &m_fonts.micro, sel ? pal.accentMint : pal.textMuted);
@@ -1696,25 +1711,25 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
         const auto& list = *listPtr;
 
         if ((m_musicTab == 0 && snap.loadingFeed) || (m_musicTab == 3 && m_musicOpenPlaylist >= 0 && snap.syncingPlaylist && list.empty())) {
-            const std::string loadMsg = (m_musicTab == 3) ? "Loading playlist from YouTube..." : "Loading YouTube Music...";
+            const std::string loadMsg = (m_musicTab == 3) ? "Загрузка плейлиста YouTube..." : "Загрузка YouTube Music...";
             nxui::Vec2 lsz = m_fonts.heading.measure(loadMsg);
             ren.drawText(loadMsg, {rowsArea.center().x - lsz.x * 0.5f, rowsArea.center().y - 10.f},
                          &m_fonts.heading, pal.textSecondary);
         } else if (list.empty()) {
-            const char* emptyTitle = (m_musicTab == 0) ? "No Tracks Loaded"
-                                   : (m_musicTab == 1) ? "Up Next Queue is Empty"
-                                   : (m_musicTab == 2) ? "No Recent History Yet"
-                                                       : "Empty Playlist";
+            const char* emptyTitle = (m_musicTab == 0) ? "Треки не загружены"
+                                   : (m_musicTab == 1) ? "Очередь пуста"
+                                   : (m_musicTab == 2) ? "История пуста"
+                                                       : "Плейлист пуст";
             const char* emptySub   = (m_musicTab == 0)
-                ? "Search songs, artists, game OSTs, or load the Home Feed."
+                ? "Найдите трек, исполнителя, саундтрек или загрузите ленту."
                 : (m_musicTab == 1)
-                    ? "Start playing a song from Browse, Recent, or Playlists."
+                    ? "Включите трек в обзоре, истории или плейлистах."
                     : (m_musicTab == 2)
-                        ? "Songs you stream will automatically appear here."
-                        : "Save songs from Browse or Queue to build this playlist.";
-            const char* emptyHint  = (m_musicTab == 0) ? "Y: Search   •   R: Home Feed"
-                                   : (m_musicTab == 3) ? "R3 on any song to Save Here"
-                                                       : "L / D-Pad: Switch Tabs";
+                        ? "Здесь появятся прослушанные треки."
+                        : "Добавьте треки из обзора или очереди.";
+            const char* emptyHint  = (m_musicTab == 0) ? "Y: поиск   •   R: лента"
+                                   : (m_musicTab == 3) ? "R3 на треке — добавить сюда"
+                                                       : "L / D-Pad: вкладки";
             const nxui::Rect card{rowsArea.center().x - 240.f, rowsArea.center().y - 102.f, 480.f, 204.f};
             draw::drawEmptyStateCard(ren, m_fonts.body, m_theme, card, emptyTitle, emptySub, emptyHint);
         } else {
@@ -1754,13 +1769,13 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                              {th.right() + 14.f, row.y + 8.f}, &m_fonts.body,
                              isNow ? nxui::Color(0xFF5A70FFu) : pal.textPrimary);
 
-                std::string sub = tr.isPlaylist ? "YouTube Playlist / Album  •  R3: Save"
+                std::string sub = tr.isPlaylist ? "Плейлист / альбом YouTube  •  R3: сохранить"
                                 : (tr.artist.empty() ? "YouTube Music" : tr.artist);
                 ren.drawText(draw::ellipsize(sub, m_fonts.small, row.width - 178.f),
                              {th.right() + 14.f, row.y + 33.f}, &m_fonts.small, pal.textSecondary);
 
-                std::string rightTag = isNow ? "PLAYING"
-                                     : (tr.isPlaylist ? "PLAYLIST" : tr.durationStr);
+                std::string rightTag = isNow ? "ИГРАЮ"
+                                     : (tr.isPlaylist ? "ПЛЕЙЛИСТ" : tr.durationStr);
                 if (!rightTag.empty()) {
                     nxui::Vec2 rtsz = m_fonts.micro.measure(rightTag);
                     ren.drawText(rightTag, {row.right() - rtsz.x - 14.f, row.center().y - rtsz.y * 0.5f},
@@ -1772,12 +1787,12 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
     }
 
     std::string bottomHint = (m_musicTab == 4)
-        ? "A / Tap: Select   •   R: Home Feed   •   L/D-Pad: Switch Tabs   •   B: Back / Close"
+        ? "A / касание: выбор   •   R: лента   •   L/D-Pad: вкладки   •   B: назад / закрыть"
         : (m_musicTab == 3 && m_musicOpenPlaylist >= 0)
-            ? "A: Play   •   +: Queue   •   R3: Remove Song   •   R: Sync YT   •   B: Back to Playlists"
+            ? "A: пуск   •   +: в очередь   •   R3: убрать   •   R: синхр. YT   •   B: к плейлистам"
             : (m_musicTab == 3)
-                ? "A: Open / Create   •   R3: Delete Playlist   •   L/D-Pad: Tabs   •   B: Close"
-                : "A: Play   •   R3: Save to Playlist   •   +: Queue   •   Y: Search   •   R: Home   •   L/D-Pad: Tabs";
+                ? "A: открыть / создать   •   R3: удалить   •   L/D-Pad: вкладки   •   B: закрыть"
+                : "A: пуск   •   R3: в плейлист   •   +: в очередь   •   Y: поиск   •   R: лента   •   L/D-Pad: вкладки";
     ren.drawText(bottomHint, {rightCard.x + 22.f, rightCard.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 
     // ── Floating "Save to Playlist" Picker Modal ─────────────────────────────
@@ -1790,7 +1805,7 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
 
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPlaylistAdd,
                                 {card.x + 36.f, card.y + 40.f}, pal.accentMint, 28.f);
-        ren.drawText("Save to Playlist", {card.x + 60.f, card.y + 24.f}, &m_fonts.heading, pal.textPrimary);
+        ren.drawText("В плейлист", {card.x + 60.f, card.y + 24.f}, &m_fonts.heading, pal.textPrimary);
         std::string trSub = m_playlistPickerTrack.title +
                             (m_playlistPickerTrack.artist.empty() ? "" : ("  •  " + m_playlistPickerTrack.artist));
         ren.drawText(draw::ellipsize(trSub, m_fonts.small, card.width - 84.f),
@@ -1828,7 +1843,7 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
             if (opt == 0) {
                 draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kAdd,
                                         {rr.x + 26.f, rr.center().y}, pal.accentMint, 22.f);
-                ren.drawText("Create New Playlist & Save", {rr.x + 50.f, rr.center().y - 9.5f},
+                ren.drawText("Создать плейлист и сохранить", {rr.x + 50.f, rr.center().y - 9.5f},
                              &m_fonts.body, pal.accentMint);
             } else {
                 const auto& pl = snap.playlists[opt - 1];
@@ -1839,16 +1854,16 @@ void ChrysalisApp::renderMusicOverlay(nxui::Renderer& ren) {
                                         hasIt ? draw::icon::kPlaylistOk : draw::icon::kQueueMusic,
                                         {rr.x + 26.f, rr.center().y},
                                         hasIt ? pal.accentMint : pal.textSecondary, 22.f);
-                ren.drawText(draw::ellipsize(pl.name, m_fonts.body, rr.width - 170.f),
+                ren.drawText(draw::ellipsize(playlistLabel(pl), m_fonts.body, rr.width - 170.f),
                              {rr.x + 50.f, rr.center().y - 9.5f}, &m_fonts.body, pal.textPrimary);
-                std::string rightStr = hasIt ? "Saved" : (std::to_string(pl.tracks.size()) + " songs");
+                std::string rightStr = hasIt ? "Сохранено" : (std::to_string(pl.tracks.size()) + " тр.");
                 nxui::Vec2 rsz = m_fonts.small.measure(rightStr);
                 ren.drawText(rightStr, {rr.right() - rsz.x - 16.f, rr.center().y - rsz.y * 0.5f},
                              &m_fonts.small, hasIt ? pal.accentMint : pal.textSecondary);
             }
         }
 
-        ren.drawText("A / Tap: Add Song   •   B: Cancel",
+        ren.drawText("A / касание: добавить трек   •   B: отмена",
                      {card.x + 28.f, card.bottom() - 28.f}, &m_fonts.micro, pal.textMuted);
     }
 }
@@ -1889,7 +1904,7 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::B)) {
         if (sp.loginState == SpotifyLoginState::Waiting) {
             m_spotify.cancelQrLogin();
-            showToast("Cancelled Spotify QR Sign In", 1.8f);
+            showToast("Вход в Spotify по QR-коду отменён", 1.8f);
             m_audio.play(SoundId::Back);
         } else {
             m_musicOpen = false;
@@ -1907,14 +1922,14 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
     // [Y] Search Spotify tracks (when signed in)
     if (in.isDown(nxui::Button::Y)) {
         if (!sp.signedIn) {
-            showToast("Sign in to Spotify first!", 2.0f);
+            showToast("Сначала войдите в Spotify", 2.0f);
             return;
         }
-        openKeyboard("Search Spotify tracks...", [this](const std::string& q) {
+        openKeyboard("Поиск треков в Spotify...", [this](const std::string& q) {
             m_spotifyTab = 2;
             m_spotifyCursor = 0;
             m_spotify.requestSearch(q);
-            showToast("Searching Spotify: " + q, 2.0f);
+            showToast("Поиск в Spotify: " + q, 2.0f);
         });
         return;
     }
@@ -1942,7 +1957,7 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
     }
     if (in.isDown(nxui::Button::R) && sp.signedIn) {
         m_spotify.requestRefreshAll();
-        showToast("Refreshing Spotify playback & devices...", 1.8f);
+        showToast("Обновление данных плеера и устройств Spotify...", 1.8f);
         m_audio.play(SoundId::Tab);
         return;
     }
@@ -1985,17 +2000,17 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
         std::string err;
         std::string url = m_spotify.beginQrLogin(err);
         if (url.empty()) {
-            showToast(err.empty() ? "Could not start Spotify login server" : err, 2.8f);
+            showToast(err.empty() ? "Не удалось запустить сервер входа Spotify" : err, 2.8f);
         } else {
             m_spotifyTab = 4;
             m_spotifyCursor = 0;
-            showToast("Scan QR on phone to connect Spotify!", 2.4f);
+            showToast("Сканируйте QR-код для подключения Spotify", 2.4f);
         }
         m_audio.play(SoundId::Select);
     };
 
     auto promptClientId = [this, &sp]() {
-        openKeyboard("Spotify App Client ID (32 hex chars)...", [this](const std::string& rawCid) {
+        openKeyboard("Client ID Spotify (32 шестнадцатеричных знака)...", [this](const std::string& rawCid) {
             std::string cid;
             cid.reserve(rawCid.size());
             for (unsigned char ch : rawCid) {
@@ -2007,21 +2022,21 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
                 if (!std::isxdigit(ch)) { validHex = false; break; }
             }
             if (!validHex) {
-                showToast("Spotify Client ID must be 32 hexadecimal characters", 2.8f);
+                showToast("Client ID Spotify должен содержать 32 шестнадцатеричных знака", 2.8f);
                 m_audio.play(SoundId::Back);
                 return;
             }
             m_spotify.setClientId(cid);
-            showToast("Saved Spotify Client ID — start QR Sign In!", 2.4f);
+            showToast("Client ID сохранён. Войдите по QR-коду", 2.4f);
         });
         m_kbdText = sp.clientId;
     };
 
     auto promptCallbackUrl = [this]() {
-        openKeyboard("Paste http://127.0.0.1:8955/callback?code=... URL...", [this](const std::string& raw) {
+        openKeyboard("Вставьте URL http://127.0.0.1:8955/callback?code=...", [this](const std::string& raw) {
             if (raw.empty()) return;
             m_spotify.submitCallbackInput(raw);
-            showToast("Connecting Spotify...", 2.2f);
+            showToast("Подключение Spotify...", 2.2f);
         });
     };
 
@@ -2051,7 +2066,7 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
             } else {
                 if (idx == 0) {
                     m_spotify.requestRefreshAll();
-                    showToast("Refreshing Spotify...", 1.8f);
+                    showToast("Обновление Spotify...", 1.8f);
                     m_audio.play(SoundId::Select);
                 } else if (idx == 1) {
                     startQrFlow();
@@ -2060,7 +2075,7 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
                 } else if (idx == 3) {
                     m_spotify.signOut();
                     m_spotifyCoverTex = nxui::Texture{};
-                    showToast("Signed out of Spotify", 2.0f);
+                    showToast("Вы вышли из Spotify", 2.0f);
                     m_audio.play(SoundId::Back);
                 }
             }
@@ -2069,22 +2084,22 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
         if (m_spotifyTab == 0) {
             const auto& pl = sp.playlists[idx];
             m_spotify.playContextUri(pl.uri);
-            showToast("Playing playlist: " + pl.name, 2.0f);
+            showToast("Играет плейлист: " + pl.name, 2.0f);
             m_audio.play(SoundId::Select);
         } else if (m_spotifyTab == 1) {
             const auto& tr = sp.recent[idx];
             m_spotify.playTrackUri(tr.uri);
-            showToast("Playing: " + tr.title, 2.0f);
+            showToast("Играет: " + tr.title, 2.0f);
             m_audio.play(SoundId::Select);
         } else if (m_spotifyTab == 2) {
             const auto& tr = sp.searchResults[idx];
             m_spotify.playTrackUri(tr.uri);
-            showToast("Playing: " + tr.title, 2.0f);
+            showToast("Играет: " + tr.title, 2.0f);
             m_audio.play(SoundId::Select);
         } else if (m_spotifyTab == 3) {
             const auto& dev = sp.devices[idx];
             m_spotify.transferToDevice(dev.id);
-            showToast("Switching Spotify to " + dev.name, 2.2f);
+            showToast("Переключение Spotify на " + dev.name, 2.2f);
             m_audio.play(SoundId::Select);
         }
     };
@@ -2140,15 +2155,15 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
             if (m_musicTransportRects[2].contains(tx, ty)) { m_spotify.nextTrack(); m_audio.play(SoundId::Tab); return; }
             if (m_musicRepBtnRect.contains(tx, ty))       { m_spotify.cycleRepeat(); m_audio.play(SoundId::ToggleOn); return; }
             if (m_musicShuffleBtnRect.contains(tx, ty))   { m_spotify.toggleShuffle(); m_audio.play(SoundId::ToggleOn); return; }
-            if (m_musicSaveNowRect.contains(tx, ty))      { m_spotify.requestRefreshAll(); showToast("Refreshing Spotify...", 1.6f); m_audio.play(SoundId::Tab); return; }
+            if (m_musicSaveNowRect.contains(tx, ty))      { m_spotify.requestRefreshAll(); showToast("Обновление Spotify...", 1.6f); m_audio.play(SoundId::Tab); return; }
         }
         // Right search bar tap
         if (sp.signedIn && tx >= 510.f && tx <= 1244.f && ty >= 24.f && ty <= 82.f) {
-            openKeyboard("Search Spotify tracks...", [this](const std::string& q) {
+            openKeyboard("Поиск треков в Spotify...", [this](const std::string& q) {
                 m_spotifyTab = 2;
                 m_spotifyCursor = 0;
                 m_spotify.requestSearch(q);
-                showToast("Searching Spotify: " + q, 2.0f);
+                showToast("Поиск в Spotify: " + q, 2.0f);
             });
             return;
         }
@@ -2156,7 +2171,7 @@ void ChrysalisApp::handleSpotifyInput(const NavDirs& nav, float dt) {
             if (m_spotifyTabRects[t].width > 0.f && m_spotifyTabRects[t].contains(tx, ty)) {
                 if (!sp.signedIn && t != 4) {
                     m_spotifyTab = 4;
-                    showToast("Sign in to Spotify first!", 1.8f);
+                    showToast("Сначала войдите в Spotify", 1.8f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -2207,8 +2222,8 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(leftCard, spGreen.withAlpha(0.75f), 28.f, 1.5f);
 
     drawMusicServiceSwitcher(ren, leftCard);
-    std::string badge = !sp.signedIn ? "Premium Req."
-                      : (sp.now.active ? (sp.now.playing ? "Playing" : "Paused") : "Connected");
+    std::string badge = !sp.signedIn ? "Нужен Premium"
+                      : (sp.now.active ? (sp.now.playing ? "Играю" : "Пауза") : "Подключено");
     nxui::Vec2 bsz = m_fonts.micro.measure(badge);
     const nxui::Rect bPill{leftCard.right() - bsz.x - 36.f, leftCard.y + 22.f, bsz.x + 20.f, 26.f};
     const nxui::Color spAmber(0xF5B942FFu);
@@ -2235,12 +2250,12 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
 
     // Track Title, Artist & Active Connect Device pill
     float infoY = artRect.bottom() + 14.f;
-    std::string title = !sp.signedIn ? "Connect Spotify"
-                      : (sp.now.active && !sp.now.track.empty() ? sp.now.track : "Nothing Playing");
-    std::string artist = !sp.signedIn ? "Spotify Premium required for playback"
+    std::string title = !sp.signedIn ? "Подключить Spotify"
+                      : (sp.now.active && !sp.now.track.empty() ? sp.now.track : "Ничего не играет");
+    std::string artist = !sp.signedIn ? "Для прослушивания нужен Spotify Premium"
                        : (sp.now.active && !sp.now.artist.empty()
                               ? sp.now.artist
-                              : "Start Spotify on your phone, PC, or speaker");
+                              : "Запустите Spotify на телефоне, ПК или колонке");
     title  = draw::ellipsize(title, m_fonts.heading, leftCard.width - 48.f);
     artist = draw::ellipsize(artist, m_fonts.small, leftCard.width - 48.f);
     nxui::Vec2 tsz = m_fonts.heading.measure(title);
@@ -2252,7 +2267,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     // Device pill
     std::string devText = (sp.now.active && !sp.now.deviceName.empty())
                               ? ("Spotify Connect • " + sp.now.deviceName)
-                              : "Spotify Connect • Premium Req. (YT Music is Free)";
+                              : "Spotify Connect • Нужен Premium (YT Music бесплатно)";
     devText = draw::ellipsize(devText, m_fonts.micro, leftCard.width - 68.f);
     nxui::Vec2 dvsz = m_fonts.micro.measure(devText);
     const nxui::Rect devPill{leftCard.center().x - (dvsz.x + 30.f) * 0.5f, infoY + 52.f, dvsz.x + 30.f, 24.f};
@@ -2286,9 +2301,9 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     const float ctrlY = progBg.bottom() + 30.f;
     const float btnW = (leftCard.width - 76.f) / 3.f;
     const char* labels[3] = {
-        "ZL  Prev",
-        (sp.now.active && sp.now.playing) ? "X  Pause" : "X  Play",
-        "ZR  Next",
+        "ZL  Назад",
+        (sp.now.active && sp.now.playing) ? "X  Пауза" : "X  Пуск",
+        "ZR  Далее",
     };
     for (int i = 0; i < 3; ++i) {
         const nxui::Rect br{leftCard.x + 28.f + i * (btnW + 10.f), ctrlY, btnW, 44.f};
@@ -2313,7 +2328,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
                             sp.now.repeat == 2 ? draw::icon::kRepeatOne : draw::icon::kRepeat,
                             {m_musicRepBtnRect.x + 17.f, m_musicRepBtnRect.center().y},
                             repOn ? spGreen : pal.textSecondary, 16.f);
-    const char* repTxt = (sp.now.repeat == 2) ? "Rep: 1" : (sp.now.repeat == 1 ? "Rep: All" : "Rep: Off");
+    const char* repTxt = (sp.now.repeat == 2) ? "Повт.: 1" : (sp.now.repeat == 1 ? "Повт.: все" : "Без повт.");
     ren.drawText(repTxt, {m_musicRepBtnRect.x + 31.f, m_musicRepBtnRect.center().y - 7.5f},
                  &m_fonts.small, repOn ? spGreen : pal.textSecondary);
 
@@ -2323,7 +2338,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kShuffle,
                             {m_musicShuffleBtnRect.x + 18.f, m_musicShuffleBtnRect.center().y},
                             shufOn ? spGreen : pal.textSecondary, 16.f);
-    ren.drawText(shufOn ? "Shuf: On" : "Shuffle",
+    ren.drawText(shufOn ? "Случайно" : "Перемешать",
                  {m_musicShuffleBtnRect.x + 33.f, m_musicShuffleBtnRect.center().y - 7.5f},
                  &m_fonts.small, shufOn ? spGreen : pal.textSecondary);
 
@@ -2331,7 +2346,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(m_musicSaveNowRect, pal.cardDivider, 19.f, 1.0f);
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRefresh,
                             {m_musicSaveNowRect.x + 18.f, m_musicSaveNowRect.center().y}, spGreen, 16.f);
-    ren.drawText("R Sync", {m_musicSaveNowRect.x + 33.f, m_musicSaveNowRect.center().y - 7.5f},
+    ren.drawText("R Синхр.", {m_musicSaveNowRect.x + 33.f, m_musicSaveNowRect.center().y - 7.5f},
                  &m_fonts.small, pal.textPrimary);
 
     // Device Volume Slider (R-Stick / touch -> active Spotify Connect device volume)
@@ -2340,7 +2355,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRect(volCard, pal.cardSubtle.withAlpha(0.72f), 18.f);
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kVolume,
                             {volCard.x + 18.f, volCard.center().y}, spGreen, 17.f);
-    ren.drawText("Device", {volCard.x + 32.f, volCard.center().y - 7.5f}, &m_fonts.micro, pal.textSecondary);
+    ren.drawText("Устройство", {volCard.x + 32.f, volCard.center().y - 7.5f}, &m_fonts.micro, pal.textSecondary);
     m_musicVolBarRect = {volCard.x + 80.f, volCard.y + 4.f, volCard.width - 88.f, volCard.height - 8.f};
     const int dispVol = (m_spotifyVolPending >= 0) ? m_spotifyVolPending
                                                    : (sp.now.volume >= 0 ? sp.now.volume : 50);
@@ -2350,7 +2365,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     // Footer status / error
     std::string foot = !sp.errorText.empty() ? sp.errorText
                      : (!sp.statusText.empty() ? sp.statusText
-                     : "L: Switch to YT Music  •  R-Stick: Device Vol  •  B: Hide");
+                     : "L: YT Music  •  R-стик: громкость устройства  •  B: скрыть");
     foot = draw::ellipsize(foot, m_fonts.micro, leftCard.width - 40.f);
     nxui::Vec2 fsz = m_fonts.micro.measure(foot);
     ren.drawText(foot, {leftCard.center().x - fsz.x * 0.5f, leftCard.bottom() - 22.f},
@@ -2368,8 +2383,8 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(searchPill, pal.cardDivider, 24.f, 1.2f);
     draw::drawButtonChip(ren, searchPill.x + 14.f, searchPill.center().y, "Y", pal, m_fonts);
     std::string spSearchLbl = sp.searchQuery.empty()
-                                  ? "Search Spotify tracks to play on your active device..."
-                                  : ("Spotify Search: " + sp.searchQuery);
+                                  ? "Поиск треков Spotify для активного устройства..."
+                                  : ("Поиск Spotify: " + sp.searchQuery);
     ren.drawText(draw::ellipsize(spSearchLbl, m_fonts.body, searchPill.width - 76.f),
                  {searchPill.x + 52.f, searchPill.center().y - 9.5f}, &m_fonts.body, pal.textSecondary);
 
@@ -2378,11 +2393,11 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     const float tabX0 = rightCard.x + 18.f;
     const float tabW = (rightCard.width - 36.f - 4.f * 8.f) / 5.f;
     const std::string tabNames[5] = {
-        "Playlists (" + std::to_string(sp.playlists.size()) + ")",
-        "Recent (" + std::to_string(sp.recent.size()) + ")",
-        "Search (" + std::to_string(sp.searchResults.size()) + ")",
-        "Devices (" + std::to_string(sp.devices.size()) + ")",
-        sp.signedIn ? "Connected" : "Sign In",
+        "Плейлисты (" + std::to_string(sp.playlists.size()) + ")",
+        "Недавние (" + std::to_string(sp.recent.size()) + ")",
+        "Поиск (" + std::to_string(sp.searchResults.size()) + ")",
+        "Устройства (" + std::to_string(sp.devices.size()) + ")",
+        sp.signedIn ? "Подключено" : "Войти",
     };
     for (int t = 0; t < 5; ++t) {
         m_spotifyTabRects[t] = {tabX0 + t * (tabW + 8.f), tabY, tabW, 38.f};
@@ -2447,12 +2462,12 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
 
         const float rx = qrBox.right() + 24.f;
         const float rw = listBox.right() - rx - 20.f;
-        ren.drawText("Scan QR on Phone (Same Wi-Fi)", {rx, listBox.y + 32.f}, &m_fonts.heading, spGreen);
+        ren.drawText("Сканируйте код в той же сети Wi-Fi", {rx, listBox.y + 32.f}, &m_fonts.heading, spGreen);
         ren.drawText(draw::ellipsize(sp.loginUrl, m_fonts.body, rw), {rx, listBox.y + 66.f}, &m_fonts.body, pal.textPrimary);
-        ren.drawText("1. Open developer.spotify.com/dashboard -> Create App", {rx, listBox.y + 106.f}, &m_fonts.small, pal.textSecondary);
-        ren.drawText("2. Redirect URI: http://127.0.0.1:8955/callback", {rx, listBox.y + 130.f}, &m_fonts.small, pal.accentMint);
-        ren.drawText("3. Paste Client ID on phone -> Authorize -> Paste URL", {rx, listBox.y + 154.f}, &m_fonts.small, pal.textSecondary);
-        ren.drawText("Note: Spotify Premium required for playback (Free = view-only).", {rx, listBox.y + 180.f}, &m_fonts.small, spAmber);
+        ren.drawText("1. Откройте developer.spotify.com/dashboard → Create App", {rx, listBox.y + 106.f}, &m_fonts.small, pal.textSecondary);
+        ren.drawText("2. Укажите Redirect URI: http://127.0.0.1:8955/callback", {rx, listBox.y + 130.f}, &m_fonts.small, pal.accentMint);
+        ren.drawText("3. На телефоне: Client ID → разрешить → вставить URL", {rx, listBox.y + 154.f}, &m_fonts.small, pal.textSecondary);
+        ren.drawText("Для управления нужен Spotify Premium. Free — только просмотр.", {rx, listBox.y + 180.f}, &m_fonts.small, spAmber);
         if (!sp.loginStatus.empty()) {
             ren.drawText(draw::ellipsize(sp.loginStatus, m_fonts.small, rw),
                          {rx, listBox.y + 206.f}, &m_fonts.small, spGreen);
@@ -2462,7 +2477,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
                          {rx, listBox.y + 230.f}, &m_fonts.small, nxui::Color(0xF25C68FFu));
         }
 
-        const char* actLbls[2] = {"Paste Callback URL on Switch", "Cancel QR Sign In"};
+        const char* actLbls[2] = {"Вставить URL ответа на Switch", "Отменить вход по QR-коду"};
         for (int i = 0; i < 2; ++i) {
             const nxui::Rect br{listBox.x + 24.f + i * 336.f, listBox.bottom() - 70.f, 320.f, 46.f};
             m_spotifyActionRects[i] = br;
@@ -2476,33 +2491,33 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     } else if (showAccountMenu) {
         const float px = listBox.x + 22.f;
         const float pw = listBox.width - 44.f;
-        ren.drawText(sp.signedIn ? "Spotify Connect — Signed In" : "Connect Spotify (Requires Spotify Premium)",
+        ren.drawText(sp.signedIn ? "Spotify Connect — вход выполнен" : "Подключить Spotify (нужен Premium)",
                      {px, listBox.y + 20.f}, &m_fonts.heading, sp.signedIn ? spGreen : pal.textPrimary);
         std::string sub = sp.signedIn
-            ? ("Spotify Connect Remote (Premium required for playback) • Client ID: " +
+            ? ("Управление Spotify Connect (нужен Premium) • Client ID: " +
                (sp.clientId.size() >= 8 ? (sp.clientId.substr(0, 8) + "...") : sp.clientId))
-            : "Not free: Spotify blocks playback control on Free accounts (view-only).";
+            : "Spotify Free разрешает только просмотр, управление недоступно.";
         ren.drawText(draw::ellipsize(sub, m_fonts.small, pw), {px, listBox.y + 52.f}, &m_fonts.small,
                      sp.signedIn ? pal.textSecondary : spAmber);
         if (!sp.loginError.empty()) {
             ren.drawText(draw::ellipsize(sp.loginError, m_fonts.small, pw),
                          {px, listBox.y + 76.f}, &m_fonts.small, nxui::Color(0xF25C68FFu));
         } else if (!sp.signedIn) {
-            ren.drawText(draw::ellipsize("Want free music on Switch? Press L to switch to YouTube Music!", m_fonts.small, pw),
+            ren.drawText(draw::ellipsize("Нажмите L для бесплатного прослушивания в YouTube Music", m_fonts.small, pw),
                          {px, listBox.y + 76.f}, &m_fonts.small, pal.textSecondary);
         }
 
         struct ActRow { const char* title; const char* desc; uint32_t glyph; };
         std::vector<ActRow> rows;
         if (!sp.signedIn) {
-            rows.push_back({"Sign In with Phone QR Code", "Starts local Switch page (port 8955) for 1-minute Spotify PKCE setup", draw::icon::kCast});
-            rows.push_back({"Enter Spotify Client ID on Switch", sp.clientId.empty() ? "Not set yet (32-char ID from developer.spotify.com/dashboard)" : "Client ID saved — tap to change", draw::icon::kKey});
-            rows.push_back({"Switch to YouTube Music", "Free native on-console streaming & offline downloads (no DRM)", draw::icon::kMusic});
+            rows.push_back({"Войти по QR-коду с телефона", "Открыть локальную страницу Switch (порт 8955) для настройки Spotify PKCE", draw::icon::kCast});
+            rows.push_back({"Ввести Client ID Spotify на Switch", sp.clientId.empty() ? "Не задан (32 знака с developer.spotify.com/dashboard)" : "Client ID сохранён. Нажмите для изменения", draw::icon::kKey});
+            rows.push_back({"Перейти в YouTube Music", "Бесплатное прослушивание и скачивание на консоль без DRM", draw::icon::kMusic});
         } else {
-            rows.push_back({"Refresh Playback, Playlists & Devices", "Sync latest Spotify Connect state now", draw::icon::kRefresh});
-            rows.push_back({"Re-Authorize via Phone QR Code", "Re-run Spotify PKCE sign-in if permissions changed", draw::icon::kCast});
-            rows.push_back({"Change Spotify Client ID", "Update your Spotify Developer App Client ID", draw::icon::kKey});
-            rows.push_back({"Sign Out of Spotify", "Clears saved tokens from sdmc:/switch/ChrysalisNX/spotify.json", draw::icon::kClose});
+            rows.push_back({"Обновить плеер, плейлисты и устройства", "Синхронизировать данные Spotify Connect", draw::icon::kRefresh});
+            rows.push_back({"Снова войти по QR-коду", "Повторите вход Spotify PKCE после изменения разрешений", draw::icon::kCast});
+            rows.push_back({"Изменить Client ID Spotify", "Обновить Client ID приложения Spotify Developer", draw::icon::kKey});
+            rows.push_back({"Выйти из Spotify", "Удалить токены из sdmc:/switch/ChrysalisNX/spotify.json", draw::icon::kClose});
         }
 
         const float rowY0 = listBox.y + 108.f;
@@ -2527,16 +2542,16 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
         else if (m_spotifyTab == 3) total = static_cast<int>(sp.devices.size());
 
         if (total == 0) {
-            const char* titleTxt = (m_spotifyTab == 0) ? (sp.libraryLoading ? "Loading Playlists..." : "No Playlists Yet")
-                                 : (m_spotifyTab == 1) ? (sp.libraryLoading ? "Loading Recently Played..." : "No Recently Played Tracks")
-                                 : (m_spotifyTab == 2) ? (sp.searchLoading ? "Searching Spotify..." : "Search Spotify")
-                                                       : "No Spotify Devices Found";
-            const char* bodyTxt  = (m_spotifyTab == 2) ? "Press Y or tap the Search bar above to find songs."
-                                 : (m_spotifyTab == 3) ? "Open Spotify on your phone, PC, or speaker, then press R to refresh."
-                                                       : "Press R to sync from your Spotify account.";
+            const char* titleTxt = (m_spotifyTab == 0) ? (sp.libraryLoading ? "Загрузка плейлистов..." : "Плейлистов пока нет")
+                                 : (m_spotifyTab == 1) ? (sp.libraryLoading ? "Загрузка истории..." : "История пуста")
+                                 : (m_spotifyTab == 2) ? (sp.searchLoading ? "Поиск в Spotify..." : "Поиск в Spotify")
+                                                       : "Устройства Spotify не найдены";
+            const char* bodyTxt  = (m_spotifyTab == 2) ? "Нажмите Y или коснитесь строки поиска вверху."
+                                 : (m_spotifyTab == 3) ? "Откройте Spotify на телефоне, ПК или колонке и нажмите R."
+                                                       : "Нажмите R для синхронизации со Spotify.";
             draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                      {listBox.x + 54.f, listBox.y + 96.f, listBox.width - 108.f, 220.f},
-                                     titleTxt, bodyTxt, "R  Refresh");
+                                     titleTxt, bodyTxt, "R  Обновить");
         } else {
             constexpr int kMaxVis = 7;
             constexpr float rowH = 68.f;
@@ -2557,8 +2572,8 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
                 if (m_spotifyTab == 0) {
                     const auto& pl = sp.playlists[idx];
                     mainLbl = pl.name;
-                    subLbl  = pl.owner.empty() ? "Spotify Playlist" : ("By " + pl.owner);
-                    rightLbl = std::to_string(pl.trackCount) + " tracks";
+                    subLbl  = pl.owner.empty() ? "Плейлист Spotify" : ("Автор: " + pl.owner);
+                    rightLbl = std::to_string(pl.trackCount) + " тр.";
                     glyph = draw::icon::kQueueMusic;
                 } else if (m_spotifyTab == 1 || m_spotifyTab == 2) {
                     const auto& tr = (m_spotifyTab == 1) ? sp.recent[idx] : sp.searchResults[idx];
@@ -2568,8 +2583,8 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
                 } else {
                     const auto& dev = sp.devices[idx];
                     mainLbl = dev.name;
-                    subLbl  = dev.type.empty() ? "Spotify Connect Device" : dev.type;
-                    rightLbl = dev.active ? "Active" : (dev.volume >= 0 ? (std::to_string(dev.volume) + "%") : "Select");
+                    subLbl  = dev.type.empty() ? "Устройство Spotify Connect" : dev.type;
+                    rightLbl = dev.active ? "Активно" : (dev.volume >= 0 ? (std::to_string(dev.volume) + "%") : "Выбрать");
                     glyph = draw::icon::kCast;
                     activeMark = dev.active;
                 }
@@ -2589,7 +2604,7 @@ void ChrysalisApp::renderSpotifyOverlay(nxui::Renderer& ren) {
     }
 
     // Bottom hint strip
-    ren.drawText("A / Tap: Play or Switch Device   •   D-Left/Right: Tabs   •   L: YT Music   •   Y: Search",
+    ren.drawText("A / касание: пуск или смена устройства   •   ←/→: вкладки   •   L: YT Music   •   Y: поиск",
                  {rightCard.x + 24.f, rightCard.bottom() - 26.f}, &m_fonts.micro, pal.textMuted);
 }
 

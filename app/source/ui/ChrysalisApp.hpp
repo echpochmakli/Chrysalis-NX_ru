@@ -87,14 +87,14 @@ enum class PickForMeFilter : int {
 };
 
 struct SystemSettingsCache {
-    std::string firmware = "Unknown";
+    std::string firmware = "Неизвестно";
     std::string modelName = "Nintendo Switch";
     std::string nickname = "Nintendo Switch";
     std::string serialPrefix = "";
     bool docked = false;
 
     // Controllers & Sensors
-    std::string controllerSummary = "Handheld";
+    std::string controllerSummary = "Портативный режим";
     int joyLeftBatt = -1;
     int joyRightBatt = -1;
     int singleBatt = -1;
@@ -109,7 +109,7 @@ struct SystemSettingsCache {
     // Internet & Bluetooth
     bool wifiEnabled = true;
     bool btEnabled = true;
-    std::string ipAddress = "Not Connected";
+    std::string ipAddress = "Нет связи";
 
     // Display & Audio
     bool autoBrightness = false;
@@ -857,6 +857,7 @@ private:
     int                     m_kbdCol = 0;
     bool                    m_kbdShift = false;
     bool                    m_kbdSymbols = false;
+    bool                    m_kbdRussian = false;
     bool                    m_kbdAllowEmpty = false;
     std::string             m_kbdCachedInput;
     std::string             m_kbdCachedTail;

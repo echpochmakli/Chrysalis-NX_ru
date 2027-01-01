@@ -1,3 +1,4 @@
+#include "core/RussianText.hpp"
 #include "ui/ChrysalisApp.hpp"
 #include <nxui/Application.hpp>
 #include <nxui/core/Input.hpp>
@@ -110,10 +111,10 @@ ArtAssetType tabToAssetType(int tab) {
 
 const char* assetTypeName(ArtAssetType t) {
     switch (t) {
-        case ArtAssetType::Logo:  return "Logo";
-        case ArtAssetType::Icon:  return "Tile Cover";
-        case ArtAssetType::Cover: return "Box Art";
-        default:                  return "Hero";
+        case ArtAssetType::Logo:  return "Логотип";
+        case ArtAssetType::Icon:  return "Плитка";
+        case ArtAssetType::Cover: return "Обложка";
+        default:                  return "Фон";
     }
 }
 
@@ -201,9 +202,9 @@ std::string formatKbSize(uint64_t kb) {
     char buf[32]{};
     if (kb == 0) return "";
     if (kb >= 1024ULL) {
-        std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(kb) / 1024.0);
+        std::snprintf(buf, sizeof(buf), "%.1f МБ", static_cast<double>(kb) / 1024.0);
     } else {
-        std::snprintf(buf, sizeof(buf), "%llu KB", static_cast<unsigned long long>(kb));
+        std::snprintf(buf, sizeof(buf), "%llu КБ", static_cast<unsigned long long>(kb));
     }
     return buf;
 }
@@ -367,11 +368,11 @@ void ChrysalisApp::renderLockScreen(nxui::Renderer& ren) {
 
     if (m_daemon.hasSuspendedApp()) {
         const float pulse = 0.78f + 0.22f * std::sin(m_time * 4.2f);
-        const nxui::Vec2 rsz = m_fonts.micro.measure("Resume");
+        const nxui::Vec2 rsz = m_fonts.micro.measure("Продолжить");
         const float rightGroupW = 26.f + 4.f + rsz.x + 14.f;
         const float maxPillW = clkCard.width - 40.f;
         const float maxTitleW = std::max(80.f, maxPillW - 28.f - rightGroupW - 14.f);
-        const std::string sus = draw::ellipsize("Playing: " + suspendedDisplayName(), m_fonts.small, maxTitleW);
+        const std::string sus = draw::ellipsize("Играет: " + suspendedDisplayName(), m_fonts.small, maxTitleW);
         const nxui::Vec2 ssz = m_fonts.small.measure(sus);
         const float rw = std::min(maxPillW, 28.f + ssz.x + 14.f + rightGroupW);
         const nxui::Rect sp{clkCard.center().x - rw * 0.5f, clkCard.bottom() - 50.f, rw, 34.f};
@@ -382,11 +383,11 @@ void ChrysalisApp::renderLockScreen(nxui::Renderer& ren) {
                      &m_fonts.small, nxui::Color::white());
         const float rx = sp.right() - rightGroupW;
         const float chipW = draw::drawButtonChip(ren, rx, sp.center().y, "X", pal, m_fonts);
-        ren.drawText("Resume", {rx + chipW + 4.f, sp.center().y - rsz.y * 0.5f - 0.5f},
+        ren.drawText("Продолжить", {rx + chipW + 4.f, sp.center().y - rsz.y * 0.5f - 0.5f},
                      &m_fonts.micro, pal.accentMint);
     } else {
         // Real circular user profile avatar chip beneath the clock
-        const std::string sub = draw::ellipsize(m_sys.profileName() + "  •  Chrysalis-NX",
+        const std::string sub = draw::ellipsize(m_sys.displayProfileName() + "  •  Chrysalis-NX",
                                                 m_fonts.small, clkCard.width - 104.f);
         const nxui::Vec2 bsz = m_fonts.small.measure(sub);
         const float pw = std::min(clkCard.width - 48.f, bsz.x + 56.f);
@@ -412,7 +413,7 @@ void ChrysalisApp::renderLockScreen(nxui::Renderer& ren) {
     ren.drawRoundedRect(unPill, nxui::Color(hasCustomWall ? 0x101520B8u : 0x141924CCu), 26.f);
     ren.drawRoundedRectOutline(unPill, nxui::Color(1.f, 1.f, 1.f, 0.24f), 26.f, 1.2f);
 
-    const std::string prompt = "Press the same button 3 times (or tap 3x) to unlock";
+    const std::string prompt = "Для разблокировки трижды нажмите одну кнопку или коснитесь экрана";
     nxui::Vec2 psz = m_fonts.small.measure(prompt);
     ren.drawText(prompt, {unPill.center().x - psz.x * 0.5f, unPill.y + 18.f},
                  &m_fonts.small, nxui::Color(0xE8EEF8FFu));
@@ -480,39 +481,39 @@ void ChrysalisApp::handlePowerMenuInput(const NavDirs& nav) {
         requestSystemSleep();
     } else if (pick == 1) {
         if (hasActiveCriticalSdWrite()) {
-            showToast("Wait for active transfer/update to finish first!", 2.5f);
+            showToast("Дождитесь окончания передачи или обновления", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
-        openConfirmModal("Restart Nintendo Switch?",
-                         "Safely flushes microSD writes and reboots Horizon OS (AutoRCM-safe).",
-                         "Restart Now", true, [this]() {
+        openConfirmModal("Перезагрузить Nintendo Switch?",
+                         "Запись на microSD завершится, затем Horizon OS перезапустится. Совместимо с AutoRCM.",
+                         "Перезагрузить", true, [this]() {
                              if (!prepareSafePowerAction()) return;
                              if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
                              else spsmShutdown(true);
                          });
     } else if (pick == 2) {
         if (hasActiveCriticalSdWrite()) {
-            showToast("Wait for active transfer/update to finish first!", 2.5f);
+            showToast("Дождитесь окончания передачи или обновления", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
-        openConfirmModal("Reboot to Hekate?",
-                         "Boots directly into Hekate's menu (Erista payload / Mariko & OLED RTC).",
-                         "Reboot to Hekate", false, [this]() {
+        openConfirmModal("Перезагрузить в Hekate?",
+                         "Откроется меню Hekate (Erista — payload, Mariko и OLED — RTC).",
+                         "Запустить Hekate", false, [this]() {
                              if (!prepareSafePowerAction()) return;
                              if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootToHekate();
                              else rebootToHekateStandalone();
                          });
     } else if (pick == 3) {
         if (hasActiveCriticalSdWrite()) {
-            showToast("Wait for active transfer/update to finish first!", 2.5f);
+            showToast("Дождитесь окончания передачи или обновления", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
-        openConfirmModal("Power Off Nintendo Switch?",
-                         "Safely flushes microSD writes and shuts down your console completely.",
-                         "Power Off", true, [this]() {
+        openConfirmModal("Выключить Nintendo Switch?",
+                         "После завершения записи на microSD консоль полностью выключится.",
+                         "Выключить", true, [this]() {
                              if (!prepareSafePowerAction()) return;
                              if (DaemonBridge::isQLaunchBuild()) m_daemon.shutdownConsole();
                              else spsmShutdown(false);
@@ -531,14 +532,14 @@ void ChrysalisApp::renderPowerMenuModal(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPower,
                             {card.x + 42.f, card.y + 42.f}, pal.accentMint, 28.f);
-    ren.drawText("Power Options", {card.x + 66.f, card.y + 26.f}, &m_fonts.title, pal.textPrimary);
+    ren.drawText("Питание", {card.x + 66.f, card.y + 26.f}, &m_fonts.title, pal.textPrimary);
 
     struct PowSpec { const char* title; const char* sub; uint32_t glyph; nxui::Color col; };
     const PowSpec items[4] = {
-        {"Sleep",       "Standby Mode",    draw::icon::kBedtime, pal.badgeTime},
-        {"Restart",     "AutoRCM-Safe",    draw::icon::kRefresh, pal.accentMint},
-        {"Hekate",      "Bootloader Menu", draw::icon::kRestart, pal.badgeTrophy},
-        {"Power Off",   "Full Shutdown",   draw::icon::kPower,   nxui::Color(0xF25C68FFu)},
+        {"Сон",       "Спящий режим",    draw::icon::kBedtime, pal.badgeTime},
+        {"Перезагрузить",     "Совместимо с AutoRCM",    draw::icon::kRefresh, pal.accentMint},
+        {"Hekate",      "Меню загрузчика", draw::icon::kRestart, pal.badgeTrophy},
+        {"Выключить",   "Полное выключение",   draw::icon::kPower,   nxui::Color(0xF25C68FFu)},
     };
 
     const float pad = 28.f, gap = 18.f;
@@ -566,7 +567,7 @@ void ChrysalisApp::renderPowerMenuModal(nxui::Renderer& ren) {
                      &m_fonts.micro, pal.textMuted);
     }
 
-    ren.drawText("Left / Right: Choose   •   A / Tap: Confirm   •   B: Cancel",
+    ren.drawText("← / →: выбор   •   A / касание: подтвердить   •   B: отмена",
                  {card.x + 30.f, card.bottom() - 32.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -593,7 +594,7 @@ void ChrysalisApp::openAccountPickerForLaunch(const LibraryEntry& entry) {
 
 void ChrysalisApp::openAccountPickerForSwitch() {
     if (m_sys.accounts().empty()) {
-        showToast("No Nintendo Switch user profiles found", 2.2f);
+        showToast("Нет профилей Nintendo Switch", 2.2f);
         m_audio.play(SoundId::Back);
         return;
     }
@@ -627,7 +628,7 @@ void ChrysalisApp::handleAccountPickerInput(const NavDirs& nav) {
             m_accPickerOpen = false;
             m_audio.play(SoundId::Select);
             triggerHapticTick();
-            showToast("Profile mode: Ask on every game launch", 2.4f);
+            showToast("Выбор профиля при каждом запуске", 2.4f);
             return;
         }
         if (in.isDown(nxui::Button::Y)) {
@@ -640,7 +641,7 @@ void ChrysalisApp::handleAccountPickerInput(const NavDirs& nav) {
                     app().requestExit();
                 }
             } else {
-                showToast("User Page requires QLaunch mode", 2.2f);
+                showToast("Страница пользователя доступна в QLaunch", 2.2f);
             }
             return;
         }
@@ -673,7 +674,7 @@ void ChrysalisApp::handleAccountPickerInput(const NavDirs& nav) {
             m_cfg.save();
             m_accPickerOpen = false;
             m_audio.play(SoundId::Select);
-            showToast("Active Switch Profile: " + accs[m_accPickerCursor].nickname, 2.4f);
+            showToast("Текущий профиль Switch: " + accs[m_accPickerCursor].nickname, 2.4f);
         }
     }
 }
@@ -692,15 +693,15 @@ void ChrysalisApp::renderAccountPickerModal(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(card, pal.accentMint, 28.f, 1.8f);
 
     std::string hdr = m_accPickerEntry
-        ? ("Select a User  •  " + LibraryManager::displayTitle(*m_accPickerEntry, m_cfg))
-        : "Switch Active Nintendo Switch Profile";
+        ? ("Выберите пользователя  •  " + LibraryManager::displayTitle(*m_accPickerEntry, m_cfg))
+        : "Сменить профиль Nintendo Switch";
     ren.drawText(draw::ellipsize(hdr, m_fonts.heading, card.width - 56.f),
                  {card.x + 28.f, card.y + 24.f}, &m_fonts.heading, pal.textPrimary);
 
     if (!m_accPickerEntry) {
         std::string modeNote = m_cfg.defaultUserUidHex.empty()
-            ? "Launch Mode: Ask Every Time"
-            : ("Default Launch Profile: " + m_sys.profileName());
+            ? "Спрашивать при каждом запуске"
+            : ("Основной профиль: " + m_sys.displayProfileName());
         ren.drawText(modeNote, {card.x + 28.f, card.y + 54.f}, &m_fonts.micro, pal.textSecondary);
     }
 
@@ -735,8 +736,8 @@ void ChrysalisApp::renderAccountPickerModal(nxui::Renderer& ren) {
         if (isActive) {
             const nxui::Rect bdg{r.center().x - 32.f, avR.bottom() - 10.f, 64.f, 18.f};
             ren.drawRoundedRect(bdg, pal.accentMint, 9.f);
-            nxui::Vec2 bsz = m_fonts.micro.measure("ACTIVE");
-            ren.drawText("ACTIVE", {bdg.center().x - bsz.x * 0.5f, bdg.center().y - bsz.y * 0.5f},
+            nxui::Vec2 bsz = m_fonts.micro.measure("АКТИВЕН");
+            ren.drawText("АКТИВЕН", {bdg.center().x - bsz.x * 0.5f, bdg.center().y - bsz.y * 0.5f},
                          &m_fonts.micro, nxui::Color::white());
         }
 
@@ -749,10 +750,10 @@ void ChrysalisApp::renderAccountPickerModal(nxui::Renderer& ren) {
     }
 
     const std::string hint = m_accPickerEntry
-        ? "A / Tap: Launch Software   •   B: Cancel"
+        ? "A / касание: запустить   •   B: отмена"
         : (DaemonBridge::isQLaunchBuild()
-            ? "A / Tap: Set Active Profile   •   X: Ask Every Launch   •   Y: User Page   •   B: Close"
-            : "A / Tap: Set Active Profile   •   X: Ask Every Launch   •   B: Close");
+            ? "A / касание: выбрать   •   X: всегда спрашивать   •   Y: профиль   •   B: закрыть"
+            : "A / касание: выбрать   •   X: всегда спрашивать   •   B: закрыть");
     ren.drawText(draw::ellipsize(hint, m_fonts.micro, card.width - 52.f),
                  {card.x + 28.f, card.bottom() - 30.f}, &m_fonts.micro, pal.textMuted);
 }
@@ -844,7 +845,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
     auto openWrongGameSearchOsk = [&]() {
         std::string seed = !m_artGameSearchQuery.empty() ? m_artGameSearchQuery
                          : (!m_artEntry.englishTitle.empty() ? m_artEntry.englishTitle : m_artTitle);
-        openKeyboard("Search SteamGridDB Game Name", [this](const std::string& q) {
+        openKeyboard("Название игры в SteamGridDB", [this](const std::string& q) {
             if (q.empty()) return;
             m_artGameSearchQuery = q;
             m_artGameSearchOpen = true;
@@ -871,9 +872,9 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         m_artCachedCandVer = ~0ULL;
         if (cands.empty()) {
             m_sgdb.fetchCandidates(m_artEntry, tabToAssetType(m_artPickerTab), m_artCachedOverrideId);
-            showToast("Retrying artwork search...", 1.8f);
+            showToast("Повторный поиск изображений...", 1.8f);
         } else {
-            showToast("Reloading artwork previews...", 1.8f);
+            showToast("Обновление миниатюр...", 1.8f);
         }
         m_audio.play(SoundId::Select);
         triggerHapticTick(0.06f, 12);
@@ -896,7 +897,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         }
         m_audio.play(SoundId::ToggleOff);
         triggerHapticTick(0.06f, 12);
-        showToast("Cleared manual game match — using automatic lookup", 2.4f);
+        showToast("Ручной выбор сброшен. Включён автопоиск", 2.4f);
     };
 
     // ── Sub-modal: "Wrong Game? Search SteamGridDB" results sheet ────────────
@@ -960,7 +961,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             }
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.08f, 14);
-            showToast("Matched game to \"" + chosen.name + "\" — refreshing artwork!", 2.6f);
+            showToast("Выбрана игра \"" + chosen.name + "\" — обновление изображений!", 2.6f);
         }
         return;
     }
@@ -998,7 +999,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             m_artHasCustomTileIcon = false;
             m_audio.play(SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
-            showToast("Restored original game icon!", 2.2f);
+            showToast("Исходный значок восстановлен", 2.2f);
             return;
         }
         if (m_artPickerTab == 1 || m_artPickerTab == 2 || m_artPickerTab == 3) {
@@ -1039,7 +1040,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
             m_artHasCustomTileIcon = false;
             m_audio.play(SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
-            showToast("Restored original game icon!", 2.2f);
+            showToast("Исходный значок восстановлен", 2.2f);
             return;
         }
         if ((m_artPickerTab == 1 || m_artPickerTab == 2 || m_artPickerTab == 3) &&
@@ -1126,10 +1127,10 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
                 m_artPickerOpen = false;
                 m_audio.play(SoundId::Select);
                 triggerHapticTick(0.08f, 14);
-                showToast(std::string("Applied local ") + assetTypeName(tabToAssetType(s_artLocalTargetSlot)) +
-                              " from microSD!", 2.4f);
+                showToast(std::string("Установлено: ") + assetTypeName(tabToAssetType(s_artLocalTargetSlot)) +
+                              " с microSD", 2.4f);
             } else {
-                showToast("Failed to copy local image to custom_art/", 2.6f);
+                showToast("Не удалось скопировать файл в custom_art/", 2.6f);
                 m_audio.play(SoundId::Back);
             }
         }
@@ -1174,7 +1175,7 @@ void ChrysalisApp::handleArtPickerInput(const NavDirs& nav) {
         m_artPickerOpen = false;
         triggerHapticTick(0.08f, 14);
         m_audio.play(SoundId::Select);
-        showToast(std::string("Downloading & applying new ") + assetTypeName(type) + "...", 2.4f);
+        showToast(std::string("Загрузка и применение: ") + assetTypeName(type) + "...", 2.4f);
     }
 }
 
@@ -1190,7 +1191,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
     // Header: Artwork Studio Title + "Wrong Game? Search SGDB" Button
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPalette,
                             {card.x + 36.f, card.y + 34.f}, pal.accentMint, 24.f);
-    std::string hdr = "Artwork Studio  •  " + m_artTitle;
+    std::string hdr = "Оформление  •  " + m_artTitle;
     ren.drawText(draw::ellipsize(hdr, m_fonts.heading, card.width - 370.f),
                  {card.x + 58.f, card.y + 20.f}, &m_fonts.heading, pal.textPrimary);
 
@@ -1201,12 +1202,12 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSearch,
                             {m_artWrongGameBtnRect.x + 20.f, m_artWrongGameBtnRect.center().y},
                             pal.accentMint, 18.f);
-    ren.drawText("Y  Wrong Game? Search",
+    ren.drawText("Y  Другая игра? Поиск",
                  {m_artWrongGameBtnRect.x + 36.f, m_artWrongGameBtnRect.center().y - 8.f},
                  &m_fonts.small, pal.textPrimary);
 
     // 5-Part Tab Bar (Hero / Logo / Tile Cover / Box Art / Local SD) + Context Shortcut
-    static constexpr const char* kTabNames[5] = {"Hero", "Logo", "Tile Cover", "Box Art", "Local SD"};
+    static constexpr const char* kTabNames[5] = {"Фон", "Логотип", "Плитка", "Обложка", "На SD"};
     static constexpr float kTabWidths[5] = {112.f, 112.f, 142.f, 126.f, 130.f};
     static constexpr uint32_t kTabGlyphs[5] = {
         draw::icon::kHeroView, draw::icon::kSparkle, draw::icon::kPalette, draw::icon::kApps, draw::icon::kSdStorage
@@ -1240,7 +1241,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kCrop,
                                 {s_artCropBtnRect.x + 20.f, s_artCropBtnRect.center().y},
                                 pal.badgeTime, 18.f);
-        ren.drawText("X  Crop / Zoom", {s_artCropBtnRect.x + 38.f, s_artCropBtnRect.center().y - 8.f},
+        ren.drawText("X  Обрезка / масштаб", {s_artCropBtnRect.x + 38.f, s_artCropBtnRect.center().y - 8.f},
                      &m_fonts.small, pal.textPrimary);
     } else if (hasCustomTileIcon) {
         s_artResetIconBtnRect = {card.right() - 210.f, tabY, 184.f, 36.f};
@@ -1250,7 +1251,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRefresh,
                                 {s_artResetIconBtnRect.x + 20.f, s_artResetIconBtnRect.center().y},
                                 coral, 18.f);
-        ren.drawText("X  Reset Icon", {s_artResetIconBtnRect.x + 38.f, s_artResetIconBtnRect.center().y - 8.f},
+        ren.drawText("X  Вернуть значок", {s_artResetIconBtnRect.x + 38.f, s_artResetIconBtnRect.center().y - 8.f},
                      &m_fonts.small, pal.textPrimary);
     } else if (m_artPickerTab == 1 || m_artPickerTab == 2 || m_artPickerTab == 3) {
         s_artReloadBtnRect = {card.right() - 224.f, tabY, 198.f, 36.f};
@@ -1259,7 +1260,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRefresh,
                                 {s_artReloadBtnRect.x + 20.f, s_artReloadBtnRect.center().y},
                                 pal.accentMint, 18.f);
-        ren.drawText("X  Reload Previews", {s_artReloadBtnRect.x + 38.f, s_artReloadBtnRect.center().y - 8.f},
+        ren.drawText("X  Обновить", {s_artReloadBtnRect.x + 38.f, s_artReloadBtnRect.center().y - 8.f},
                      &m_fonts.small, pal.textPrimary);
     }
 
@@ -1285,11 +1286,11 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         const nxui::Rect errBar{card.x + 24.f, statusY, card.width - 48.f, 26.f};
         ren.drawRoundedRect(errBar, nxui::Color(0xF25C6828u), 13.f);
         ren.drawRoundedRectOutline(errBar, nxui::Color(0xF25C68CCu), 13.f, 1.f);
-        ren.drawText("SteamGridDB API key rejected (HTTP 401) — update key in Settings or QR Companion",
+        ren.drawText("Ключ SteamGridDB отклонён (HTTP 401). Замените его в настройках или через QR",
                      {errBar.x + 14.f, errBar.y + 5.f}, &m_fonts.micro, nxui::Color(0xF25C68FFu));
     } else if (ovId > 0) {
-        std::string ovTxt = "Matched: " + (ovName.empty() ? ("SGDB #" + std::to_string(ovId)) : ovName) +
-                            "  •  ZL Reset";
+        std::string ovTxt = "Найдено: " + (ovName.empty() ? ("SGDB #" + std::to_string(ovId)) : ovName) +
+                            "  •  ZL Сброс";
         nxui::Vec2 osz = m_fonts.micro.measure(ovTxt);
         const float maxOvW = (m_artPickerTab < 4) ? (card.width * 0.46f) : (card.width - 48.f);
         s_artClearOverrideRect = {card.x + 24.f, statusY, std::min(maxOvW, osz.x + 28.f), 26.f};
@@ -1312,18 +1313,18 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
     } else if (m_artPickerTab < 4) {
         std::string st = m_artCachedCandStatus;
         if (m_artPickerTab == 2 && !st.empty()) {
-            st += "   •   Replaces the square HOME tile icon on all layouts";
+            st += "   •   Заменяет квадратный значок HOME во всех видах";
         }
         if (m_cfg.sgdbApiKey.empty() && m_cfg.zeroKeyArtFallback) {
             if (!st.empty()) st += "   •   ";
-            st += "Zero-Key Fallback Active (add free SGDB key in Settings for full catalog)";
+            st += "Режим без ключа. Для полного каталога добавьте бесплатный ключ SGDB в настройках";
         }
         if (!st.empty()) {
             ren.drawText(draw::ellipsize(st, m_fonts.micro, card.width - 56.f),
                          {card.x + 26.f, statusY + 5.f}, &m_fonts.micro, pal.textSecondary);
         }
     } else {
-        ren.drawText("Pick any PNG / JPG / WebP from custom_art/ or wallpapers/ and choose destination slot below",
+        ren.drawText("Выберите PNG, JPG или WebP из custom_art/ или wallpapers/ и укажите назначение ниже",
                      {card.x + 26.f, statusY + 5.f}, &m_fonts.micro, pal.textSecondary);
     }
 
@@ -1336,8 +1337,8 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
 
     if (m_artPickerTab == 4) {
         // ── Tab 4: Local SD File Browser ─────────────────────────────────────
-        ren.drawText("Apply selected image as:", {body.x + 4.f, body.y + 6.f}, &m_fonts.small, pal.textSecondary);
-        static constexpr const char* kSlotNames[4] = {"Hero Backdrop", "Clear Logo", "Tile Cover", "Box Art"};
+        ren.drawText("Использовать как:", {body.x + 4.f, body.y + 6.f}, &m_fonts.small, pal.textSecondary);
+        static constexpr const char* kSlotNames[4] = {"Фон", "Логотип", "Плитка", "Обложка"};
         float sx = body.x + 196.f;
         for (int s = 0; s < 4; ++s) {
             const nxui::Rect sr{sx, body.y, 138.f, 30.f};
@@ -1355,9 +1356,9 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         if (n == 0) {
             draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                      {body.x + 80.f, body.y + 64.f, body.width - 160.f, 290.f},
-                                     "No Local Artwork Found on microSD",
-                                     "Drop PNG / JPG / WebP images in sdmc:/switch/ChrysalisNX/custom_art/ or upload directly from your phone via QR Companion!",
-                                     "L / R to browse SteamGridDB or Zero-Key art");
+                                     "На microSD нет изображений",
+                                     "Поместите PNG, JPG или WebP в sdmc:/switch/ChrysalisNX/custom_art/ или загрузите с телефона по QR-коду",
+                                     "L / R — изображения SteamGridDB или без ключа");
         } else {
             constexpr int kVisRows = 7;
             m_artLocalCursor = std::clamp(m_artLocalCursor, 0, n - 1);
@@ -1386,7 +1387,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                 ren.drawText(draw::ellipsize(label, m_fonts.body, rr.width - 170.f),
                              {rr.x + 52.f, rr.center().y - 9.f}, &m_fonts.body, pal.textPrimary);
 
-                std::string tag = std::string("Apply as ") + assetTypeName(tabToAssetType(s_artLocalTargetSlot));
+                std::string tag = std::string("Применить: ") + assetTypeName(tabToAssetType(s_artLocalTargetSlot));
                 nxui::Vec2 tsz = m_fonts.micro.measure(tag);
                 ren.drawText(tag, {rr.right() - tsz.x - 16.f, rr.center().y - tsz.y * 0.5f},
                              &m_fonts.micro, foc ? pal.accentMint : pal.textMuted);
@@ -1408,10 +1409,10 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
             const bool loading = m_sgdb.candidateSearchLoading();
             draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                      {body.x + 110.f, body.y + 70.f, body.width - 220.f, 280.f},
-                                     loading ? "Searching Artwork Catalog..." : "No Candidates Found",
-                                     loading ? "Fetching ranked artwork from SteamGridDB & Zero-Key mirrors"
-                                             : "Try pressing Y (Wrong Game? Search) with a shorter title, or pick a local image in the Local SD tab.",
-                                     loading ? nullptr : "Y  Search Another Title");
+                                     loading ? "Поиск в каталоге..." : "Ничего не найдено",
+                                     loading ? "Загрузка лучших изображений из SteamGridDB и зеркал без ключа"
+                                             : "Нажмите Y и сократите запрос или выберите изображение на вкладке «На SD».",
+                                     loading ? nullptr : "Y  Искать другую игру");
         } else {
             const int kCols = (m_artPickerTab == 2 || m_artPickerTab == 3) ? 4 : 3;
             constexpr int kVisRows = 2;
@@ -1509,7 +1510,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                             ren.drawText(errTxt,
                                          {previewRect.center().x - esz.x * 0.5f, previewRect.center().y - 2.f},
                                          &m_fonts.small, pal.textPrimary.withAlpha(0.88f));
-                            const char* retryHint = (m_artPickerTab == 0) ? "Auto-retry..." : "Press X to retry";
+                            const char* retryHint = (m_artPickerTab == 0) ? "Повторная попытка..." : "X — повторить";
                             const std::string hintTxt = draw::ellipsize(retryHint, m_fonts.micro, previewRect.width - 20.f);
                             const nxui::Vec2 hsz = m_fonts.micro.measure(hintTxt);
                             ren.drawText(hintTxt,
@@ -1520,7 +1521,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                             draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kHeroView,
                                                     {previewRect.center().x, previewRect.center().y - 12.f},
                                                     pal.accentMint.withAlpha(pulse), 30.f);
-                            const char* loadTxt = "Loading...";
+                            const char* loadTxt = "Загрузка...";
                             const nxui::Vec2 lsz = m_fonts.micro.measure(loadTxt);
                             ren.drawText(loadTxt, {previewRect.center().x - lsz.x * 0.5f, previewRect.center().y + 10.f},
                                          &m_fonts.micro, pal.textMuted.withAlpha(0.55f + 0.35f * pulse));
@@ -1528,7 +1529,7 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                             draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kWarning,
                                                     {previewRect.center().x, previewRect.center().y - 14.f},
                                                     pal.textMuted.withAlpha(0.80f), 28.f);
-                            const char* noPreview = "No preview";
+                            const char* noPreview = "Нет эскиза";
                             const nxui::Vec2 nsz = m_fonts.micro.measure(noPreview);
                             ren.drawText(noPreview, {previewRect.center().x - nsz.x * 0.5f, previewRect.center().y + 10.f},
                                          &m_fonts.micro, pal.textMuted);
@@ -1575,12 +1576,12 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
     }
 
     const std::string foot = (m_artPickerTab == 4)
-        ? "Up/Down: Choose File   •   Left/Right/X: Target Slot   •   A/Tap: Apply   •   L/R: Tabs   •   B: Close"
+        ? "↑/↓: файл   •   ←/→/X: назначение   •   A/касание: применить   •   L/R: вкладки   •   B: закрыть"
         : (m_artPickerTab == 0)
-            ? "D-Pad: Browse   •   A/Tap: Apply   •   X: Crop Hero   •   Y: Wrong Game?   •   L/R: Tabs   •   B: Close"
+            ? "D-Pad: выбор   •   A/касание: применить   •   X: обрезать   •   Y: поиск   •   L/R: вкладки   •   B: закрыть"
             : hasCustomTileIcon
-                ? "D-Pad: Browse   •   A/Tap: Apply Tile Cover   •   X: Reset Icon   •   Y: Wrong Game?   •   L/R: Tabs   •   B: Close"
-                : "D-Pad: Browse   •   A/Tap: Apply   •   X: Reload Previews   •   Y: Wrong Game?   •   L/R: Tabs   •   B: Close";
+                ? "D-Pad: выбор   •   A/касание: на плитку   •   X: сброс   •   Y: поиск   •   L/R: вкладки   •   B: закрыть"
+                : "D-Pad: выбор   •   A/касание: применить   •   X: обновить   •   Y: поиск   •   L/R: вкладки   •   B: закрыть";
     ren.drawText(draw::ellipsize(foot, m_fonts.micro, card.width - 52.f),
                  {card.x + 26.f, card.bottom() - 28.f}, &m_fonts.micro, pal.textMuted);
 
@@ -1600,8 +1601,8 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
 
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSearch,
                                 {sheet.x + 34.f, sheet.y + 34.f}, pal.accentMint, 24.f);
-        ren.drawText("SteamGridDB Game Search", {sheet.x + 56.f, sheet.y + 18.f}, &m_fonts.heading, pal.textPrimary);
-        std::string qSub = "Query: \"" + m_artGameSearchQuery + "\"";
+        ren.drawText("Поиск игры в SteamGridDB", {sheet.x + 56.f, sheet.y + 18.f}, &m_fonts.heading, pal.textPrimary);
+        std::string qSub = "Запрос: \"" + m_artGameSearchQuery + "\"";
         if (!m_artCachedGameStatus.empty()) qSub += "   •   " + m_artCachedGameStatus;
         ren.drawText(draw::ellipsize(qSub, m_fonts.micro, sheet.width - 80.f),
                      {sheet.x + 56.f, sheet.y + 46.f}, &m_fonts.micro, pal.textSecondary);
@@ -1613,10 +1614,10 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
         if (n == 0) {
             draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                      {sheet.x + 48.f, sheet.y + 116.f, sheet.width - 96.f, 280.f},
-                                     searching ? "Searching SteamGridDB..." : "No Matching Games",
-                                     searching ? "Querying SteamGridDB autocomplete index..."
-                                               : "Press Y to try a different title or shorter keyword.",
-                                     searching ? nullptr : "Y  Search Again");
+                                     searching ? "Поиск в SteamGridDB..." : "Игры не найдены",
+                                     searching ? "Запрос подсказок SteamGridDB..."
+                                               : "Нажмите Y и введите другое название или более короткий запрос.",
+                                     searching ? nullptr : "Y  Повторить поиск");
         } else {
             m_artGameSearchCursor = std::clamp(m_artGameSearchCursor, 0, n - 1);
             float ry = sheet.y + 84.f;
@@ -1637,15 +1638,15 @@ void ChrysalisApp::renderArtPickerModal(nxui::Renderer& ren) {
                     const nxui::Rect vPill{rr.right() - 96.f, rr.center().y - 11.f, 82.f, 22.f};
                     ren.drawRoundedRect(vPill, pal.accentMint.withAlpha(0.22f), 11.f);
                     ren.drawRoundedRectOutline(vPill, pal.accentMint, 11.f, 1.f);
-                    nxui::Vec2 vsz = m_fonts.micro.measure("VERIFIED");
-                    ren.drawText("VERIFIED",
+                    nxui::Vec2 vsz = m_fonts.micro.measure("ПРОВЕРЕНО");
+                    ren.drawText("ПРОВЕРЕНО",
                                  {vPill.center().x - vsz.x * 0.5f, vPill.center().y - vsz.y * 0.5f - 0.5f},
                                  &m_fonts.micro, pal.accentMint);
                 }
                 ry += rowH;
             }
         }
-        ren.drawText("A / Tap: Use This Game & Refresh Art   •   Y: Search Again   •   B: Back",
+        ren.drawText("A / касание: выбрать и обновить   •   Y: новый поиск   •   B: назад",
                      {sheet.x + 24.f, sheet.bottom() - 28.f}, &m_fonts.micro, pal.textMuted);
     }
 }
@@ -1675,7 +1676,7 @@ void ChrysalisApp::handleHeroCropInput(const NavDirs& nav, float dt) {
         m_heroCropDraft = HeroCrop{};
         m_audio.play(SoundId::Select);
         triggerHapticTick();
-        showToast("Reset Hero Crop to Default", 1.6f);
+        showToast("Кадрирование фона сброшено", 1.6f);
         return;
     }
     if (in.isDown(nxui::Button::A)) {
@@ -1690,7 +1691,7 @@ void ChrysalisApp::handleHeroCropInput(const NavDirs& nav, float dt) {
         m_cfg.save();
         m_heroCropOpen = false;
         triggerHapticTick();
-        showToast("Saved Hero Crop for " + m_heroCropTitle, 2.0f);
+        showToast("Кадрирование сохранено: " + m_heroCropTitle, 2.0f);
         m_audio.play(SoundId::Select);
         return;
     }
@@ -1725,7 +1726,7 @@ void ChrysalisApp::renderHeroCropModal(nxui::Renderer& ren) {
     ren.drawRoundedRect(card, pal.cardBg, 28.f);
     ren.drawRoundedRectOutline(card, pal.accentMint, 28.f, 2.0f);
 
-    ren.drawText("Hero Crop, Zoom & Dim  •  " + draw::ellipsize(m_heroCropTitle, m_fonts.heading, 620.f),
+    ren.drawText("Фон: кадрирование, масштаб и затемнение  •  " + draw::ellipsize(m_heroCropTitle, m_fonts.heading, 620.f),
                  {card.x + 28.f, card.y + 22.f}, &m_fonts.heading, pal.accentMint);
 
     // Live 16:7 Hero viewport matching Home HeroShelf aspect!
@@ -1734,8 +1735,8 @@ void ChrysalisApp::renderHeroCropModal(nxui::Renderer& ren) {
     if (const auto* tex = m_sgdb.currentHero()) {
         draw::drawTextureCoverRoundedCropped(ren, tex, preview, 18.f, m_heroCropDraft);
     } else {
-        nxui::Vec2 msz = m_fonts.body.measure("No Hero image loaded yet for this title");
-        ren.drawText("No Hero image loaded yet for this title",
+        nxui::Vec2 msz = m_fonts.body.measure("Фон этой игры пока не загружен");
+        ren.drawText("Фон этой игры пока не загружен",
                      {preview.center().x - msz.x * 0.5f, preview.center().y - 10.f},
                      &m_fonts.body, pal.textMuted);
     }
@@ -1745,12 +1746,12 @@ void ChrysalisApp::renderHeroCropModal(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(preview, pal.accentMint.withAlpha(0.7f), 18.f, 1.8f);
 
     char statBuf[128]{};
-    std::snprintf(statBuf, sizeof(statBuf), "Pan: (%+.0f%%, %+.0f%%)     •     Zoom: %.2fx     •     Dim: %.0f%%",
+    std::snprintf(statBuf, sizeof(statBuf), "Сдвиг: (%+.0f%%, %+.0f%%)     •     Масштаб: %.2fx     •     Затемнение: %.0f%%",
                   m_heroCropDraft.panX * 100.f, m_heroCropDraft.panY * 100.f,
                   m_heroCropDraft.zoom, m_heroCropDraft.dim * 100.f);
     ren.drawText(statBuf, {card.x + 30.f, preview.bottom() + 22.f}, &m_fonts.heading, pal.textPrimary);
 
-    ren.drawText("Stick / D-Pad: Pan   •   ZL / ZR: Zoom   •   L / R: Dim   •   Y: Reset   •   A: Save   •   B: Cancel",
+    ren.drawText("Стик / D-Pad: сдвиг   •   ZL/ZR: масштаб   •   L/R: тень   •   Y: сброс   •   A: сохранить   •   B: отмена",
                  {card.x + 30.f, card.bottom() - 34.f}, &m_fonts.small, pal.textSecondary);
 }
 
@@ -1789,10 +1790,10 @@ void ChrysalisApp::handleFolderPickerInput(const NavDirs& nav) {
         const std::string fname = m_cfg.customFolders[delIdx].name;
         const size_t itemCnt = m_cfg.customFolders[delIdx].keys.size();
         openConfirmModal(
-            "Delete Custom Folder?",
-            "Delete folder \"" + fname + "\" (" + std::to_string(itemCnt) +
-                (itemCnt == 1 ? " item" : " items") + ")?\n\nYour games remain untouched in your library.",
-            "Delete Folder", true,
+            "Удалить папку?",
+            "Удалить папку \"" + fname + "\" (" + std::to_string(itemCnt) +
+                countForm(itemCnt, " элемент", " элемента", " элементов") + ")?\n\nИгры останутся в библиотеке.",
+            "Удалить папку", true,
             [this, delIdx, fname]() {
                 if (delIdx < 0 || delIdx >= static_cast<int>(m_cfg.customFolders.size()) ||
                     m_cfg.customFolders[delIdx].name != fname) {
@@ -1814,7 +1815,7 @@ void ChrysalisApp::handleFolderPickerInput(const NavDirs& nav) {
                 m_cfg.save();
                 rebuildVisibleList(true);
                 triggerHapticTick();
-                showToast("Deleted folder \"" + fname + "\"", 2.0f);
+                showToast("Удалена папка \"" + fname + "\"", 2.0f);
                 m_audio.play(SoundId::Back);
             });
         return;
@@ -1836,7 +1837,7 @@ void ChrysalisApp::handleFolderPickerInput(const NavDirs& nav) {
 
     if (m_folderPickerCursor == nFolders) {
         std::string gkey = m_folderPickerKey;
-        openKeyboard("New Custom Folder Name", [this, gkey](const std::string& name) {
+        openKeyboard("Название новой папки", [this, gkey](const std::string& name) {
             if (name.empty()) return;
             CustomFolder cf;
             cf.name = name;
@@ -1845,7 +1846,7 @@ void ChrysalisApp::handleFolderPickerInput(const NavDirs& nav) {
             m_cfg.save();
             rebuildVisibleList(true);
             triggerHapticTick();
-            showToast("Created folder \"" + name + "\" & added title!", 2.2f);
+            showToast("Создана папка \"" + name + "\", игра добавлена!", 2.2f);
         });
         return;
     }
@@ -1856,14 +1857,14 @@ void ChrysalisApp::handleFolderPickerInput(const NavDirs& nav) {
     bool removedFromActiveFolder = false;
     if (it != f.keys.end()) {
         f.keys.erase(it);
-        showToast("Removed from \"" + f.name + "\"", 1.8f);
+        showToast("Удалено из \"" + f.name + "\"", 1.8f);
         m_audio.play(SoundId::ToggleOff);
         if (m_activeFolder == ("custom:" + std::to_string(folderIdx))) {
             removedFromActiveFolder = true;
         }
     } else {
         f.keys.push_back(m_folderPickerKey);
-        showToast("Added to \"" + f.name + "\"", 1.8f);
+        showToast("Добавлено в \"" + f.name + "\"", 1.8f);
         m_audio.play(SoundId::ToggleOn);
     }
     triggerHapticTick(0.06f, 12);
@@ -1889,7 +1890,7 @@ void ChrysalisApp::renderFolderPickerModal(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMoveFolder,
                             {card.x + 38.f, card.y + 40.f}, pal.accentMint, 26.f);
-    ren.drawText("Custom Folders", {card.x + 62.f, card.y + 22.f}, &m_fonts.heading, pal.textPrimary);
+    ren.drawText("Мои папки", {card.x + 62.f, card.y + 22.f}, &m_fonts.heading, pal.textPrimary);
     ren.drawText(draw::ellipsize(m_folderPickerTitle, m_fonts.small, card.width - 88.f),
                  {card.x + 62.f, card.y + 49.f}, &m_fonts.small, pal.textSecondary);
     ren.drawRect({card.x + 24.f, card.y + 78.f, card.width - 48.f, 1.f}, pal.cardDivider);
@@ -1928,12 +1929,12 @@ void ChrysalisApp::renderFolderPickerModal(nxui::Renderer& ren) {
                                 {rr.x + 22.f, rr.center().y},
                                 (isNew || member || foc) ? pal.accentMint : pal.textMuted, 20.f);
 
-        std::string lbl = isNew ? "Create New Folder..." : m_cfg.customFolders[i].name;
+        std::string lbl = isNew ? "Создать папку..." : m_cfg.customFolders[i].name;
         ren.drawText(draw::ellipsize(lbl, m_fonts.body, rr.width - 130.f),
                      {rr.x + 44.f, rr.center().y - 9.f}, &m_fonts.body, pal.textPrimary);
 
         if (!isNew) {
-            std::string cnt = std::to_string(m_cfg.customFolders[i].keys.size()) + " items";
+            std::string cnt = std::to_string(m_cfg.customFolders[i].keys.size()) + " шт.";
             nxui::Vec2 csz = m_fonts.micro.measure(cnt);
             ren.drawText(cnt, {rr.right() - csz.x - 16.f, rr.center().y - csz.y * 0.5f},
                          &m_fonts.micro, member ? pal.accentMint : pal.textMuted);
@@ -1947,7 +1948,7 @@ void ChrysalisApp::renderFolderPickerModal(nxui::Renderer& ren) {
         ren.drawText(sc, {card.right() - scsz.x - 26.f, card.bottom() - 30.f}, &m_fonts.micro, pal.textMuted);
     }
 
-    ren.drawText("A / Tap: Toggle Membership   •   X: Delete Folder   •   B: Done",
+    ren.drawText("A / касание: добавить или убрать   •   X: удалить папку   •   B: готово",
                  {card.x + 26.f, card.bottom() - 30.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -2167,24 +2168,24 @@ void ChrysalisApp::handleCompanionInput(const NavDirs& nav, float dt) {
         CompanionCallbacks cb = buildCompanionCallbacks(this, selectedEntry(), m_cfg, m_album);
         if (m_companion.start(cb)) {
             m_audio.play(SoundId::Select);
-            showToast("Companion server restarted with fresh PIN", 2.2f);
+            showToast("Сервер перезапущен с новым PIN-кодом", 2.2f);
         } else {
             m_audio.play(SoundId::Back);
-            showToast(m_companion.lastError().empty() ? "Failed to start Companion server" : m_companion.lastError(), 2.8f);
+            showToast(m_companion.lastError().empty() ? "Не удалось запустить сервер связи" : m_companion.lastError(), 2.8f);
         }
     } else if (m_companionCursor == 1) {
         if (m_companion.isRunning()) {
             m_companion.stop();
             m_audio.play(SoundId::ToggleOff);
-            showToast("Companion LAN server stopped", 2.0f);
+            showToast("Локальный сервер остановлен", 2.0f);
         } else {
             CompanionCallbacks cb = buildCompanionCallbacks(this, selectedEntry(), m_cfg, m_album);
             if (m_companion.start(cb)) {
                 m_audio.play(SoundId::ToggleOn);
-                showToast("Companion LAN server started", 2.0f);
+                showToast("Локальный сервер запущен", 2.0f);
             } else {
                 m_audio.play(SoundId::Back);
-                showToast(m_companion.lastError().empty() ? "Unable to start server" : m_companion.lastError(), 2.6f);
+                showToast(m_companion.lastError().empty() ? "Не удалось запустить сервер" : m_companion.lastError(), 2.6f);
             }
         }
     } else {
@@ -2206,15 +2207,15 @@ void ChrysalisApp::renderCompanionModal(nxui::Renderer& ren) {
     // Header
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kCast,
                             {card.x + 38.f, card.y + 40.f}, pal.accentMint, 28.f);
-    ren.drawText("QR Phone-to-Switch Companion", {card.x + 64.f, card.y + 22.f}, &m_fonts.title, pal.textPrimary);
-    ren.drawText("Scan on your phone over the same Wi-Fi network — no app install required",
+    ren.drawText("Связь с телефоном по QR-коду", {card.x + 64.f, card.y + 22.f}, &m_fonts.title, pal.textPrimary);
+    ren.drawText("Подключите телефон к той же сети Wi-Fi и отсканируйте код. Приложение не требуется",
                  {card.x + 64.f, card.y + 56.f}, &m_fonts.small, pal.textSecondary);
 
     // Status pill top-right
     const nxui::Color statusCol = st.running ? pal.accentMint : nxui::Color(0xF25C68FFu);
     const std::string statusLbl = st.running
-        ? ("LIVE  •  " + std::to_string(st.requestsServed) + " reqs")
-        : (st.autoStopped ? "AUTO-STOPPED" : "STOPPED");
+        ? ("В СЕТИ  •  " + std::to_string(st.requestsServed) + " запр.")
+        : (st.autoStopped ? "АВТООСТАНОВКА" : "ОСТАНОВЛЕН");
     nxui::Vec2 stsz = m_fonts.small.measure(statusLbl);
     const nxui::Rect stPill{card.right() - stsz.x - 54.f, card.y + 24.f, stsz.x + 32.f, 34.f};
     ren.drawRoundedRect(stPill, statusCol.withAlpha(0.18f), 17.f);
@@ -2231,9 +2232,9 @@ void ChrysalisApp::renderCompanionModal(nxui::Renderer& ren) {
         draw::drawQrMatrix(ren, qrArea, st.qrSize, st.qrModules);
     } else {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme, qrArea,
-                                 st.running ? "Generating QR..." : "Server Offline",
-                                 st.lastError.empty() ? "Connect Switch to Wi-Fi and press Restart" : st.lastError.c_str(),
-                                 "Y  Start Server");
+                                 st.running ? "Создание QR-кода..." : "Сервер недоступен",
+                                 st.lastError.empty() ? "Подключите Switch к Wi-Fi и перезапустите сервер" : st.lastError.c_str(),
+                                 "Y  Запустить сервер");
     }
 
     // Right: Connection Info, 6-char PIN, Capabilities & Live Event Toast
@@ -2243,20 +2244,20 @@ void ChrysalisApp::renderCompanionModal(nxui::Renderer& ren) {
     const nxui::Rect urlCard{rx, card.y + 106.f, rw, 108.f};
     ren.drawRoundedRect(urlCard, pal.cardSubtle, 18.f);
     ren.drawRoundedRectOutline(urlCard, pal.cardDivider, 18.f, 1.2f);
-    ren.drawText("COMPANION URL", {urlCard.x + 18.f, urlCard.y + 12.f}, &m_fonts.micro, pal.textMuted);
+    ren.drawText("АДРЕС СЕРВЕРА", {urlCard.x + 18.f, urlCard.y + 12.f}, &m_fonts.micro, pal.textMuted);
     std::string urlDisp = st.running
         ? ("http://" + st.ipAddress + ":" + std::to_string(st.port))
-        : (st.lastError.empty() ? "Server stopped" : st.lastError);
+        : (st.lastError.empty() ? "Сервер остановлен" : st.lastError);
     ren.drawText(draw::ellipsize(urlDisp, m_fonts.heading, urlCard.width - 36.f),
                  {urlCard.x + 18.f, urlCard.y + 30.f}, &m_fonts.heading,
                  st.running ? pal.accentMint : pal.textSecondary);
 
-    ren.drawText("6-CHAR ACCESS PIN", {urlCard.x + 18.f, urlCard.y + 66.f}, &m_fonts.micro, pal.textMuted);
+    ren.drawText("PIN-КОД (6 ЗНАКОВ)", {urlCard.x + 18.f, urlCard.y + 66.f}, &m_fonts.micro, pal.textMuted);
     std::string pinDisp = st.token.empty() ? "------" : st.token;
     ren.drawText(pinDisp, {urlCard.x + 162.f, urlCard.y + 61.f}, &m_fonts.heading, pal.textPrimary);
 
     if (!st.activeGameTitle.empty()) {
-        std::string gTxt = "Target Game: " + draw::ellipsize(st.activeGameTitle, m_fonts.micro, urlCard.width - 260.f);
+        std::string gTxt = "Выбрана игра: " + draw::ellipsize(st.activeGameTitle, m_fonts.micro, urlCard.width - 260.f);
         nxui::Vec2 gsz = m_fonts.micro.measure(gTxt);
         ren.drawText(gTxt, {urlCard.right() - gsz.x - 16.f, urlCard.y + 68.f}, &m_fonts.micro, pal.textSecondary);
     }
@@ -2265,13 +2266,13 @@ void ChrysalisApp::renderCompanionModal(nxui::Renderer& ren) {
     const nxui::Rect featCard{rx, urlCard.bottom() + 14.f, rw, 152.f};
     ren.drawRoundedRect(featCard, pal.cardSubtle, 18.f);
     ren.drawRoundedRectOutline(featCard, pal.cardDivider, 18.f, 1.0f);
-    ren.drawText("WHAT YOU CAN DO FROM YOUR PHONE", {featCard.x + 18.f, featCard.y + 12.f}, &m_fonts.micro, pal.accentMint);
+    ren.drawText("ВОЗМОЖНОСТИ ТЕЛЕФОНА", {featCard.x + 18.f, featCard.y + 12.f}, &m_fonts.micro, pal.accentMint);
 
     struct Feat { uint32_t glyph; const char* text; nxui::Color col; };
     const Feat feats[3] = {
-        {draw::icon::kKey,      "Paste SteamGridDB, RetroAchievements & Discord API keys", pal.accentMint},
-        {draw::icon::kHeroView, "Upload Home Wallpapers, Lock Screens & Custom Heroes/Logos (auto HEIC/WebP)", pal.badgeTime},
-        {draw::icon::kSnapshots,   "Browse & download Snapshots screenshots and MP4 gameplay videos", pal.badgeTrophy},
+        {draw::icon::kKey,      "Ввод ключей API SteamGridDB, RetroAchievements и Discord", pal.accentMint},
+        {draw::icon::kHeroView, "Загрузка обоев, фонов и логотипов (включая HEIC/WebP)", pal.badgeTime},
+        {draw::icon::kSnapshots,   "Просмотр и скачивание снимков и видео MP4", pal.badgeTrophy},
     };
     float fy = featCard.y + 40.f;
     for (const auto& f : feats) {
@@ -2293,8 +2294,8 @@ void ChrysalisApp::renderCompanionModal(nxui::Renderer& ren) {
                             {evBanner.x + 22.f, evBanner.center().y},
                             flash ? pal.accentMint : pal.textMuted, 18.f);
     const std::string evTxt = m_companionLastEvent.empty()
-        ? "Waiting for phone connection — scan the QR code to begin..."
-        : ("Last Event: " + m_companionLastEvent);
+        ? "Ожидание подключения. Отсканируйте QR-код..."
+        : ("Последнее событие: " + m_companionLastEvent);
     ren.drawText(draw::ellipsize(evTxt, m_fonts.small, evBanner.width - 52.f),
                  {evBanner.x + 42.f, evBanner.center().y - 8.f},
                  &m_fonts.small, flash ? pal.accentMint : pal.textSecondary);
@@ -2320,13 +2321,13 @@ void ChrysalisApp::renderCompanionModal(nxui::Renderer& ren) {
                      &m_fonts.body, foc ? nxui::Color::white() : pal.textPrimary);
     };
 
-    drawBtn(m_companionRestartRect, 0, draw::icon::kRefresh, "Y  Restart / New PIN", pal.accentMint);
+    drawBtn(m_companionRestartRect, 0, draw::icon::kRefresh, "Y  Перезапуск / новый PIN", pal.accentMint);
     drawBtn(m_companionStopRect,    1, st.running ? draw::icon::kClose : draw::icon::kPlay,
-            st.running ? "X  Stop Server" : "X  Start Server",
+            st.running ? "X  Остановить" : "X  Запустить",
             st.running ? nxui::Color(0xF25C68FFu) : pal.badgeTime);
-    drawBtn(s_companionCloseRect,   2, draw::icon::kBack, "B  Close & Stop", pal.textSecondary);
+    drawBtn(s_companionCloseRect,   2, draw::icon::kBack, "B  Закрыть и остановить", pal.textSecondary);
 
-    ren.drawText("Closing this window stops the LAN server cleanly so no port lingers in the background.",
+    ren.drawText("При закрытии окна локальный сервер остановится и освободит порт.",
                  {card.x + 34.f, card.bottom() - 28.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -2498,23 +2499,23 @@ void rebuildPickPoolAndSpin(Config& cfg,
         const uint8_t st = cfg.getGameStatus(we->key);
         const bool fav = (we->titleId != 0 && cfg.isFavorite(we->titleId));
         if (st == static_cast<uint8_t>(GameStatus::Backlog) && psec == 0) {
-            outReason = "Unplayed in your Backlog";
+            outReason = "Ещё не запускали, но планируете";
         } else if (st == static_cast<uint8_t>(GameStatus::Backlog)) {
-            outReason = "Waiting in your Backlog";
+            outReason = "Игра из ваших планов";
         } else if (st == static_cast<uint8_t>(GameStatus::Playing)) {
-            outReason = "Jump back into Playing";
+            outReason = "Продолжите начатую игру";
         } else if (psec == 0) {
-            outReason = "Unplayed gem ready to start";
+            outReason = "Вы ещё не запускали эту игру";
         } else if (psec < 2ULL * 3600ULL) {
-            outReason = "Under 2h played — barely started";
+            outReason = "Меньше 2 ч — только начали";
         } else if (psec < 5ULL * 3600ULL) {
-            outReason = "Under 5h played";
+            outReason = "Сыграно меньше 5 ч";
         } else if (fav) {
-            outReason = "Favorite pick";
+            outReason = "Из избранного";
         } else if (we->kind == EntryKind::TicoRom) {
-            outReason = we->platform + " classic";
+            outReason = we->displayPlatform() + " — классика";
         } else {
-            outReason = "Haven't played in a while";
+            outReason = "Давно не играли";
         }
     }
 
@@ -2679,8 +2680,8 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
     // Header
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kShuffle,
                             {card.x + 38.f, card.y + 38.f}, pal.accentMint, 28.f);
-    ren.drawText("Pick for Me", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
-    std::string poolInfo = "Weighted Backlog Roulette  •  " + std::to_string(m_pickPoolKeys.size()) + " eligible titles";
+    ren.drawText("Выбрать игру", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
+    std::string poolInfo = "Подбор игры  •  " + std::to_string(m_pickPoolKeys.size()) + " подходит";
     ren.drawText(poolInfo, {card.x + 64.f, card.y + 54.f}, &m_fonts.small, pal.textSecondary);
 
     // Filter Chips Row (m_pickFilterRects[7])
@@ -2711,10 +2712,10 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
     if (n == 0) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {card.x + 140.f, fy + 92.f, card.width - 280.f, 320.f},
-                                 "No Games Match This Filter",
-                                 "Try switching filter chips above (e.g. All Games, Switch, or Unplayed), or tag games as Backlog in Game Details!",
-                                 "L / R  Switch Filter");
-        ren.drawText("L / R / Tap: Switch Filter   •   B: Close",
+                                 "Нет игр по этому фильтру",
+                                 "Смените фильтр вверху или отметьте игры как «В планах» в разделе «Об игре».",
+                                 "L / R  Сменить фильтр");
+        ren.drawText("L / R / касание: фильтр   •   B: закрыть",
                      {card.x + 28.f, card.bottom() - 28.f}, &m_fonts.micro, pal.textMuted);
         return;
     }
@@ -2769,7 +2770,7 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
                                22.f, pop > 0.1f ? 1.8f : 1.0f);
 
     if (m_pickSpinning) {
-        const std::string spinningTxt = "Spinning your weighted library...";
+        const std::string spinningTxt = "Подбираем игру из библиотеки...";
         nxui::Vec2 sz = m_fonts.heading.measure(spinningTxt);
         ren.drawText(spinningTxt, {winCard.center().x - sz.x * 0.5f, winCard.center().y - 12.f},
                      &m_fonts.heading, pal.accentMint);
@@ -2798,9 +2799,9 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
                 m_pickWinnerPlaySec = (winner->titleId != 0) ? m_sys.getGameActivity(winner->titleId).totalPlaySec : 0;
             }
         }
-        std::string meta = winner->platform + "   •   " +
-                           (m_pickWinnerPlaySec > 0 ? ("Played " + SystemInfo::formatDuration(m_pickWinnerPlaySec))
-                                                    : "Unplayed");
+        std::string meta = winner->displayPlatform() + "   •   " +
+                           (m_pickWinnerPlaySec > 0 ? ("В игре: " + SystemInfo::formatDuration(m_pickWinnerPlaySec))
+                                                    : "Не запускались");
         ren.drawText(draw::ellipsize(meta, m_fonts.body, maxTextW),
                      {tx, winCard.y + 62.f}, &m_fonts.body, pal.textSecondary);
 
@@ -2824,7 +2825,7 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kPlay,
                                 {m_pickLaunchBtnRect.x + 28.f, m_pickLaunchBtnRect.center().y},
                                 nxui::Color::white(), 22.f);
-        ren.drawText("A  Launch Now", {m_pickLaunchBtnRect.x + 48.f, m_pickLaunchBtnRect.center().y - 9.f},
+        ren.drawText("A  Запустить", {m_pickLaunchBtnRect.x + 48.f, m_pickLaunchBtnRect.center().y - 9.f},
                      &m_fonts.body, nxui::Color::white());
 
         ren.drawRoundedRect(m_pickSpinBtnRect, pal.cardBg, 22.f);
@@ -2832,11 +2833,11 @@ void ChrysalisApp::renderPickForMeModal(nxui::Renderer& ren) {
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kShuffle,
                                 {m_pickSpinBtnRect.x + 28.f, m_pickSpinBtnRect.center().y},
                                 pal.accentMint, 20.f);
-        ren.drawText("Y  Spin Again", {m_pickSpinBtnRect.x + 48.f, m_pickSpinBtnRect.center().y - 9.f},
+        ren.drawText("Y  Ещё вариант", {m_pickSpinBtnRect.x + 48.f, m_pickSpinBtnRect.center().y - 9.f},
                      &m_fonts.body, pal.textPrimary);
     }
 
-    ren.drawText("L / R / Left / Right: Filter   •   Y: Spin Again   •   A: Launch Now   •   B: Close",
+    ren.drawText("L / R / ← / →: фильтр   •   Y: ещё вариант   •   A: запустить   •   B: закрыть",
                  {card.x + 28.f, card.bottom() - 26.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -2868,20 +2869,20 @@ void ChrysalisApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
         m_sysmodules.refresh();
         m_sysmodList = m_sysmodules.modules();
         m_audio.play(SoundId::Select);
-        showToast("Rescanned Atmosphère sysmodules", 1.8f);
+        showToast("Список модулей Atmosphère обновлён", 1.8f);
         return;
     }
 
     auto triggerRebootPrompt = [&]() {
         if (hasActiveCriticalSdWrite()) {
-            showToast("Wait for active transfer/update to finish first!", 2.5f);
+            showToast("Дождитесь окончания передачи или обновления", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
         openConfirmModal(
-            "Restart to Apply Sysmodules?",
-            "Sysmodule boot flags were updated on your microSD card.\n\nReboot now so Atmosphère applies your changes?",
-            "Restart Now", false,
+            "Перезагрузить для применения настроек?",
+            "Параметры запуска модулей на microSD изменены.\n\nПерезагрузить консоль, чтобы Atmosphère применила изменения?",
+            "Перезагрузить", false,
             [this]() {
                 if (!prepareSafePowerAction()) return;
                 if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
@@ -2922,7 +2923,7 @@ void ChrysalisApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
         const SysmoduleInfo mod = m_sysmodList[m_sysmodCursor];
         if (mod.isProtected) {
             m_audio.play(SoundId::Back);
-            showToast(mod.name + " is a protected system module and cannot be disabled", 2.6f);
+            showToast(mod.name + " — защищённый модуль, отключение невозможно", 2.6f);
             return;
         }
         std::string err;
@@ -2933,10 +2934,10 @@ void ChrysalisApp::handleSysmodulesInput(const NavDirs& nav, float dt) {
             if (m_sysmodules.findModule(mod.tid, updated)) nowOn = updated.bootEnabled;
             m_audio.play(nowOn ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.08f, 14);
-            showToast(mod.name + (nowOn ? " enabled on boot (reboot to apply)" : " disabled on boot (reboot to apply)"), 2.4f);
+            showToast(mod.name + (nowOn ? " — автозапуск включён (после перезагрузки)" : " — автозапуск выключен (после перезагрузки)"), 2.4f);
         } else {
             m_audio.play(SoundId::Back);
-            showToast(err.empty() ? "Failed to update boot2.flag" : err, 2.8f);
+            showToast(err.empty() ? "Не удалось обновить boot2.flag" : err, 2.8f);
         }
     }
 }
@@ -2952,10 +2953,10 @@ void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTune,
                             {card.x + 38.f, card.y + 40.f}, pal.accentMint, 28.f);
-    ren.drawText("Sysmodules Manager", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
+    ren.drawText("Системные модули", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
 
     char subBuf[128]{};
-    std::snprintf(subBuf, sizeof(subBuf), "%zu Installed   •   %zu Running   •   %zu Boot Enabled",
+    std::snprintf(subBuf, sizeof(subBuf), "Установлено: %zu   •   Работает: %zu   •   Автозапуск: %zu",
                   m_sysmodules.count(), m_sysmodules.runningCount(), m_sysmodules.bootEnabledCount());
     ren.drawText(subBuf, {card.x + 64.f, card.y + 54.f}, &m_fonts.small, pal.textSecondary);
     ren.drawRect({card.x + 26.f, card.y + 84.f, card.width - 52.f, 1.f}, pal.cardDivider);
@@ -2969,13 +2970,13 @@ void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
         ren.drawRoundedRectOutline(ban, pal.badgeTrophy, 14.f, 1.4f);
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRestart,
                                 {ban.x + 24.f, ban.center().y}, pal.badgeTrophy, 20.f);
-        ren.drawText("Boot flags changed — reboot your Switch for Atmosphère to apply changes",
+        ren.drawText("Перезагрузите Switch, чтобы Atmosphère применила настройки запуска",
                      {ban.x + 44.f, ban.center().y - 8.f}, &m_fonts.small, pal.textPrimary);
 
         m_sysmodRebootBtnRect = {ban.right() - 164.f, ban.y + 6.f, 152.f, 34.f};
         ren.drawRoundedRect(m_sysmodRebootBtnRect, pal.badgeTrophy, 17.f);
-        nxui::Vec2 rsz = m_fonts.small.measure("X  Reboot Now");
-        ren.drawText("X  Reboot Now",
+        nxui::Vec2 rsz = m_fonts.small.measure("X  Перезагрузить");
+        ren.drawText("X  Перезагрузить",
                      {m_sysmodRebootBtnRect.center().x - rsz.x * 0.5f,
                       m_sysmodRebootBtnRect.center().y - rsz.y * 0.5f - 0.5f},
                      &m_fonts.small, nxui::Color::white());
@@ -2987,9 +2988,9 @@ void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
     if (n == 0) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {card.x + 140.f, listTopY + 50.f, card.width - 280.f, 300.f},
-                                 "No Sysmodules Discovered",
-                                 "Atmosphère sysmodules with exefs.nsp under sdmc:/atmosphere/contents/ will appear here.",
-                                 "Y  Rescan SD Card");
+                                 "Системные модули не найдены",
+                                 "Здесь появятся модули Atmosphère из sdmc:/atmosphere/contents/ с файлом exefs.nsp.",
+                                 "Y  Обновить список с SD");
     } else {
         const float listBotY = card.bottom() - 44.f;
         constexpr float rowH = 62.f;
@@ -3031,8 +3032,8 @@ void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
                 const nxui::Rect prot{rightX - 96.f, rr.center().y - 12.f, 96.f, 24.f};
                 ren.drawRoundedRect(prot, pal.badgeTrophy.withAlpha(0.20f), 12.f);
                 ren.drawRoundedRectOutline(prot, pal.badgeTrophy, 12.f, 1.f);
-                nxui::Vec2 psz = m_fonts.micro.measure("PROTECTED");
-                ren.drawText("PROTECTED",
+                nxui::Vec2 psz = m_fonts.micro.measure("ЗАЩИЩЁН");
+                ren.drawText("ЗАЩИЩЁН",
                              {prot.center().x - psz.x * 0.5f, prot.center().y - psz.y * 0.5f - 0.5f},
                              &m_fonts.micro, pal.badgeTrophy);
                 rightX = prot.x - 12.f;
@@ -3040,8 +3041,8 @@ void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
                 const float togX = rightX - 46.f;
                 const float togY = rr.center().y - 12.f;
                 draw::drawPillToggle(ren, m_theme, togX, togY, mod.bootEnabled, -1.f, foc);
-                nxui::Vec2 bsz = m_fonts.micro.measure("Boot");
-                ren.drawText("Boot", {togX - bsz.x - 8.f, rr.center().y - bsz.y * 0.5f},
+                nxui::Vec2 bsz = m_fonts.micro.measure("Старт");
+                ren.drawText("Старт", {togX - bsz.x - 8.f, rr.center().y - bsz.y * 0.5f},
                              &m_fonts.micro, mod.bootEnabled ? pal.accentMint : pal.textMuted);
                 rightX = togX - bsz.x - 20.f;
             }
@@ -3051,7 +3052,7 @@ void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
                 ren.drawRoundedRect(runP, nxui::Color(0x25D39428u), 12.f);
                 ren.drawRoundedRectOutline(runP, nxui::Color(0x25D394CCu), 12.f, 1.f);
                 ren.drawCircle({runP.x + 12.f, runP.center().y}, 3.5f, nxui::Color(0x25D394FFu));
-                ren.drawText("RUNNING", {runP.x + 21.f, runP.y + 5.f}, &m_fonts.micro, nxui::Color(0x25D394FFu));
+                ren.drawText("РАБОТАЕТ", {runP.x + 21.f, runP.y + 5.f}, &m_fonts.micro, nxui::Color(0x25D394FFu));
             }
         }
 
@@ -3065,7 +3066,7 @@ void ChrysalisApp::renderSysmodulesModal(nxui::Renderer& ren) {
         }
     }
 
-    ren.drawText("A / Tap: Toggle Boot Flag   •   Y: Refresh   •   X: Reboot (when needed)   •   B: Close",
+    ren.drawText("A / касание: автозапуск   •   Y: обновить   •   X: перезагрузить при необходимости   •   B: закрыть",
                  {card.x + 28.f, card.bottom() - 26.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -3119,28 +3120,28 @@ void ChrysalisApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
         if (m_hbUpdater.isBusy()) {
             m_hbUpdater.cancel();
             m_audio.play(SoundId::Back);
-            showToast("Cancelling HB App Store operation...", 2.0f);
+            showToast("Отмена операции HB App Store...", 2.0f);
         } else {
             m_hbUpdater.checkForUpdates(true);
             m_audio.play(SoundId::Select);
-            showToast("Force-refreshing HB App Store catalog...", 2.0f);
+            showToast("Обновление каталога HB App Store с сервера...", 2.0f);
         }
     };
 
     auto triggerUpdateAll = [&]() {
         if (m_hbUpdater.isBusy()) {
-            showToast("Already busy — please wait...", 1.8f);
+            showToast("Операция уже выполняется...", 1.8f);
             m_audio.play(SoundId::Back);
             return;
         }
         if (m_lib.moveStatus().active || m_updater.isInstalling()) {
-            showToast("Wait for active transfer/update to finish first!", 2.4f);
+            showToast("Дождитесь окончания передачи или обновления", 2.4f);
             m_audio.play(SoundId::Back);
             return;
         }
         const int avail = m_hbUpdater.availableUpdateCount();
         if (avail <= 0) {
-            showToast("All installed homebrew apps are up to date!", 2.2f);
+            showToast("Все приложения Homebrew обновлены", 2.2f);
             m_audio.play(SoundId::Select);
             return;
         }
@@ -3151,7 +3152,7 @@ void ChrysalisApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
         m_hbUpdater.updateAll();
         triggerHapticTick();
         m_audio.play(SoundId::Select);
-        showToast("Updating " + std::to_string(avail) + " homebrew packages...", 2.4f);
+        showToast("Обновление: " + std::to_string(avail) + " пак. Homebrew...", 2.4f);
     };
 
     if (in.isDown(nxui::Button::Y)) { triggerForceRefresh(); return; }
@@ -3190,17 +3191,17 @@ void ChrysalisApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::A) || touchAct) {
         const auto& pkg = m_hbPkgList[filtered[m_hbCursor]];
         if (m_hbUpdater.isBusy()) {
-            showToast("Wait for current download to finish...", 1.8f);
+            showToast("Дождитесь окончания загрузки...", 1.8f);
             m_audio.play(SoundId::Back);
             return;
         }
         if (pkg.isProtected) {
-            showToast(pkg.title + " is protected — update Chrysalis from Settings", 2.6f);
+            showToast(pkg.title + " защищено. Обновите Chrysalis через настройки", 2.6f);
             m_audio.play(SoundId::Back);
             return;
         }
         if (m_lib.moveStatus().active || m_updater.isInstalling()) {
-            showToast("Wait for active transfer/update to finish first!", 2.4f);
+            showToast("Дождитесь окончания передачи или обновления", 2.4f);
             m_audio.play(SoundId::Back);
             return;
         }
@@ -3211,7 +3212,7 @@ void ChrysalisApp::handleHbUpdaterInput(const NavDirs& nav, float dt) {
         m_hbUpdater.updatePackage(pkg.pkgName);
         triggerHapticTick();
         m_audio.play(SoundId::Select);
-        showToast("Downloading " + pkg.title + " v" + pkg.remoteVersion + "...", 2.4f);
+        showToast("Загрузка: " + pkg.title + " v" + pkg.remoteVersion + "...", 2.4f);
     }
 }
 
@@ -3229,10 +3230,10 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kDownload,
                             {card.x + 38.f, card.y + 38.f}, pal.accentMint, 28.f);
-    ren.drawText("HB App Store Updater", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
+    ren.drawText("Обновления HB App Store", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
 
     char subBuf[128]{};
-    std::snprintf(subBuf, sizeof(subBuf), "%zu Installed .nro Packages   •   %d Updates Available",
+    std::snprintf(subBuf, sizeof(subBuf), "Пакетов .nro: %zu   •   Обновлений: %d",
                   m_hbPkgList.size(), availCnt);
     ren.drawText(subBuf, {card.x + 64.f, card.y + 54.f}, &m_fonts.small, pal.textSecondary);
 
@@ -3243,14 +3244,14 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
 
     ren.drawRoundedRect(s_hbFilterRect, pal.cardSubtle, 18.f);
     ren.drawRoundedRectOutline(s_hbFilterRect, pal.cardDivider, 18.f, 1.f);
-    const char* fLbl = m_hbFilterUpdatesOnly ? "L/R: Updates Only" : "L/R: All Apps";
+    const char* fLbl = m_hbFilterUpdatesOnly ? "L/R: обновления" : "L/R: все";
     nxui::Vec2 fsz = m_fonts.micro.measure(fLbl);
     ren.drawText(fLbl, {s_hbFilterRect.center().x - fsz.x * 0.5f, s_hbFilterRect.center().y - fsz.y * 0.5f},
                  &m_fonts.micro, m_hbFilterUpdatesOnly ? pal.accentMint : pal.textPrimary);
 
     ren.drawRoundedRect(m_hbCheckBtnRect, pal.badgeTime.withAlpha(0.18f), 18.f);
     ren.drawRoundedRectOutline(m_hbCheckBtnRect, pal.badgeTime, 18.f, 1.2f);
-    const char* cLbl = busy ? "Y  Cancel" : "Y  Force Refresh";
+    const char* cLbl = busy ? "Y  Отмена" : "Y  Обновить список";
     nxui::Vec2 csz = m_fonts.micro.measure(cLbl);
     ren.drawText(cLbl, {m_hbCheckBtnRect.center().x - csz.x * 0.5f, m_hbCheckBtnRect.center().y - csz.y * 0.5f},
                  &m_fonts.micro, pal.textPrimary);
@@ -3258,7 +3259,7 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
     const bool canUpAll = (!busy && availCnt > 0);
     ren.drawRoundedRect(m_hbUpdateAllBtnRect, canUpAll ? pal.accentMint : pal.cardSubtle, 18.f);
     if (!canUpAll) ren.drawRoundedRectOutline(m_hbUpdateAllBtnRect, pal.cardDivider, 18.f, 1.f);
-    std::string upAllLbl = "X  Update All (" + std::to_string(availCnt) + ")";
+    std::string upAllLbl = "X  Обновить все (" + std::to_string(availCnt) + ")";
     nxui::Vec2 usz = m_fonts.micro.measure(upAllLbl);
     ren.drawText(upAllLbl,
                  {m_hbUpdateAllBtnRect.center().x - usz.x * 0.5f, m_hbUpdateAllBtnRect.center().y - usz.y * 0.5f},
@@ -3271,11 +3272,11 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
     const nxui::Rect progStrip{card.x + 26.f, barStripY, card.width - 52.f, 38.f};
     ren.drawRoundedRect(progStrip, pal.cardSubtle, 12.f);
     if (!errTxt.empty() && !busy) {
-        ren.drawText(draw::ellipsize("Error: " + errTxt, m_fonts.micro, progStrip.width - 28.f),
+        ren.drawText(draw::ellipsize("Ошибка: " + errTxt, m_fonts.micro, progStrip.width - 28.f),
                      {progStrip.x + 14.f, progStrip.center().y - 6.f}, &m_fonts.micro, nxui::Color(0xF25C68FFu));
     } else {
         std::string line = stTxt.empty()
-            ? (m_hbUpdater.hasChecked() ? "Ready — select any homebrew package to update or reinstall" : "Checking HB App Store...")
+            ? (m_hbUpdater.hasChecked() ? "Выберите пакет Homebrew для обновления или переустановки" : "Проверка HB App Store...")
             : stTxt;
         ren.drawText(draw::ellipsize(line, m_fonts.micro, progStrip.width - 250.f),
                      {progStrip.x + 14.f, progStrip.center().y - 6.f}, &m_fonts.micro,
@@ -3308,12 +3309,12 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
     if (n == 0) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {card.x + 140.f, listTopY + 40.f, card.width - 280.f, 300.f},
-                                 busy ? "Scanning Installed Homebrew..."
-                                      : (m_hbFilterUpdatesOnly ? "Everything Is Up to Date!" : "No Matched Homebrew Packages"),
-                                 busy ? "Comparing /switch/**/*.nro against switch.cdn.fortheusers.org"
-                                      : (m_hbFilterUpdatesOnly ? "Press L or R to view all installed HB App Store apps."
-                                                               : "Press Y to force refresh the HB App Store catalog."),
-                                 busy ? nullptr : (m_hbFilterUpdatesOnly ? "L / R  Show All Apps" : "Y  Force Refresh"));
+                                 busy ? "Поиск установленного Homebrew..."
+                                      : (m_hbFilterUpdatesOnly ? "Все приложения обновлены" : "Совпадений в каталоге нет"),
+                                 busy ? "Сверяем /switch/**/*.nro с switch.cdn.fortheusers.org"
+                                      : (m_hbFilterUpdatesOnly ? "Нажмите L или R, чтобы увидеть все приложения HB App Store."
+                                                               : "Нажмите Y, чтобы заново загрузить каталог HB App Store."),
+                                 busy ? nullptr : (m_hbFilterUpdatesOnly ? "L / R  Все приложения" : "Y  Обновить список"));
     } else {
         constexpr float rowH = 62.f;
         const int kMaxVis = std::clamp(static_cast<int>((listBotY - listTopY) / rowH), 1, 7);
@@ -3346,9 +3347,9 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
             ren.drawText(draw::ellipsize(titleLine, m_fonts.body, rr.width - 390.f),
                          {rr.x + 52.f, rr.y + 8.f}, &m_fonts.body, pal.textPrimary);
 
-            std::string subLine = pkg.author.empty() ? pkg.installedPath : ("by " + pkg.author);
+            std::string subLine = pkg.author.empty() ? pkg.installedPath : ("автор: " + pkg.author);
             if (!pkg.lastError.empty()) {
-                subLine = "Error: " + pkg.lastError;
+                subLine = "Ошибка: " + pkg.lastError;
             } else {
                 const std::string szStr = formatKbSize(pkg.filesizeKb);
                 if (!szStr.empty()) subLine += "  •  " + szStr;
@@ -3373,9 +3374,9 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
                          &m_fonts.small, pkg.updateAvailable ? pal.accentMint : pal.textSecondary);
 
             const nxui::Rect badge{rr.right() - 98.f, rr.center().y - 13.f, 84.f, 26.f};
-            const char* bTxt = pkg.isProtected ? "PROTECTED"
-                             : pkg.updatedThisSession ? "UPDATED"
-                             : pkg.updateAvailable ? "UPDATE" : "CURRENT";
+            const char* bTxt = pkg.isProtected ? "ЗАЩИЩЁН"
+                             : pkg.updatedThisSession ? "ОБНОВЛЕНО"
+                             : pkg.updateAvailable ? "ОБНОВИТЬ" : "АКТУАЛЬНО";
             const nxui::Color bCol = pkg.isProtected ? pal.badgeTrophy
                                    : pkg.updatedThisSession ? nxui::Color(0x25D394FFu)
                                    : pkg.updateAvailable ? pal.accentMint : pal.textMuted;
@@ -3395,7 +3396,7 @@ void ChrysalisApp::renderHbUpdaterModal(nxui::Renderer& ren) {
         }
     }
 
-    ren.drawText("A / Tap: Update Package   •   X: Update All   •   Y: Force Refresh   •   L / R: Filter   •   B: Close",
+    ren.drawText("A / касание: обновить   •   X: обновить все   •   Y: загрузить список   •   L/R: фильтр   •   B: закрыть",
                  {card.x + 28.f, card.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -3432,10 +3433,10 @@ void ChrysalisApp::handleBackupsInput(const NavDirs& nav, float dt) {
             m_backupScroll = 0;
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.08f, 14);
-            showToast("Created backup snapshot: " + newId, 2.4f);
+            showToast("Создана резервная копия: " + newId, 2.4f);
         } else {
             m_audio.play(SoundId::Back);
-            showToast(err.empty() ? "Failed to create backup snapshot" : err, 2.8f);
+            showToast(err.empty() ? "Не удалось создать резервную копию" : err, 2.8f);
         }
     };
 
@@ -3470,17 +3471,17 @@ void ChrysalisApp::handleBackupsInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::X)) {
         const BackupEntry target = m_backupList[m_backupCursor];
         openConfirmModal(
-            "Delete Backup Snapshot?",
-            "Permanently delete \"" + target.label + "\" (" + target.dateLabel + ") from microSD?",
-            "Delete", true,
+            "Удалить резервную копию?",
+            "Безвозвратно удалить \"" + target.label + "\" (" + target.dateLabel + ") с microSD?",
+            "Удалить", true,
             [this, target]() {
                 std::string err;
                 if (m_backup.deleteBackup(target.id, &err)) {
                     m_backupList = m_backup.listBackups();
                     m_backupCursor = std::clamp(m_backupCursor, 0, std::max(0, static_cast<int>(m_backupList.size()) - 1));
-                    showToast("Deleted backup snapshot", 2.0f);
+                    showToast("Резервная копия удалена", 2.0f);
                 } else {
-                    showToast(err.empty() ? "Failed to delete backup" : err, 2.6f);
+                    showToast(err.empty() ? "Не удалось удалить копию" : err, 2.6f);
                 }
             });
         return;
@@ -3489,9 +3490,9 @@ void ChrysalisApp::handleBackupsInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::A) || touchAct) {
         const BackupEntry target = m_backupList[m_backupCursor];
         openConfirmModal(
-            "Restore Config Snapshot?",
-            "Restore \"" + target.label + "\" from " + target.dateLabel + "?\n\nChrysalis will automatically save a pre_restore backup of your current setup first.",
-            "Restore Now", false,
+            "Восстановить настройки?",
+            "Восстановить \"" + target.label + "\" от " + target.dateLabel + "?\n\nСначала Chrysalis сохранит текущие настройки в копии pre_restore.",
+            "Восстановить", false,
             [this, target]() {
                 // V1-H27: Flush pending config before pre_restore backup, then reload ALL subsystems!
                 m_cfg.saveSync();
@@ -3527,9 +3528,9 @@ void ChrysalisApp::handleBackupsInput(const NavDirs& nav, float dt) {
                     m_backupCursor = 0;
                     m_backupScroll = 0;
                     triggerHapticTick(0.10f, 16);
-                    showToast("Backup restored & settings reloaded!", 2.6f);
+                    showToast("Копия восстановлена, настройки загружены", 2.6f);
                 } else {
-                    showToast(err.empty() ? "Failed to restore backup" : err, 2.8f);
+                    showToast(err.empty() ? "Не удалось восстановить копию" : err, 2.8f);
                 }
             });
     }
@@ -3546,8 +3547,8 @@ void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSave,
                             {card.x + 38.f, card.y + 40.f}, pal.accentMint, 28.f);
-    ren.drawText("Config Backup & Restore", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
-    ren.drawText("Snapshots include config.json, folders, custom order & SteamGridDB game overrides",
+    ren.drawText("Резервные копии настроек", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
+    ren.drawText("Копия включает config.json, папки, порядок игр и ручной выбор игр в SteamGridDB",
                  {card.x + 64.f, card.y + 54.f}, &m_fonts.small, pal.textSecondary);
 
     m_backupCreateBtnRect = {card.right() - 242.f, card.y + 22.f, 214.f, 38.f};
@@ -3555,7 +3556,7 @@ void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kAdd,
                             {m_backupCreateBtnRect.x + 22.f, m_backupCreateBtnRect.center().y},
                             nxui::Color::white(), 20.f);
-    ren.drawText("Y  Create Snapshot",
+    ren.drawText("Y  Создать копию",
                  {m_backupCreateBtnRect.x + 40.f, m_backupCreateBtnRect.center().y - 8.f},
                  &m_fonts.small, nxui::Color::white());
 
@@ -3569,9 +3570,9 @@ void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
     if (n == 0) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {card.x + 140.f, listTopY + 46.f, card.width - 280.f, 300.f},
-                                 "No Config Snapshots Yet",
-                                 "Create a snapshot anytime to safely back up your Chrysalis layout, folders, favorites & API settings.",
-                                 "Y  Create Snapshot Now");
+                                 "Резервных копий пока нет",
+                                 "Сохраните расположение плиток, папки, избранное и настройки API в резервной копии.",
+                                 "Y  Создать копию");
     } else {
         constexpr float rowH = 62.f;
         const int kMaxVis = std::clamp(static_cast<int>((listBotY - listTopY) / rowH), 1, 7);
@@ -3602,7 +3603,7 @@ void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
             ren.drawText(draw::ellipsize(title, m_fonts.body, rr.width - 330.f),
                          {rr.x + 52.f, rr.y + 8.f}, &m_fonts.body, pal.textPrimary);
 
-            std::string meta = std::to_string(bk.fileCount) + (bk.fileCount == 1 ? " file  •  " : " files  •  ") +
+            std::string meta = std::to_string(bk.fileCount) + countForm(bk.fileCount, " файл  •  ", " файла  •  ", " файлов  •  ") +
                                LibraryManager::formatBytes(bk.totalBytes);
             ren.drawText(meta, {rr.x + 52.f, rr.y + 32.f}, &m_fonts.micro, pal.textMuted);
 
@@ -3611,8 +3612,8 @@ void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
                 const nxui::Rect pill{px - 116.f, rr.center().y - 12.f, 116.f, 24.f};
                 ren.drawRoundedRect(pill, pal.badgeTime.withAlpha(0.18f), 12.f);
                 ren.drawRoundedRectOutline(pill, pal.badgeTime, 12.f, 1.f);
-                nxui::Vec2 sz = m_fonts.micro.measure("SGDB Overrides");
-                ren.drawText("SGDB Overrides",
+                nxui::Vec2 sz = m_fonts.micro.measure("Выбор SGDB");
+                ren.drawText("Выбор SGDB",
                              {pill.center().x - sz.x * 0.5f, pill.center().y - sz.y * 0.5f - 0.5f},
                              &m_fonts.micro, pal.badgeTime);
                 px = pill.x - 10.f;
@@ -3621,8 +3622,8 @@ void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
                 const nxui::Rect pill{px - 72.f, rr.center().y - 12.f, 72.f, 24.f};
                 ren.drawRoundedRect(pill, pal.accentMint.withAlpha(0.18f), 12.f);
                 ren.drawRoundedRectOutline(pill, pal.accentMint, 12.f, 1.f);
-                nxui::Vec2 sz = m_fonts.micro.measure("Config");
-                ren.drawText("Config",
+                nxui::Vec2 sz = m_fonts.micro.measure("Настройки");
+                ren.drawText("Настройки",
                              {pill.center().x - sz.x * 0.5f, pill.center().y - sz.y * 0.5f - 0.5f},
                              &m_fonts.micro, pal.accentMint);
             }
@@ -3638,7 +3639,7 @@ void ChrysalisApp::renderBackupsModal(nxui::Renderer& ren) {
         }
     }
 
-    ren.drawText("A / Tap: Restore Snapshot   •   Y: Create Snapshot Now   •   X: Delete   •   B: Close",
+    ren.drawText("A / касание: восстановить   •   Y: создать копию   •   X: удалить   •   B: закрыть",
                  {card.x + 28.f, card.bottom() - 26.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -3771,7 +3772,7 @@ void ChrysalisApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
             ? m_lib.findByTitleId(pickedRow.titleId)
             : (!pickedRow.entryKey.empty() ? m_lib.findMutableByKey(pickedRow.entryKey) : nullptr);
         if (!target) {
-            showToast("This title is not currently installed on your Switch", 2.4f);
+            showToast("Игра не установлена на этой консоли", 2.4f);
             m_audio.play(SoundId::Back);
             return;
         }
@@ -3808,7 +3809,7 @@ void ChrysalisApp::handlePlaytimeChartInput(const NavDirs& nav, float dt) {
             triggerHapticTick();
             openDetailsForSelected(DetailsTab::ActivityLog);
         } else {
-            showToast("Title is currently hidden — unhide it from Settings", 2.4f);
+            showToast("Игра скрыта. Верните её через настройки", 2.4f);
             m_audio.play(SoundId::Back);
         }
     }
@@ -3825,7 +3826,7 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kBarChart,
                             {card.x + 38.f, card.y + 38.f}, pal.accentMint, 28.f);
-    ren.drawText("Playtime Insights", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
+    ren.drawText("Статистика игр", {card.x + 64.f, card.y + 20.f}, &m_fonts.title, pal.textPrimary);
 
     // V1-M30 & V1-L10: Auto-refresh only when statsRevision changes (zero per-frame PDM lock!)
     const uint64_t sRev = m_sys.statsRevision();
@@ -3842,18 +3843,18 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
 
     char sumBuf[160]{};
     if (m_playtimeRange == 0) {
-        std::snprintf(sumBuf, sizeof(sumBuf), "Total: %s   •   %zu Top Titles   •   %u Sessions",
+        std::snprintf(sumBuf, sizeof(sumBuf), "Всего: %s   •   Лучших игр: %zu   •   Сеансов: %u",
                       SystemInfo::formatDuration(dispTotalSec).c_str(),
                       m_playtimeTop.size(), overall.timesPlayed);
     } else {
-        std::snprintf(sumBuf, sizeof(sumBuf), "Last 7 Days: %s   •   %zu Active Titles",
+        std::snprintf(sumBuf, sizeof(sumBuf), "За 7 дней: %s   •   Игр: %zu",
                       SystemInfo::formatDuration(dispTotalSec).c_str(),
                       m_playtimeTop.size());
     }
     ren.drawText(sumBuf, {card.x + 64.f, card.y + 54.f}, &m_fonts.small, pal.textSecondary);
 
     // Top-right Range Switcher Pills (All-Time / Last 7 Days)
-    static constexpr const char* kRangeLbls[2] = {"All-Time", "Last 7 Days"};
+    static constexpr const char* kRangeLbls[2] = {"Всё время", "За 7 дней"};
     float rx = card.right() - 282.f;
     for (int r = 0; r < 2; ++r) {
         const nxui::Rect rr{rx, card.y + 22.f, 124.f, 34.f};
@@ -3877,9 +3878,9 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
     if (n == 0) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {card.x + 140.f, listTopY + 50.f, card.width - 280.f, 300.f},
-                                 m_playtimeRange == 1 ? "No Activity in Last 7 Days" : "No Playtime Data Yet",
-                                 "Play Switch titles or Tico retro ROMs and Chrysalis will automatically record your playtime here.",
-                                 m_playtimeRange == 1 ? "L / R  Switch to All-Time" : nullptr);
+                                 m_playtimeRange == 1 ? "За 7 дней запусков не было" : "Нет данных о времени в игре",
+                                 "Запускайте игры Switch или ROM через Tico. Chrysalis автоматически учтёт время в игре.",
+                                 m_playtimeRange == 1 ? "L / R  За всё время" : nullptr);
     } else {
         constexpr float rowH = 62.f;
         const int kMaxVis = std::clamp(static_cast<int>((listBotY - listTopY) / rowH), 1, 8);
@@ -3941,7 +3942,7 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
                     ? row.entryKey.substr(sep + 1) : row.entryKey;
             } else {
                 char tidBuf[32]{};
-                std::snprintf(tidBuf, sizeof(tidBuf), "Title %016lX", static_cast<unsigned long>(row.titleId));
+                std::snprintf(tidBuf, sizeof(tidBuf), "Игра %016lX", static_cast<unsigned long>(row.titleId));
                 title = tidBuf;
             }
             const float barX = ic.right() + 14.f;
@@ -3967,7 +3968,7 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
             ren.drawText(durStr, {rr.right() - dsz.x - 18.f, rr.y + 7.f},
                          &m_fonts.heading, foc ? pal.accentMint : pal.textPrimary);
 
-            std::string playsStr = std::to_string(row.playCount) + (row.playCount == 1 ? " play" : " plays");
+            std::string playsStr = std::to_string(row.playCount) + countForm(row.playCount, " запуск", " запуска", " запусков");
             nxui::Vec2 psz = m_fonts.micro.measure(playsStr);
             ren.drawText(playsStr, {rr.right() - psz.x - 18.f, rr.y + 33.f}, &m_fonts.micro, pal.textMuted);
         }
@@ -3982,7 +3983,7 @@ void ChrysalisApp::renderPlaytimeChartModal(nxui::Renderer& ren) {
         }
     }
 
-    ren.drawText("A / Tap: Open Game Details   •   L / R: All-Time / Last 7 Days   •   B: Close",
+    ren.drawText("A / касание: об игре   •   L / R: всё время / 7 дней   •   B: закрыть",
                  {card.x + 28.f, card.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -4124,7 +4125,7 @@ void ChrysalisApp::handleDockEditorInput(const NavDirs& nav, float dt) {
         invalidateSettingsRowsCache();
         m_audio.play(SoundId::Tab);
         triggerHapticTick(0.06f, 12);
-        showToast("Moved button to Slot " + std::to_string(m_dockEditSlot + 1), 1.5f);
+        showToast("Кнопка перемещена на позицию " + std::to_string(m_dockEditSlot + 1), 1.5f);
     };
 
     auto resetDefaults = [&]() {
@@ -4135,7 +4136,7 @@ void ChrysalisApp::handleDockEditorInput(const NavDirs& nav, float dt) {
         syncCursorToCurrentSlot();
         m_audio.play(SoundId::ToggleOn);
         triggerHapticTick(0.08f, 14);
-        showToast("Bottom Dock restored to Chrysalis defaults", 2.0f);
+        showToast("Исходный вид нижней панели восстановлен", 2.0f);
     };
 
     auto assignCurrentItem = [&](int itemIdx) {
@@ -4148,7 +4149,7 @@ void ChrysalisApp::handleDockEditorInput(const NavDirs& nav, float dt) {
             invalidateSettingsRowsCache();
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.07f, 14);
-            showToast("Dock Slot " + std::to_string(m_dockEditSlot + 1) + " -> " +
+            showToast("Позиция " + std::to_string(m_dockEditSlot + 1) + " -> " +
                       Config::dockActionName(kDockBuiltinActions[itemIdx]), 1.8f);
         } else {
             const int n = static_cast<int>(m_dockEditHomebrews.size());
@@ -4163,7 +4164,7 @@ void ChrysalisApp::handleDockEditorInput(const NavDirs& nav, float dt) {
             invalidateSettingsRowsCache();
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.07f, 14);
-            showToast("Dock Slot " + std::to_string(m_dockEditSlot + 1) + " -> " + hb.title, 1.8f);
+            showToast("Позиция " + std::to_string(m_dockEditSlot + 1) + " -> " + hb.title, 1.8f);
         }
     };
 
@@ -4263,8 +4264,8 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(card, pal.accentMint.withAlpha(0.70f), 24.f, 1.8f);
 
     // Header
-    ren.drawText("Bottom Dock Button Editor", {card.x + 28.f, card.y + 18.f}, &m_fonts.heading, pal.textPrimary);
-    ren.drawText("Select any of the 8 bottom dock slots, reorder with ZL / ZR, or redirect it to any Homebrew app.",
+    ren.drawText("Кнопки нижней панели", {card.x + 28.f, card.y + 18.f}, &m_fonts.heading, pal.textPrimary);
+    ren.drawText("Выберите одну из 8 кнопок, переместите её с помощью ZL / ZR или назначьте приложение Homebrew.",
                  {card.x + 28.f, card.y + 48.f}, &m_fonts.micro, pal.textMuted);
 
     // Top-right quick utility pills: Move Left | Move Right | Reset
@@ -4285,9 +4286,9 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
         const nxui::Vec2 sz = m_fonts.micro.measure(lbl);
         ren.drawText(lbl, {r.center().x - sz.x * 0.5f, r.center().y - sz.y * 0.5f - 0.5f}, &m_fonts.micro, fg);
     };
-    drawHeaderBtn(m_dockEditSwapLRect, "< Move Left",  m_dockEditSlot > 0, false);
-    drawHeaderBtn(m_dockEditSwapRRect, "Move Right >", m_dockEditSlot + 1 < Config::kDockSlotCount, false);
-    drawHeaderBtn(m_dockEditResetRect, "Y Reset",      true, true);
+    drawHeaderBtn(m_dockEditSwapLRect, "< Влево",  m_dockEditSlot > 0, false);
+    drawHeaderBtn(m_dockEditSwapRRect, "Вправо >", m_dockEditSlot + 1 < Config::kDockSlotCount, false);
+    drawHeaderBtn(m_dockEditResetRect, "Y Сброс",      true, true);
 
     // ── Live Visual 8-Button Dock Preview Strip ──────────────────────────────
     draw::DockRenderSlot renderSlots[Config::kDockSlotCount]{};
@@ -4338,10 +4339,10 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
 
     // Active Slot Assignment Summary Bar
     const auto& curCfg = m_cfg.dockSlots[m_dockEditSlot];
-    std::string curDesc = "Slot " + std::to_string(m_dockEditSlot + 1) + ":  ";
+    std::string curDesc = "Позиция " + std::to_string(m_dockEditSlot + 1) + ":  ";
     if (curCfg.action == DockAction::HomebrewApp) {
         curDesc += "Homebrew  •  " + (renderSlots[m_dockEditSlot].label.empty()
-                                      ? std::string("Custom App")
+                                      ? std::string("Своё приложение")
                                       : renderSlots[m_dockEditSlot].label);
     } else {
         curDesc += Config::dockActionName(curCfg.action);
@@ -4354,9 +4355,9 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
     const float tabY = card.y + 196.f;
     const float tabW = 246.f;
     const float tabH = 36.f;
-    const std::string hbTabLbl = "Homebrew Apps (" + std::to_string(m_dockEditHomebrews.size()) + ")";
+    const std::string hbTabLbl = "Приложения Homebrew (" + std::to_string(m_dockEditHomebrews.size()) + ")";
     const std::string tabLabels[2] = {
-        "Built-In Actions (" + std::to_string(kDockBuiltinCount) + ")",
+        "Встроенные действия (" + std::to_string(kDockBuiltinCount) + ")",
         hbTabLbl
     };
     const uint32_t tabGlyphs[2] = {draw::icon::kApps, draw::icon::kCode};
@@ -4377,7 +4378,7 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
     }
 
     // Gentle anti-lockout tip on right side of tab row
-    const char* tipNote = "Tip: Settings is always accessible via [R] Quick Controls";
+    const char* tipNote = "Настройки всегда доступны на панели [R]";
     const nxui::Vec2 tnsz = m_fonts.micro.measure(tipNote);
     ren.drawText(tipNote, {card.right() - 28.f - tnsz.x, tabY + (tabH - tnsz.y) * 0.5f},
                  &m_fonts.micro, pal.textMuted);
@@ -4394,9 +4395,9 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
     if (totalCount == 0) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {card.x + 28.f, listTopY, card.width - 56.f, rowH * kDockEditMaxVis},
-                                 "No Homebrew Apps Found",
-                                 "Place .nro homebrew apps inside sdmc:/switch/ to pin them to the bottom dock.",
-                                 "Switch to Built-In Actions with Left / Right");
+                                 "Приложения Homebrew не найдены",
+                                 "Чтобы закрепить приложения .nro на панели, поместите их в sdmc:/switch/ на карте SD.",
+                                 "← / → — встроенные действия");
     } else {
         for (int vis = 0; vis < kDockEditMaxVis; ++vis) {
             const int idx = m_dockEditScroll + vis;
@@ -4456,8 +4457,8 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
             if (isAssigned) {
                 const nxui::Rect badge{rr.right() - 96.f, rr.center().y - 12.f, 82.f, 24.f};
                 ren.drawRoundedRect(badge, pal.accentMint, 12.f);
-                const nxui::Vec2 bsz = m_fonts.micro.measure("ASSIGNED");
-                ren.drawText("ASSIGNED", {badge.center().x - bsz.x * 0.5f, badge.center().y - bsz.y * 0.5f - 0.5f},
+                const nxui::Vec2 bsz = m_fonts.micro.measure("НАЗНАЧЕНО");
+                ren.drawText("НАЗНАЧЕНО", {badge.center().x - bsz.x * 0.5f, badge.center().y - bsz.y * 0.5f - 0.5f},
                              &m_fonts.micro, nxui::Color::white());
             }
         }
@@ -4476,12 +4477,12 @@ void ChrysalisApp::renderDockEditorModal(nxui::Renderer& ren) {
     const float hintY = card.bottom() - 40.f;
     float hx = card.x + 28.f;
     float hw = 0.f;
-    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "L/R", "Select Slot", &hw); hx += hw + 10.f;
-    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "ZL",  "Move Left",   &hw); hx += hw + 10.f;
-    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "ZR",  "Move Right",  &hw); hx += hw + 10.f;
-    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "A",   "Assign",      &hw); hx += hw + 10.f;
-    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "Y",   "Reset",       &hw); hx += hw + 10.f;
-    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "B",   "Done");
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "L/R", "Позиция", &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "ZL",  "Влево",   &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "ZR",  "Вправо",  &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "A",   "Назначить",      &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "Y",   "Сброс",       &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hintY, "B",   "Готово");
 }
 
 } // namespace chrysalis

@@ -89,18 +89,18 @@ Http::Response Call(const std::string& method, const std::string& path, const st
 }
 
 std::string ErrorText(const Http::Response& r) {
-    if (!r.error.empty()) return "Network error: " + r.error;
+    if (!r.error.empty()) return "Ошибка сети: " + r.error;
     if (auto doc = J::Parse(r.body)) {
         yyjson_val* root = J::Root(doc);
         std::string msg = J::S(root, "message");
         if (J::Get(root, "captcha_key"))
-            return "Discord is asking for a CAPTCHA, which HomeNX can't solve. Use \"Add a user session token\" instead.";
+            return "Discord требует CAPTCHA, которую нельзя пройти здесь. Выберите \"Войти по токену\".";
         if (!msg.empty()) return msg;
     }
-    if (r.status == 401) return "This account's token is no longer valid.";
-    if (r.status == 403) return "You don't have permission to do that.";
-    if (r.status == 429) return "You're being rate limited. Try again in a moment.";
-    return Str::Format("Discord returned HTTP %ld.", r.status);
+    if (r.status == 401) return "Токен аккаунта больше не действует.";
+    if (r.status == 403) return "Недостаточно прав для этого действия.";
+    if (r.status == 429) return "Слишком много запросов. Повторите позже.";
+    return Str::Format("Ответ Discord: HTTP %ld.", r.status);
 }
 
 void FetchMessages(Snowflake channel, Snowflake before, int limit,

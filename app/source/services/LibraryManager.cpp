@@ -1,3 +1,4 @@
+#include "core/RussianText.hpp"
 #include "services/LibraryManager.hpp"
 #include "core/WorkerAffinity.hpp"
 #include <switchu/control_cache.hpp>
@@ -1248,9 +1249,9 @@ void LibraryManager::rebuildFolders() {
     };
 
     // Core Chrysalis colored tabbed folders
-    addFolder("fav",    "Favorites",     0xFF6B8BFFu, 0xE8476EFFu, 0xE87Du);
+    addFolder("fav",    "Избранное",     0xFF6B8BFFu, 0xE8476EFFu, 0xE87Du);
     addFolder("switch", "Switch",        0xFF9F48FFu, 0xEE7520FFu, 0xEA28u);
-    addFolder("retro",  "Ports & Retro", 0xFFD04DFFu, 0xF0A61EFFu, 0xE338u);
+    addFolder("retro",  "Порты и ретро", 0xFFD04DFFu, 0xF0A61EFFu, 0xE338u);
 
     // Dynamic per-console Tico folders (only created for systems that have ROMs on SD!)
     std::set<std::string> ticoSystems;
@@ -2616,8 +2617,8 @@ void LibraryManager::rebuildCustomFolders(const Config& cfg) {
 }
 
 std::string LibraryManager::folderTitleForId(const std::string& folderId, const Config* cfg) const {
-    if (folderId.empty()) return "All Games";
-    if (folderId == "hidden") return "Hidden Titles";
+    if (folderId.empty()) return "Все игры";
+    if (folderId == "hidden") return "Скрытые игры";
     for (const auto& f : m_folders) {
         if (f->folderId == folderId) return f->title;
     }
@@ -2690,13 +2691,13 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
 
     // Instant Search mode (Tier A): search across ALL non-folder entries!
     if (!searchFilter.empty()) {
-        const std::string qLow = toLowerStr(searchFilter);
+        const std::string qLow = foldSearchText(searchFilter);
         for (auto& e : m_items) {
             if (e->kind == EntryKind::Folder) continue;
             if (e->kind == EntryKind::HomebrewNro && e->hasForwarder) continue;
-            const std::string nm = toLowerStr(displayTitle(*e, cfg));
-            const std::string pl = toLowerStr(e->platform);
-            const std::string pb = toLowerStr(e->publisher);
+            const std::string nm = foldSearchText(displayTitle(*e, cfg));
+            const std::string pl = foldSearchText(e->displayPlatform());
+            const std::string pb = foldSearchText(e->publisher);
             if (nm.find(qLow) != std::string::npos ||
                 pl.find(qLow) != std::string::npos ||
                 pb.find(qLow) != std::string::npos) {
@@ -2922,7 +2923,7 @@ std::string LibraryManager::launchEntry(const LibraryEntry& entry, bool& outShou
 
     if (entry.kind == EntryKind::TicoRom && !entry.romPath.empty()) {
         if (entry.nroPath.empty()) {
-            return "No Tico core installed for " + entry.platform;
+            return "Не установлено ядро Tico для " + entry.displayPlatform();
         }
         std::string safeTitle = entry.title;
         for (char& c : safeTitle) {
@@ -2936,7 +2937,7 @@ std::string LibraryManager::launchEntry(const LibraryEntry& entry, bool& outShou
             outShouldExit = true;
             return {};
         }
-        return "Could not launch Tico module (" + entry.ticoSystem + ")";
+        return "Ошибка запуска модуля Tico (" + entry.ticoSystem + ")";
     }
 
     if (entry.kind == EntryKind::HomebrewNro && !entry.nroPath.empty()) {
@@ -2946,35 +2947,35 @@ std::string LibraryManager::launchEntry(const LibraryEntry& entry, bool& outShou
             outShouldExit = true;
             return {};
         }
-        return "Could not chainload NRO (launch from hbmenu/Sphaira)";
+        return "Сбой запуска NRO. Запустите из hbmenu/Sphaira";
     }
 
     if (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0) {
 #ifdef CHRYSALIS_QLAUNCH
-        return "Launching via qlaunch...";
+        return "Запуск через QLaunch...";
 #else
         Result rc = appletRequestLaunchApplication(entry.titleId, nullptr);
         if (R_SUCCEEDED(rc)) {
             outShouldExit = true;
             return {};
         }
-        return "Preview .nro mode: Switch game launching unlocks in Phase 2 qlaunch!";
+        return "Демонстрационный режим .nro. Для запуска игр Switch нужен QLaunch";
 #endif
     }
 
-    return "Nothing to launch";
+    return "Нечего запускать";
 }
 
 std::string LibraryManager::formatBytes(uint64_t bytes) {
     char buf[48]{};
     if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
-        std::snprintf(buf, sizeof(buf), "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+        std::snprintf(buf, sizeof(buf), "%.2f ГБ", bytes / (1024.0 * 1024.0 * 1024.0));
     } else if (bytes >= 1024ULL * 1024ULL) {
-        std::snprintf(buf, sizeof(buf), "%.1f MB", bytes / (1024.0 * 1024.0));
+        std::snprintf(buf, sizeof(buf), "%.1f МБ", bytes / (1024.0 * 1024.0));
     } else if (bytes >= 1024ULL) {
-        std::snprintf(buf, sizeof(buf), "%.1f KB", bytes / 1024.0);
+        std::snprintf(buf, sizeof(buf), "%.1f КБ", bytes / 1024.0);
     } else {
-        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+        std::snprintf(buf, sizeof(buf), "%llu Б", static_cast<unsigned long long>(bytes));
     }
     return buf;
 }
@@ -3192,12 +3193,12 @@ std::string LibraryManager::deleteSoftware(const LibraryEntry& entry) {
     if (entry.kind == EntryKind::SwitchTitle && entry.titleId != 0) {
         const auto info = querySoftwareInfo(entry);
         if (info.isGameCard) {
-            return "Game Card software cannot be deleted from console.";
+            return "Нельзя удалить с консоли игру на карте.";
         }
         Result rc = nsDeleteApplicationCompletely(entry.titleId);
         if (R_FAILED(rc)) {
-            char buf[96]{};
-            std::snprintf(buf, sizeof(buf), "Delete failed (0x%08X) — may require Title Takeover/qlaunch.", rc);
+            char buf[160]{};
+            std::snprintf(buf, sizeof(buf), "Ошибка удаления (0x%08X). Может потребоваться Title Takeover/QLaunch.", rc);
             return buf;
         }
         invalidateSoftwareInfo(entry.key);
@@ -3226,7 +3227,7 @@ std::string LibraryManager::deleteSoftware(const LibraryEntry& entry) {
             rebuildFolders();
             return {};
         }
-        return "Could not delete ROM file from SD card.";
+        return "Не удалось удалить ROM с SD.";
     }
 
     // H7 FIX: Allow deleting Homebrew .nro files cleanly too!
@@ -3245,20 +3246,20 @@ std::string LibraryManager::deleteSoftware(const LibraryEntry& entry) {
             rebuildFolders();
             return {};
         }
-        return "Could not delete Homebrew NRO from SD card.";
+        return "Не удалось удалить NRO Homebrew с SD.";
     }
-    return "Cannot delete this item type.";
+    return "Этот тип данных удалить нельзя.";
 }
 
 std::string LibraryManager::deleteSaveData(uint64_t titleId, const AccountUid* specificUid) {
-    if (titleId == 0) return "No Switch save data for this title.";
+    if (titleId == 0) return "Для этой игры нет сохранений Switch.";
 
     AccountUid uid{};
     const bool hasUid = resolveActiveAccountUid(uid, specificUid);
 
     // H7 FIX: NEVER delete all users' saves if we couldn't identify an active AccountUid!
     if (!hasUid) {
-        return "Could not identify active user profile — aborted to protect other users' saves.";
+        return "Профиль не определён. Чтобы не стереть чужие сохранения, удаление отменено.";
     }
 
     FsSaveDataInfoReader reader{};
@@ -3271,7 +3272,7 @@ std::string LibraryManager::deleteSaveData(uint64_t titleId, const AccountUid* s
     filter.attr.uid = uid;
 
     Result rc = fsOpenSaveDataInfoReaderWithFilter(&reader, FsSaveDataSpaceId_User, &filter);
-    if (R_FAILED(rc)) return "Could not query save data.";
+    if (R_FAILED(rc)) return "Не удалось запросить сохранения.";
 
     std::vector<u64> saveIds;
     FsSaveDataInfo info{};
@@ -3281,7 +3282,7 @@ std::string LibraryManager::deleteSaveData(uint64_t titleId, const AccountUid* s
     }
     fsSaveDataInfoReaderClose(&reader);
 
-    if (saveIds.empty()) return "No save data found for this user.";
+    if (saveIds.empty()) return "У пользователя нет сохранений.";
 
     int deleted = 0;
     Result lastErr = 0;
@@ -3292,7 +3293,7 @@ std::string LibraryManager::deleteSaveData(uint64_t titleId, const AccountUid* s
     }
     if (deleted == 0) {
         char buf[96]{};
-        std::snprintf(buf, sizeof(buf), "Save delete failed (0x%08X).", lastErr);
+        std::snprintf(buf, sizeof(buf), "Ошибка удаления сохранений (0x%08X).", lastErr);
         return buf;
     }
     return {};
@@ -3306,7 +3307,7 @@ void LibraryManager::startMoveSoftware(uint64_t titleId, bool toSdCard) {
         m_moveStatus = SoftwareMoveStatus{};
         m_moveStatus.active = true;
         m_moveStatus.titleId = titleId;
-        m_moveStatus.message = toSdCard ? "Moving software to microSD Card..." : "Moving software to System Memory...";
+        m_moveStatus.message = toSdCard ? "Перенос на microSD..." : "Перенос в память консоли...";
     }
     if (m_moveThread.joinable()) m_moveThread.join();
     m_moveThread = std::thread([this, titleId, toSdCard]() {
@@ -3321,10 +3322,10 @@ void LibraryManager::startMoveSoftware(uint64_t titleId, bool toSdCard) {
             char tidHex[20]{};
             std::snprintf(tidHex, sizeof(tidHex), "%016lX", static_cast<unsigned long>(titleId));
             invalidateSoftwareInfo(tidHex);
-            m_moveStatus.message = toSdCard ? "Moved to microSD Card!" : "Moved to System Memory!";
+            m_moveStatus.message = toSdCard ? "Перенесено на microSD" : "Перенесено в память консоли";
         } else {
             char buf[96]{};
-            std::snprintf(buf, sizeof(buf), "Move failed (0x%08X — check free space).", rc);
+            std::snprintf(buf, sizeof(buf), "Ошибка переноса (0x%08X). Проверьте свободное место.", rc);
             m_moveStatus.message = buf;
         }
     });

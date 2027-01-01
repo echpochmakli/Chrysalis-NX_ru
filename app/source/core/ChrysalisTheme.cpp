@@ -243,8 +243,8 @@ void ChrysalisTheme::scanPacks() {
 
     ThemePackInfo builtin;
     builtin.id = "";
-    builtin.name = "Chrysalis Default";
-    builtin.author = "Built-in";
+    builtin.name = "Стандартная Chrysalis";
+    builtin.author = "Встроенная";
     m_packs.push_back(builtin);
 
     std::error_code ec;

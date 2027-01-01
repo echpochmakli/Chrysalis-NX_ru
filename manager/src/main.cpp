@@ -2,6 +2,7 @@
 // Uses pure libnx consoleInit (zero GPU/font/RomFS dependencies) so it works reliably
 // even from Applet Mode or recovery situations!
 #include <switch.h>
+#include "ConsoleRu.hpp"
 #include <switchu/hekate_rtc.hpp>
 #include <malloc.h>
 #include <cstdio>
@@ -165,13 +166,13 @@ bool hasMenuExefsInstalled() {
 }
 
 std::string detectActiveHome() {
-    if (!fileExists(kActiveNsp)) return "Stock Horizon OS (Custom HOME Disabled)";
+    if (!fileExists(kActiveNsp)) return "Штатная Horizon OS (стороннее меню HOME отключено)";
     const char* chBak = resolveChrysalisBackup();
     const char* pvBak = resolvePrevQlaunchBackup();
-    if (chBak && filesHaveSameContent(kActiveNsp, chBak)) return "Chrysalis-NX (Active)";
-    if (pvBak && filesHaveSameContent(kActiveNsp, pvBak)) return "Previous QLaunch Backup (Active)";
+    if (chBak && filesHaveSameContent(kActiveNsp, chBak)) return "Chrysalis-NX (активно)";
+    if (pvBak && filesHaveSameContent(kActiveNsp, pvBak)) return "Предыдущее меню QLaunch (активно)";
     const uint64_t curSz = fileSize(kActiveNsp);
-    return "Custom QLaunch (" + std::to_string(curSz / 1024) + " KiB)";
+    return "Стороннее меню QLaunch (" + std::to_string(curSz / 1024) + " КиБ)";
 }
 
 int readStrikes() {
@@ -256,23 +257,28 @@ bool rebootToHekateNow() {
 
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
-    consoleInit(NULL);
+    PrintConsole* console = consoleInit(NULL);
+    auto printLine = [console](const char* format, auto... args) {
+        char line[512];
+        std::snprintf(line, sizeof(line), format, args...);
+        recovery::print(console, line);
+    };
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
 
     int cursor = 0;
-    std::string statusMsg = "Ready. Use D-Pad Up/Down and press A to apply an action.";
+    std::string statusMsg = "Выберите действие кнопками вверх/вниз и нажмите A.";
 
     const char* labels[] = {
-        "1. Enable Chrysalis as Default HOME Menu",
-        "2. Restore Previous QLaunch Backup",
-        "3. Disable Custom HOME (Revert to Stock Horizon OS)",
-        "4. Toggle Safe Mode (recovery.flag)",
-        "5. Clear Boot Strikes, Chainloader Flags & Restore hbmenu.nro",
-        "6. Reboot Console Now",
-        "7. Reboot to Hekate Menu",
-        "8. Exit Chrysalis Manager",
+        "1. Сделать Chrysalis основным меню HOME",
+        "2. Восстановить предыдущее меню QLaunch из копии",
+        "3. Отключить стороннее меню HOME и вернуть штатную Horizon OS",
+        "4. Включить или выключить безопасный режим (recovery.flag)",
+        "5. Сбросить счётчик сбоев и флаги загрузчика, вернуть hbmenu.nro",
+        "6. Перезагрузить консоль сейчас",
+        "7. Перезагрузить в меню Hekate",
+        "8. Выйти из Chrysalis Manager",
     };
     constexpr int kCount = 8;
 
@@ -291,9 +297,9 @@ int main(int argc, char** argv) {
                 case 0: { // Enable Chrysalis-NX
                     const char* bak = resolveChrysalisBackup();
                     if (!bak) {
-                        statusMsg = "ERROR: Daemon backup missing (" + std::string(kChrysalisBackup) + ")";
+                        statusMsg = "Ошибка: нет копии службы (" + std::string(kChrysalisBackup) + ")";
                     } else if (!hasMenuExefsInstalled()) {
-                        statusMsg = "ERROR: Menu ExeFS missing (/switch/ChrysalisNX/bin/menu/main + main.npdm)!";
+                        statusMsg = "Нет ExeFS меню (/switch/ChrysalisNX/bin/menu/main + main.npdm)!";
                     } else {
                         // Auto-backup any pre-existing custom QLaunch (e.g. SwitchU/CardsNX/uLaunch) before replacing!
                         bool backedUpPrev = false;
@@ -303,7 +309,7 @@ int main(int argc, char** argv) {
                             backedUpPrev = copyFileAtomic(kActiveNsp, kPrevQlaunchBackup);
                             if (!backedUpPrev) {
                                 backupAborted = true;
-                                statusMsg = "ERROR: Failed to back up previous QLaunch — aborting Enable!";
+                                statusMsg = "Сбой копирования прежнего QLaunch. Включение отменено!";
                             }
                         }
                         if (!backupAborted) {
@@ -311,10 +317,10 @@ int main(int argc, char** argv) {
                                 fs::remove(kStrikesFile, ec);
                                 fsdevCommitDevice("sdmc");
                                 statusMsg = backedUpPrev
-                                    ? "SUCCESS: Previous QLaunch backed up & Chrysalis activated! Choose Option 6 to Reboot."
-                                    : "SUCCESS: Chrysalis activated! Choose Option 6 to Reboot.";
+                                    ? "Копия QLaunch создана, Chrysalis включено. Перезапуск: пункт 6."
+                                    : "Chrysalis включено. Для перезагрузки выберите пункт 6.";
                             } else {
-                                statusMsg = "ERROR: Failed to copy Chrysalis exefs.nsp!";
+                                statusMsg = "Ошибка копирования exefs.nsp Chrysalis!";
                             }
                         }
                     }
@@ -323,12 +329,12 @@ int main(int argc, char** argv) {
                 case 1: { // Restore Previous QLaunch Backup
                     const char* prev = resolvePrevQlaunchBackup();
                     if (!prev) {
-                        statusMsg = "ERROR: No previous QLaunch backup found.";
+                        statusMsg = "Копия предыдущего QLaunch не найдена.";
                     } else if (copyFileAtomic(prev, kActiveNsp)) {
                         fsdevCommitDevice("sdmc");
-                        statusMsg = "SUCCESS: Previous QLaunch restored! Choose Option 6 to Reboot.";
+                        statusMsg = "QLaunch восстановлено. Для перезагрузки выберите пункт 6.";
                     } else {
-                        statusMsg = "ERROR: Failed to restore previous QLaunch exefs.nsp!";
+                        statusMsg = "Не удалось восстановить exefs.nsp предыдущего QLaunch!";
                     }
                     break;
                 }
@@ -338,10 +344,10 @@ int main(int argc, char** argv) {
                         ec.clear();
                         fs::rename(kActiveNsp, kDisabledNsp, ec);
                         fsdevCommitDevice("sdmc");
-                        statusMsg = !ec ? "SUCCESS: Custom HOME disabled! Reboot for Stock Horizon OS."
-                                        : "ERROR: Could not rename exefs.nsp!";
+                        statusMsg = !ec ? "Стороннее меню отключено. Перезапустите для входа в Horizon OS."
+                                        : "Не удалось переименовать exefs.nsp!";
                     } else {
-                        statusMsg = "Already using Stock Horizon OS (exefs.nsp not active).";
+                        statusMsg = "Уже используется Horizon OS (exefs.nsp неактивен).";
                     }
                     break;
                 case 3: // Toggle recovery.flag
@@ -349,12 +355,12 @@ int main(int argc, char** argv) {
                     if (fileExists(kRecoveryFlag)) {
                         fs::remove(kRecoveryFlag, ec);
                         fsdevCommitDevice("sdmc");
-                        statusMsg = "Safe Mode DISABLED (recovery.flag removed).";
+                        statusMsg = "Безопасный режим отключён (recovery.flag удалён).";
                     } else {
                         std::ofstream f(kRecoveryFlag, std::ios::binary | std::ios::trunc);
                         f.close();
                         fsdevCommitDevice("sdmc");
-                        statusMsg = "Safe Mode ENABLED (Discord/SGDB/BGM paused on next boot).";
+                        statusMsg = "Безопасный режим включён. При старте без Discord, SGDB и музыки.";
                     }
                     break;
                 case 4: // Clear strikes + chainloader flags + restore hbmenu
@@ -387,17 +393,17 @@ int main(int argc, char** argv) {
                         }
                     }
                     fsdevCommitDevice("sdmc");
-                    statusMsg = "Cleared strikes, chainloader flags & restored original hbmenu.nro (if swapped).";
+                    statusMsg = "Сбои и флаги сброшены. Подмена hbmenu.nro отменена, если была.";
                     break;
                 case 5: // Reboot Console
                     fsdevCommitDevice("sdmc");
                     statusMsg = spsmRebootNow()
-                        ? "Reboot requested..."
-                        : "ERROR: spsmShutdown(true) failed!";
+                        ? "Запрошена перезагрузка..."
+                        : "Ошибка вызова spsmShutdown(true)!";
                     break;
                 case 6: // Reboot to Hekate
                     if (!rebootToHekateNow()) {
-                        statusMsg = "ERROR: Hekate payload/RTC request failed (check bootloader/update.bin).";
+                        statusMsg = "Ошибка запуска Hekate (payload/RTC). Проверьте bootloader/update.bin.";
                     }
                     break;
                 case 7:
@@ -409,30 +415,30 @@ int main(int argc, char** argv) {
         if (dirty) {
             dirty = false;
             consoleClear();
-            std::printf("\x1b[1;36m============================================================\x1b[0m\n");
-            std::printf("\x1b[1;32m              CHRYSALIS-NX HOME MENU MANAGER\x1b[0m\n");
-            std::printf("\x1b[1;36m============================================================\x1b[0m\n\n");
+            printLine("\x1b[1;36m============================================================\x1b[0m\n");
+            printLine("\x1b[1;32m              CHRYSALIS-NX: УПРАВЛЕНИЕ МЕНЮ HOME\x1b[0m\n");
+            printLine("\x1b[1;36m============================================================\x1b[0m\n\n");
 
-            std::printf("  Active HOME Menu : \x1b[1;33m%s\x1b[0m\n", detectActiveHome().c_str());
-            std::printf("  Chrysalis Backup : %s   (Menu ExeFS: %s)\n",
-                        resolveChrysalisBackup() ? "\x1b[32mPresent\x1b[0m" : "\x1b[31mMissing\x1b[0m",
-                        hasMenuExefsInstalled() ? "\x1b[32mOK\x1b[0m" : "\x1b[31mMissing\x1b[0m");
-            std::printf("  Previous Backup  : %s\n", resolvePrevQlaunchBackup() ? "\x1b[32mPresent\x1b[0m" : "\x1b[33mNot Found\x1b[0m");
-            std::printf("  Safe Mode Flag   : %s\n", fileExists(kRecoveryFlag) ? "\x1b[33mENABLED (recovery.flag)\x1b[0m" : "Off");
-            std::printf("  Boot Strikes     : %d / 3\n\n", readStrikes());
+            printLine("  Активное меню HOME : \x1b[1;33m%s\x1b[0m\n", detectActiveHome().c_str());
+            printLine("  Копия Chrysalis    : %s   (ExeFS меню: %s)\n",
+                        resolveChrysalisBackup() ? "\x1b[32mЕсть\x1b[0m" : "\x1b[31mНет\x1b[0m",
+                        hasMenuExefsInstalled() ? "\x1b[32mOK\x1b[0m" : "\x1b[31mНет\x1b[0m");
+            printLine("  Предыдущая копия   : %s\n", resolvePrevQlaunchBackup() ? "\x1b[32mЕсть\x1b[0m" : "\x1b[33mНе найдена\x1b[0m");
+            printLine("  Безопасный режим   : %s\n", fileExists(kRecoveryFlag) ? "\x1b[33mВКЛ (recovery.flag)\x1b[0m" : "Выкл.");
+            printLine("  Сбои при запуске   : %d / 3\n\n", readStrikes());
 
             for (int i = 0; i < kCount; ++i) {
                 if (i == cursor) {
-                    std::printf("  \x1b[1;32m> %s\x1b[0m\n", labels[i]);
+                    printLine("  \x1b[1;32m> %s\x1b[0m\n", labels[i]);
                 } else {
-                    std::printf("    %s\n", labels[i]);
+                    printLine("    %s\n", labels[i]);
                 }
             }
 
-            std::printf("\n\x1b[36m------------------------------------------------------------\x1b[0m\n");
-            std::printf("  Status: \x1b[1;37m%s\x1b[0m\n", statusMsg.c_str());
-            std::printf("\x1b[36m------------------------------------------------------------\x1b[0m\n");
-            std::printf("  [Up/Down] Select   [A] Confirm   [B / +] Exit\n");
+            printLine("\n\x1b[36m------------------------------------------------------------\x1b[0m\n");
+            printLine("  Статус: \x1b[1;37m%s\x1b[0m\n", statusMsg.c_str());
+            printLine("\x1b[36m------------------------------------------------------------\x1b[0m\n");
+            printLine("  [Вверх/вниз] Выбор   [A] Подтвердить   [B / +] Выход\n");
             consoleUpdate(NULL);
         }
     }

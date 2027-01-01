@@ -37,7 +37,7 @@ struct SocialEntry {
 
 struct SocialSnapshot {
     bool discordConnected = false;
-    std::string discordStatusText = "Not linked";
+    std::string discordStatusText = "Нет связи";
     std::string lastBroadcastGame;
     int onlineCount = 0;
     int unreadCount = 0;

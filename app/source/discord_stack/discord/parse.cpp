@@ -134,24 +134,24 @@ std::string SystemText(const Message& m, yyjson_val* v) {
         return u.DisplayName();
     };
     switch (m.type) {
-        case 1: return "added " + firstMention() + " to the group.";
+        case 1: return "добавляет " + firstMention() + " в группу.";
         case 2: {
             std::string who = firstMention();
-            return who == m.author.DisplayName() ? "left the group." : "removed " + who + " from the group.";
+            return who == m.author.DisplayName() ? "покидает группу." : "удаляет " + who + " из группы.";
         }
-        case 3: return "started a call.";
-        case 4: return "changed the channel name: " + m.content;
-        case 5: return "changed the channel icon.";
-        case 6: return "pinned a message to this channel.";
-        case 7: return "joined the server.";
-        case 8: return "just boosted the server!";
-        case 9: return "just boosted the server! It reached Level 1!";
-        case 10: return "just boosted the server! It reached Level 2!";
-        case 11: return "just boosted the server! It reached Level 3!";
-        case 12: return "added " + m.content + " to this channel.";
-        case 18: return "started a thread: " + m.content;
-        case 24: return "AutoMod blocked a message.";
-        case 46: return "a poll has closed.";
+        case 3: return "начинает звонок.";
+        case 4: return "меняет название канала: " + m.content;
+        case 5: return "меняет значок канала.";
+        case 6: return "закрепляет сообщение.";
+        case 7: return "присоединяется к серверу.";
+        case 8: return "усиливает сервер!";
+        case 9: return "усиливает сервер до уровня 1!";
+        case 10: return "усиливает сервер до уровня 2!";
+        case 11: return "усиливает сервер до уровня 3!";
+        case 12: return "добавляет " + m.content + " в этот канал.";
+        case 18: return "создаёт ветку: " + m.content;
+        case 24: return "AutoMod заблокировал сообщение.";
+        case 46: return "опрос завершён.";
         default: return "";
     }
 }

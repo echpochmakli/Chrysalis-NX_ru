@@ -182,16 +182,16 @@ std::string sanitizeLabel(const std::string& raw) {
 
 const char* monthShort(int mon1to12) {
     static constexpr const char* kM[12] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        "янв", "фев", "мар", "апр", "май", "июн",
+        "июл", "авг", "сен", "окт", "ноя", "дек"
     };
     return (mon1to12 >= 1 && mon1to12 <= 12) ? kM[mon1to12 - 1] : "---";
 }
 
 std::string formatLocalDateLabel(uint64_t utcSec) {
-    if (utcSec == 0) return "Unknown date";
+    if (utcSec == 0) return "Дата неизвестна";
     std::tm tmBuf{};
-    if (!chrysalis::clock::toLocalTm(utcSec, tmBuf)) return "Unknown date";
+    if (!chrysalis::clock::toLocalTm(utcSec, tmBuf)) return "Дата неизвестна";
     int hr12 = tmBuf.tm_hour % 12;
     if (hr12 == 0) hr12 = 12;
     char buf[48]{};
@@ -370,7 +370,7 @@ bool BackupService::createBackupInternal(const std::string& label,
 
     const auto sources = discoverSnapshotSources();
     if (sources.empty()) {
-        if (outError) *outError = "No Chrysalis configuration files found to back up.";
+        if (outError) *outError = "Нет настроек Chrysalis для копирования.";
         return false;
     }
 
@@ -381,7 +381,7 @@ bool BackupService::createBackupInternal(const std::string& label,
     std::error_code ec;
     fs::create_directories(kBackupsRoot, ec);
     if (ec) {
-        if (outError) *outError = "Failed to create backups directory on SD.";
+        if (outError) *outError = "Не удалось создать папку копий на SD.";
         return false;
     }
 
@@ -397,7 +397,7 @@ bool BackupService::createBackupInternal(const std::string& label,
     ec.clear();
     fs::create_directories(backupDir, ec);
     if (ec) {
-        if (outError) *outError = "Failed to create snapshot directory on SD.";
+        if (outError) *outError = "Не удалось создать папку снимка на SD.";
         return false;
     }
 
@@ -416,7 +416,7 @@ bool BackupService::createBackupInternal(const std::string& label,
         uint64_t bytes = 0;
         if (!copyFileBuffered(src.sourcePath, dstFile.string(), &bytes)) {
             fs::remove_all(backupDir, ec);
-            if (outError) *outError = std::string("Failed to snapshot ") + src.backupFilename;
+            if (outError) *outError = std::string("Не удалось сохранить копию: ") + src.backupFilename;
             return false;
         }
         totalBytes += bytes;
@@ -435,12 +435,12 @@ bool BackupService::createBackupInternal(const std::string& label,
     if (!writeTextAtomic((backupDir / "manifest.json").string(),
                          manifest.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n")) {
         fs::remove_all(backupDir, ec);
-        if (outError) *outError = "Failed to write backup manifest.";
+        if (outError) *outError = "Ошибка записи описания копии.";
         return false;
     }
 
     if (commitSd && !switchu::commitSdCard("backup_create")) {
-        if (outError) *outError = "Failed to commit backup snapshot to SD.";
+        if (outError) *outError = "Не удалось завершить запись копии на SD.";
         return false;
     }
     if (outId) *outId = finalId;
@@ -548,14 +548,14 @@ std::vector<BackupEntry> BackupService::listBackups() const {
 bool BackupService::restoreBackup(const std::string& id, std::string* outError) const {
     if (outError) outError->clear();
     if (!isSafeBackupId(id)) {
-        if (outError) *outError = "Invalid backup ID.";
+        if (outError) *outError = "Неверный ID копии.";
         return false;
     }
 
     const fs::path backupDir = fs::path(kBackupsRoot) / id;
     std::error_code ec;
     if (!fs::is_directory(backupDir, ec) || ec) {
-        if (outError) *outError = "Backup snapshot not found.";
+        if (outError) *outError = "Копия не найдена.";
         return false;
     }
 
@@ -616,7 +616,7 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
     }
 
     if (plan.empty()) {
-        if (outError) *outError = "Backup snapshot contains no restorable files.";
+        if (outError) *outError = "В копии нет файлов для восстановления.";
         return false;
     }
 
@@ -624,17 +624,17 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
     for (const auto& item : plan) {
         std::string raw;
         if (!readFileToString(item.srcFile, raw)) {
-            if (outError) *outError = "Could not read backup file: " + fs::path(item.srcFile).filename().string();
+            if (outError) *outError = "Не удалось прочитать файл копии: " + fs::path(item.srcFile).filename().string();
             return false;
         }
         try {
             auto parsed = nlohmann::json::parse(raw);
             if (!parsed.is_object()) {
-                if (outError) *outError = "Corrupt backup JSON (expected object): " + fs::path(item.srcFile).filename().string();
+                if (outError) *outError = "Повреждён JSON (ожидался объект): " + fs::path(item.srcFile).filename().string();
                 return false;
             }
         } catch (...) {
-            if (outError) *outError = "Corrupt backup JSON: " + fs::path(item.srcFile).filename().string();
+            if (outError) *outError = "Повреждён JSON копии: " + fs::path(item.srcFile).filename().string();
             return false;
         }
     }
@@ -643,7 +643,7 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
     if (!discoverSnapshotSources().empty()) {
         std::string preId, preErr;
         if (!createBackupInternal("pre_restore", &preId, &preErr, false)) {
-            if (outError) *outError = "Safety pre-restore snapshot failed: " + preErr;
+            if (outError) *outError = "Ошибка создания страховочной копии: " + preErr;
             return false;
         }
     }
@@ -655,7 +655,7 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
                 std::error_code rmEc;
                 fs::remove(cleanup.tmpPath, rmEc);
             }
-            if (outError) *outError = "Failed to stage " + fs::path(item.dstPath).filename().string();
+            if (outError) *outError = "Ошибка подготовки: " + fs::path(item.dstPath).filename().string();
             return false;
         }
     }
@@ -687,7 +687,7 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
             fs::rename(item.dstPath, item.bakPath, ec);
             if (ec) {
                 rollbackAll();
-                if (outError) *outError = "Failed to back up live " + fs::path(item.dstPath).filename().string();
+                if (outError) *outError = "Ошибка копирования текущего файла: " + fs::path(item.dstPath).filename().string();
                 return false;
             }
         }
@@ -699,7 +699,7 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
                 fs::rename(item.bakPath, item.dstPath, rbEc);
             }
             rollbackAll();
-            if (outError) *outError = "Failed to restore " + fs::path(item.dstPath).filename().string();
+            if (outError) *outError = "Ошибка восстановления: " + fs::path(item.dstPath).filename().string();
             return false;
         }
         item.swapped = true;
@@ -708,7 +708,7 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
     // Stage 3: commit SD before removing .restore.bak; roll back all files if commit fails (H-15).
     if (!switchu::commitSdCard("backup_restore")) {
         rollbackAll();
-        if (outError) *outError = "Failed to commit restored configuration to SD.";
+        if (outError) *outError = "Не удалось сохранить восстановленные настройки на SD.";
         return false;
     }
 
@@ -724,22 +724,22 @@ bool BackupService::restoreBackup(const std::string& id, std::string* outError) 
 bool BackupService::deleteBackup(const std::string& id, std::string* outError) const {
     if (outError) outError->clear();
     if (!isSafeBackupId(id)) {
-        if (outError) *outError = "Invalid backup ID.";
+        if (outError) *outError = "Неверный ID копии.";
         return false;
     }
     const fs::path backupDir = fs::path(kBackupsRoot) / id;
     std::error_code ec;
     if (!fs::is_directory(backupDir, ec) || ec) {
-        if (outError) *outError = "Backup snapshot not found.";
+        if (outError) *outError = "Копия не найдена.";
         return false;
     }
     fs::remove_all(backupDir, ec);
     if (ec) {
-        if (outError) *outError = "Failed to delete backup directory from SD.";
+        if (outError) *outError = "Не удалось удалить папку копии с SD.";
         return false;
     }
     if (!switchu::commitSdCard("backup_delete")) {
-        if (outError) *outError = "Failed to commit backup deletion to SD.";
+        if (outError) *outError = "Не удалось завершить удаление копии с SD.";
         return false;
     }
     return true;
@@ -814,7 +814,7 @@ bool BackupService::setUsb30Enabled(bool enabled, std::string* outError) {
     std::error_code ec;
     fs::create_directories(fs::path(kSystemSettingsPath).parent_path(), ec);
     if (ec) {
-        if (outError) *outError = "Failed to create /atmosphere/config directory.";
+        if (outError) *outError = "Не удалось создать папку /atmosphere/config.";
         return false;
     }
 
@@ -834,11 +834,11 @@ bool BackupService::setUsb30Enabled(bool enabled, std::string* outError) {
     // One-time untouched original backup before first edit!
     if (hadOriginalFile && !hasOriginalBackup) {
         if (!copyFileBuffered(kSystemSettingsPath, kSystemSettingsOriginalPath)) {
-            if (outError) *outError = "Failed to save system_settings.original.ini backup.";
+            if (outError) *outError = "Не удалось сохранить system_settings.original.ini.";
             return false;
         }
         if (!switchu::commitSdCard("usb30_orig_backup")) {
-            if (outError) *outError = "Failed to commit system_settings.original.ini backup.";
+            if (outError) *outError = "Не удалось завершить запись system_settings.original.ini.";
             return false;
         }
     }
@@ -846,7 +846,7 @@ bool BackupService::setUsb30Enabled(bool enabled, std::string* outError) {
     std::string raw;
     if (hadOriginalFile) {
         if (!readFileToString(kSystemSettingsPath, raw)) {
-            if (outError) *outError = "Failed to read system_settings.ini.";
+            if (outError) *outError = "Не удалось прочитать system_settings.ini.";
             return false;
         }
     }
@@ -938,7 +938,7 @@ bool BackupService::setUsb30Enabled(bool enabled, std::string* outError) {
     }
 
     if (!writeTextAtomic(kSystemSettingsPath, rebuilt, "usb30_toggle")) {
-        if (outError) *outError = "Failed to write updated system_settings.ini.";
+        if (outError) *outError = "Не удалось записать обновлённый system_settings.ini.";
         return false;
     }
     {

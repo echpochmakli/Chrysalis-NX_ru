@@ -40,7 +40,7 @@ Like upstream SwitchU and CardsNX, Chrysalis-NX's QLaunch daemon links `libstrat
 
 | Asset | Source | License | License Text |
 | --- | --- | --- | --- |
-| **Poppins** (`Poppins-{Regular,Medium,SemiBold,Bold}.ttf`) | [Indian Type Foundry / Google Fonts](https://github.com/itfoundry/Poppins) | SIL Open Font License 1.1 | `licenses/OFL-1.1.txt` |
+| **Montserrat** (`Montserrat-{Regular,Medium,SemiBold,Bold}.ttf`) | [The Montserrat Project Authors](https://github.com/JulietaUla/Montserrat) | SIL Open Font License 1.1 | `app/romfs/fonts/Montserrat-OFL.txt` |
 | **DejaVu Sans** (`DejaVuSans.ttf`) | [DejaVu Fonts](https://dejavu-fonts.github.io/) | Bitstream Vera / Arev / Public Domain | `licenses/DejaVu-LICENSE.txt` |
 | **Material Icons** (`MaterialIcons-Regular.ttf`) | [Google Material Design Icons](https://github.com/google/material-design-icons) | Apache License 2.0 | `licenses/Apache-2.0.txt` |
 | **TLS Root Certificates** (`app/romfs/certs/*.pem`) | ISRG Root X1/X2, Google Trust Services R1/R3/R4, GlobalSign R3, Sectigo Root E46, USERTrust ECC | Public CA Root Certificates | Mozilla / CA roots |

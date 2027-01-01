@@ -865,70 +865,70 @@ void Config::recordRecentLaunch(const std::string& key, uint64_t nowUtc) {
 
 const char* Config::gameStatusLabel(uint8_t status) {
     switch (status) {
-        case 1: return "Playing";
-        case 2: return "Backlog";
-        case 3: return "Beaten";
+        case 1: return "Играю";
+        case 2: return "В планах";
+        case 3: return "Пройдено";
         case 4: return "100%";
-        case 5: return "Dropped";
+        case 5: return "Заброшено";
         default: return "";
     }
 }
 
 const char* Config::sfxPackName(int pack) {
     switch (pack) {
-        case 0: return "Chrysalis Glass";
-        case 1: return "Plaza Warm";
-        case 2: return "Pocket Crisp";
-        case 3: return "Wii Minimal";
-        case 4: return "Classic RomFS";
-        case 5: return "Custom / SD Sounds";
-        default: return "Plaza Warm";
+        case 0: return "Стекло Chrysalis";
+        case 1: return "Тёплый Plaza";
+        case 2: return "Чёткий Pocket";
+        case 3: return "Минимализм Wii";
+        case 4: return "Классика RomFS";
+        case 5: return "Свои звуки с SD";
+        default: return "Тёплый Plaza";
     }
 }
 
 const char* Config::accentPresetName(int preset) {
     switch (preset) {
-        case 0: return "Chrysalis Mint";
-        case 1: return "Wii U Sky";
-        case 2: return "iiSU Violet";
-        case 3: return "Famicom Coral";
-        case 4: return "Sakura Peach";
-        case 5: return "Adaptive Game Art";
-        default: return "Adaptive Game Art";
+        case 0: return "Мятный Chrysalis";
+        case 1: return "Голубой Wii U";
+        case 2: return "Фиолетовый iiSU";
+        case 3: return "Коралловый Famicom";
+        case 4: return "Персиковый Sakura";
+        case 5: return "По цвету игры";
+        default: return "По цвету игры";
     }
 }
 
 const char* Config::folderPlacementName(int mode) {
     switch (mode) {
-        case 0: return "Start";
-        case 1: return "End";
-        case 2: return "Hidden";
-        default: return "Start";
+        case 0: return "В начале";
+        case 1: return "В конце";
+        case 2: return "Скрыты";
+        default: return "В начале";
     }
 }
 
 const char* Config::folderCoverStyleName(int style) {
     switch (style) {
-        case 0: return "Game Icons (2x2)";
-        case 1: return "Compact Icon";
-        case 2: return "Full-Color Logo";
-        case 3: return "Minimal White";
-        default: return "Game Icons (2x2)";
+        case 0: return "Игры (2×2)";
+        case 1: return "Эмблема";
+        case 2: return "Цветное лого";
+        case 3: return "Белые лого";
+        default: return "Игры (2×2)";
     }
 }
 
 const char* Config::platformBadgeStyleName(int style) {
     switch (style) {
-        case 0: return "Compact Emblems";
-        case 1: return "Full-Color Logos";
-        case 2: return "Minimal White";
-        case 3: return "Classic Text";
-        default: return "Compact Emblems";
+        case 0: return "Эмблемы";
+        case 1: return "Цветные лого";
+        case 2: return "Белые лого";
+        case 3: return "Классика";
+        default: return "Эмблемы";
     }
 }
 
 const char* Config::dockIconStyleName(int style) {
-    return (style == 1) ? "Classic Minimal" : "Sculpted Glossy";
+    return (style == 1) ? "Классика" : "Глянец";
 }
 
 std::array<DockSlotConfig, Config::kDockSlotCount> Config::defaultDockSlots() {
@@ -946,38 +946,38 @@ std::array<DockSlotConfig, Config::kDockSlotCount> Config::defaultDockSlots() {
 
 const char* Config::dockActionName(DockAction a) {
     switch (a) {
-        case DockAction::Home:        return "Home";
-        case DockAction::LayoutCycle: return "Switch Layout";
-        case DockAction::Snapshots:   return "Snapshots";
+        case DockAction::Home:        return "Главная";
+        case DockAction::LayoutCycle: return "Сменить вид";
+        case DockAction::Snapshots:   return "Галерея";
         case DockAction::Eshop:       return "Nintendo eShop";
-        case DockAction::Browser:     return "Web Browser";
+        case DockAction::Browser:     return "Браузер";
         case DockAction::Music:       return "YouTube Music / Spotify";
-        case DockAction::VisualMode:  return "Visual Mode";
-        case DockAction::Settings:    return "Settings";
-        case DockAction::HomebrewApp: return "Homebrew App";
-        case DockAction::PowerMenu:   return "Power Menu";
-        case DockAction::PickForMe:   return "Pick for Me";
-        case DockAction::ActivityLog: return "Activity Log";
-        case DockAction::QuickDrawer: return "Quick Controls";
-        default:                      return "Home";
+        case DockAction::VisualMode:  return "Тема оформления";
+        case DockAction::Settings:    return "Настройки";
+        case DockAction::HomebrewApp: return "Приложение Homebrew";
+        case DockAction::PowerMenu:   return "Питание";
+        case DockAction::PickForMe:   return "Выбрать игру";
+        case DockAction::ActivityLog: return "Журнал активности";
+        case DockAction::QuickDrawer: return "Быстрые настройки";
+        default:                      return "Главная";
     }
 }
 
 const char* Config::dockActionDescription(DockAction a) {
     switch (a) {
-        case DockAction::Home:        return "Return to root HOME view and clear active folder or filters.";
-        case DockAction::LayoutCycle: return "Cycle between Hero Shelf, Full Grid, Cover Flow & PlayStation Top.";
-        case DockAction::Snapshots:   return "Open Chrysalis Snapshots screenshot & video gallery.";
-        case DockAction::Eshop:       return "Launch Nintendo eShop (or redirect to your favorite store homebrew).";
-        case DockAction::Browser:     return "Launch configured Web Browser (Chromium NX, NetSurf, Brewser, Applet).";
-        case DockAction::Music:       return "Open YouTube Music & Spotify Connect media player overlay.";
-        case DockAction::VisualMode:  return "Toggle Light Porcelain, Dark Slate, and Frosted Glass themes.";
-        case DockAction::Settings:    return "Open Chrysalis Settings (also always available in [R] Quick Drawer).";
-        case DockAction::HomebrewApp: return "Launch a custom Homebrew .nro app directly from the bottom dock.";
-        case DockAction::PowerMenu:   return "Open Sleep, Restart, Power Off & Reboot to Hekate menu.";
-        case DockAction::PickForMe:   return "Launch Pick-for-Me backlog roulette to choose your next game.";
-        case DockAction::ActivityLog: return "Open Playtime & Activity ranking chart.";
-        case DockAction::QuickDrawer: return "Open the [R] Quick Control Center drawer.";
+        case DockAction::Home:        return "Вернуться на HOME, выйти из папки и сбросить фильтры.";
+        case DockAction::LayoutCycle: return "Сменить вид: баннер, сетка, карусель или PlayStation.";
+        case DockAction::Snapshots:   return "Открыть галерею снимков и видео Chrysalis.";
+        case DockAction::Eshop:       return "Открыть Nintendo eShop или назначенный магазин Homebrew.";
+        case DockAction::Browser:     return "Открыть выбранный браузер (Chromium NX, NetSurf, Brewser или апплет).";
+        case DockAction::Music:       return "Открыть плеер YouTube Music и Spotify Connect.";
+        case DockAction::VisualMode:  return "Сменить тему: светлый фарфор, тёмный сланец или матовое стекло.";
+        case DockAction::Settings:    return "Открыть настройки Chrysalis. Также доступны через панель [R].";
+        case DockAction::HomebrewApp: return "Запустить приложение Homebrew .nro с нижней панели.";
+        case DockAction::PowerMenu:   return "Сон, перезагрузка, выключение или запуск Hekate.";
+        case DockAction::PickForMe:   return "Подобрать следующую игру из библиотеки.";
+        case DockAction::ActivityLog: return "Открыть график игровой активности.";
+        case DockAction::QuickDrawer: return "Открыть панель быстрых настроек [R].";
         default:                      return "";
     }
 }

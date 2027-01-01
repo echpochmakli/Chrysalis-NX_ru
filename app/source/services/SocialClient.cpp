@@ -403,7 +403,7 @@ void SocialClient::fetchRaFriends(void* curlHandle, const std::shared_ptr<State>
                 e.isDiscord = false;
                 e.avatarUrl = "https://media.retroachievements.org/UserPic/" + urlEscape(curl, e.name) + ".png";
                 int pts = item.value("Points", 0);
-                e.activity = std::to_string(pts) + " RA points";
+                e.activity = std::to_string(pts) + " очк. RA";
                 e.status = PresenceState::Online;
                 list.push_back(std::move(e));
             }
@@ -437,7 +437,7 @@ void SocialClient::fetchDiscordSocial(void* curlHandle, const std::shared_ptr<St
                                       const std::string& channelId) {
     std::vector<SocialEntry> entries;
     bool connected = false;
-    std::string statusTxt = "Set Companion URL or Bot/Webhook in config.json";
+    std::string statusTxt = "Укажите URL сервера или бота/Webhook в config.json";
     int online = 0;
     int unread = 0;
 
@@ -450,14 +450,14 @@ void SocialClient::fetchDiscordSocial(void* curlHandle, const std::shared_ptr<St
             try {
                 auto j = nlohmann::json::parse(body);
                 connected = true;
-                statusTxt = j.value("status", "Companion Connected");
+                statusTxt = j.value("status", "Связь с сервером установлена");
                 unread = j.value("unread", 0);
                 if (j.contains("friends") && j["friends"].is_array()) {
                     for (const auto& f : j["friends"]) {
                         SocialEntry e;
                         e.id = f.value("id", "");
                         e.name = f.value("name", "");
-                        e.activity = f.value("activity", "Online");
+                        e.activity = f.value("activity", "В сети");
                         e.avatarUrl = f.value("avatar", "");
                         e.status = parsePresence(f.value("status", "offline"));
                         e.hasUnread = f.value("unread", false);
@@ -469,7 +469,7 @@ void SocialClient::fetchDiscordSocial(void* curlHandle, const std::shared_ptr<St
                 }
             } catch (...) {}
         } else {
-            statusTxt = "Companion unreachable (" + companionUrl + ")";
+            statusTxt = "Сервер недоступен (" + companionUrl + ")";
         }
     }
 
@@ -485,7 +485,7 @@ void SocialClient::fetchDiscordSocial(void* curlHandle, const std::shared_ptr<St
                 auto j = nlohmann::json::parse(body);
                 if (j.is_array()) {
                     connected = true;
-                    statusTxt = "Discord Server Connected";
+                    statusTxt = "Сервер Discord подключён";
                     for (const auto& m : j) {
                         if (!m.contains("author")) continue;
                         const auto& a = m["author"];
@@ -494,7 +494,7 @@ void SocialClient::fetchDiscordSocial(void* curlHandle, const std::shared_ptr<St
                         e.name = a.value("global_name", "");
                         if (e.name.empty()) e.name = a.value("username", "User");
                         e.activity = m.value("content", "");
-                        if (e.activity.empty()) e.activity = "[Attachment / Embed]";
+                        if (e.activity.empty()) e.activity = "[Вложение]";
                         std::string uid = a.value("id", "");
                         std::string av  = a.value("avatar", "");
                         if (!uid.empty() && !av.empty()) {
@@ -559,7 +559,7 @@ void SocialClient::workerLoop(std::shared_ptr<State> st) {
                     std::lock_guard<std::mutex> lk(st->mutex);
                     st->snap.discordConnected = true;
                     st->snap.lastBroadcastGame = pjob.title;
-                    st->snap.discordStatusText = "RPC Active • " + pjob.title;
+                    st->snap.discordStatusText = "RPC включён • " + pjob.title;
                 }
             }
             if (pjob.sendWebhook && !whUrl.empty()) {

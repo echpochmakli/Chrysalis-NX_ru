@@ -163,7 +163,7 @@ void YtAudioPlayer::play(const std::string& url, uint32_t durationMs, uint64_t c
     currentToken_.reset();
     currentDone_.reset();
     done->store(true, std::memory_order_release);
-    lastError_ = "Could not start the stream decoder.";
+    lastError_ = "Не удалось запустить декодер потока.";
     nxlog::pushf("Stream decoder thread creation: 0x%08X", rc);
   }
 }
@@ -322,7 +322,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
         if (!cancelled) {
           if (!reader->error.empty()) lastError_ = std::move(reader->error);
           else if (!playbackError.empty()) lastError_ = std::move(playbackError);
-          else if (!queuedAudio) lastError_ = "Could not decode the audio stream.";
+          else if (!queuedAudio) lastError_ = "Ошибка декодирования аудиопотока.";
         }
         isPlaying_ = isPaused_ = false;
         seekable_.store(false);
@@ -341,7 +341,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
   const int outputRate = native::pcm::outputRate();
   if (stopToken->load()) return;
   if (!outputRate) {
-    playbackError = "HOME audio output is unavailable.";
+    playbackError = "Аудиовыход HOME недоступен.";
     return;
   }
 
@@ -349,7 +349,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
 #ifdef HOMENX_STREAMING_MODULE
   if (url.starts_with("sdmc:/")) {
     local.reset(std::fopen(url.c_str(), "rb"));
-    if (!local) { playbackError = "Could not read download"; return; }
+    if (!local) { playbackError = "Не удалось прочитать загрузку"; return; }
   }
 #endif
   if (!local) transferDone->store(false, std::memory_order_release);
@@ -374,7 +374,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
     } catch (const std::exception& ex) {
       failure = ex.what();
     } catch (...) {
-      failure = "Transfer error.";
+      failure = "Ошибка передачи.";
     }
     {
       std::lock_guard lock(reader->mutex);
@@ -386,7 +386,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
   }, 512 * 1024);
   if (R_FAILED(rc)) {
     transferDone->store(true, std::memory_order_release);
-    playbackError = "Could not start the stream connection.";
+    playbackError = "Не удалось подключиться к потоку.";
     nxlog::pushf("Audio transfer thread creation: 0x%08X", rc);
     return;
   }
@@ -633,7 +633,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
         if (seekPending()) continue;
         completed = true;
       } else if (!stopToken->load()) {
-        playbackError = "The audio stream was interrupted.";
+        playbackError = "Аудиопоток прерван.";
       }
       break;
     }
@@ -656,7 +656,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
             if (!native::pcm::enqueue(pcmOut.data(), outSamples, *stopToken, seekPending)) {
               // M-14: Check pending seek BEFORE treating enqueue() abort as closed audio output!
               if (seekPending()) break;
-              if (!stopToken->load()) playbackError = "HOME audio output closed.";
+              if (!stopToken->load()) playbackError = "Аудиовыход HOME закрыт.";
               break;
             }
             queuedAudio = true;
@@ -686,7 +686,7 @@ void YtAudioPlayer::audioWorker(std::string url, uint32_t durMs, uint64_t conten
   if (completed && queuedAudio && native::pcm::drain(*stopToken)) {
     const auto position = getPositionMs();
     if (durMs && position < durMs * 0.8f) {
-      playbackError = "The audio stream ended early.";
+      playbackError = "Аудиопоток завершился раньше времени.";
       return;
     }
     std::function<void()> callback;

@@ -87,8 +87,8 @@ std::string when(int64_t ms) {
     };
     const int64_t atDay = floorDay(atLocal);
     const int64_t nowDay = floorDay(nowLocal);
-    if (atDay == nowDay) return std::string("Today at ") + hm;
-    if (atDay + 1 == nowDay) return std::string("Yesterday at ") + hm;
+    if (atDay == nowDay) return std::string("Сегодня в ") + hm;
+    if (atDay + 1 == nowDay) return std::string("Вчера в ") + hm;
     char d[16];
     std::snprintf(d, sizeof(d), "%02d/%02d/%04d", at.tm_mday, at.tm_mon + 1, at.tm_year + 1900);
     return d;
@@ -324,7 +324,7 @@ void DiscordService::activate() {
     // Sockets, nifm and curl: shared with the Theme Shop (initialised once).
     if (!themeshop::http::initialize()) {
         m_state = State::Failed;
-        m_error = "No internet connection.";
+        m_error = "Нет подключения к интернету.";
         return;
     }
     Http::ResetAbort();
@@ -420,7 +420,7 @@ void DiscordService::update() {
             connect(added);
             saveAccounts();
         } else if (s.phase == RemoteAuth::Phase::Failed) {
-            m_error = s.error.empty() ? "The QR sign-in failed. Try again." : s.error;
+            m_error = s.error.empty() ? "Не удалось войти по QR-коду. Повторите попытку." : s.error;
         }
     }
 
@@ -492,8 +492,8 @@ void DiscordService::update() {
             saveAccounts();
             ++m_accountsVersion;
             next = State::SignedOut;
-            m_error = (who.empty() ? std::string("This account") : who)
-                      + " was signed out by Discord. Sign in again.";
+            m_error = (who.empty() ? std::string("Этот аккаунт") : who)
+                      + " отключён от Discord. Войдите снова.";
             break;
         }
         case Gateway::State::Failed:
@@ -576,7 +576,7 @@ void DiscordService::cancelQrLogin() {
 
 void DiscordService::signInWithUserToken(const std::string& token) {
     if (token.empty()) {
-        m_error = "Enter a Discord user session token.";
+        m_error = "Введите токен сеанса Discord.";
         m_state = State::SignedOut;
         return;
     }
@@ -600,7 +600,7 @@ void DiscordService::signInWithUserToken(const std::string& token) {
         if (seq != m_tokenLoginSeq || m_state != State::TokenLogin) return;
         if (!ok || !user.id) {
             m_state = m_tokenLoginReturnState;
-            m_error = err.empty() ? "Discord didn't accept that user session token." : err;
+            m_error = err.empty() ? "Discord отклонил токен сеанса." : err;
             ++m_accountsVersion;
             return;
         }
@@ -625,11 +625,11 @@ std::string DiscordService::qrStatus() const {
     if (!m_auth) return {};
     const RemoteAuth::Snapshot s = m_auth->Get();
     switch (s.phase) {
-        case RemoteAuth::Phase::Preparing: return "Getting a code...";
-        case RemoteAuth::Phase::ShowQr:    return "Scan this with the Discord mobile app: Settings > Scan QR Code.";
-        case RemoteAuth::Phase::Confirm:   return "Confirm on your phone" + (s.username.empty() ? std::string() : " (" + s.username + ")") + ".";
-        case RemoteAuth::Phase::LoggingIn: return "Signing in...";
-        case RemoteAuth::Phase::Failed:    return s.error.empty() ? "The sign-in failed. Press A to try again." : s.error;
+        case RemoteAuth::Phase::Preparing: return "Получение кода...";
+        case RemoteAuth::Phase::ShowQr:    return "В Discord на телефоне: Настройки → Сканировать QR-код.";
+        case RemoteAuth::Phase::Confirm:   return "Подтвердите на телефоне" + (s.username.empty() ? std::string() : " (" + s.username + ")") + ".";
+        case RemoteAuth::Phase::LoggingIn: return "Вход...";
+        case RemoteAuth::Phase::Failed:    return s.error.empty() ? "Ошибка входа. Нажмите A для повтора." : s.error;
         default:                           return {};
     }
 }
@@ -1146,7 +1146,7 @@ std::vector<DiscordService::Line> DiscordService::lines(Snowflake channelId, siz
                 md.url = md.animated ? a.url : md.fallback;
                 l.media.push_back(std::move(md));
             } else {
-                text += (text.empty() ? "" : " ") + std::string("[file] ") + a.filename;
+                text += (text.empty() ? "" : " ") + std::string("[файл] ") + a.filename;
             }
         }
         for (const Embed& e : m.embeds) {
@@ -1180,7 +1180,7 @@ std::vector<DiscordService::Line> DiscordService::lines(Snowflake channelId, siz
         }
         for (const StickerItem& st : m.stickers) {
             if (st.format == 3 || l.media.size() >= 2) { // Lottie stickers aren't pictures
-                text += (text.empty() ? "" : " ") + std::string("[sticker] ") + st.name;
+                text += (text.empty() ? "" : " ") + std::string("[стикер] ") + st.name;
                 continue;
             }
             Line::Media md;
@@ -1256,12 +1256,12 @@ void DiscordService::noteAlert(const Store::Change& ch, yyjson_val* d) {
     a.title = m_store->AuthorName(m);
     const std::string chName = m_store->ChannelName(*c);
     a.chat = chName;
-    if (!c->IsDM()) a.title += " in #" + chName;
-    else if (c->type == CH_GROUP_DM) a.title += " in " + a.chat;
+    if (!c->IsDM()) a.title += " в #" + chName;
+    else if (c->type == CH_GROUP_DM) a.title += " в " + a.chat;
     else a.chatAvatar = m_store->DmAvatarUrl(*c);
     a.avatarUrl = m.author.AvatarUrl(64);
     a.text = CleanDiscordText(Str::Trim(stripMarkdown(plainText(m.content))));
-    if (a.text.empty()) a.text = !m.stickers.empty() ? "Sent a sticker" : !m.attachments.empty() ? "Sent a picture" : "Sent a message";
+    if (a.text.empty()) a.text = !m.stickers.empty() ? "Отправлен стикер" : !m.attachments.empty() ? "Отправлено изображение" : "Отправлено сообщение";
     m_alert = std::move(a);
     m_hasAlert = true;
 }

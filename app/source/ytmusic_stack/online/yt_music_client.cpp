@@ -1007,7 +1007,7 @@ bool YtMusicClient::getPlaylistTracks(const std::string& browseId,
                     const auto& flex0 = col0["musicResponsiveListItemFlexColumnRenderer"];
                     if (flex0.contains("text") && flex0["text"].contains("runs") &&
                         flex0["text"]["runs"].is_array() && !flex0["text"]["runs"].empty()) {
-                      t.title = flex0["text"]["runs"][0].value("text", "Unknown");
+                      t.title = flex0["text"]["runs"][0].value("text", "Неизвестно");
                     }
                   }
                   if (row["flexColumns"].size() > 1) {
@@ -1023,7 +1023,7 @@ bool YtMusicClient::getPlaylistTracks(const std::string& browseId,
                     }
                   }
                 }
-                if (t.artist.empty()) t.artist = defaultArtist.empty() ? "Unknown Artist" : defaultArtist;
+                if (t.artist.empty()) t.artist = defaultArtist.empty() ? "Неизвестный исполнитель" : defaultArtist;
                 if (t.album.empty() && !defaultAlbum.empty()) t.album = defaultAlbum;
 
                 if (row.contains("thumbnail") && row["thumbnail"].contains("musicThumbnailRenderer")) {
@@ -1253,7 +1253,7 @@ bool YtMusicClient::getArtistPage(const std::string& artistBrowseId, YtArtistPag
                 const auto& flex0 = col0["musicResponsiveListItemFlexColumnRenderer"];
                 if (flex0.contains("text") && flex0["text"].contains("runs") &&
                     flex0["text"]["runs"].is_array() && !flex0["text"]["runs"].empty()) {
-                  t.title = flex0["text"]["runs"][0].value("text", "Unknown");
+                  t.title = flex0["text"]["runs"][0].value("text", "Неизвестно");
                 }
               }
               if (row["flexColumns"].size() > 1) {
@@ -1563,7 +1563,7 @@ bool YtMusicClient::searchTracks(const std::string& query,
                 const auto& flex0 = col0["musicResponsiveListItemFlexColumnRenderer"];
                 if (flex0.contains("text") && flex0["text"].contains("runs") &&
                     flex0["text"]["runs"].is_array() && !flex0["text"]["runs"].empty()) {
-                  track.title = flex0["text"]["runs"][0].value("text", "Unknown");
+                  track.title = flex0["text"]["runs"][0].value("text", "Неизвестно");
                 }
               }
               if (row["flexColumns"].size() > 1) {
@@ -1943,7 +1943,7 @@ bool YtMusicClient::getHomeFeed(std::vector<YtShelf>& outShelves,
     std::string dummyTok;
     if (searchTracks("Top Hits", YtSearchFilter::All, topTracks, dummyTok, "", 20)) {
       YtShelf trendingShelf;
-      trendingShelf.title = "Tendencias y Canciones Populares";
+      trendingShelf.title = "Популярные треки";
       trendingShelf.tracks = topTracks;
       outShelves.push_back(trendingShelf);
     }
@@ -1996,7 +1996,7 @@ std::string YtMusicClient::extractCookieValue(const std::string& cookieStr, cons
 bool YtMusicClient::parseRawCookieOrHeaders(const std::string& raw, YtAuthConfig& outAuth, std::string& outErr) {
   std::string text = trimSpaces(raw);
   if (text.empty()) {
-    outErr = "Empty cookie / header input";
+    outErr = "Не введены cookie или заголовок";
     return false;
   }
 
@@ -2099,7 +2099,7 @@ bool YtMusicClient::parseRawCookieOrHeaders(const std::string& raw, YtAuthConfig
   if (sapisid.empty() && !sapisid1p.empty()) sapisid = sapisid1p;
 
   if (sapisid.empty()) {
-    outErr = "Cookie missing __Secure-3PAPISID / SAPISID (copy Cookie from music.youtube.com)";
+    outErr = "Нет __Secure-3PAPISID / SAPISID. Скопируйте cookie с music.youtube.com";
     return false;
   }
 
@@ -2244,7 +2244,7 @@ bool YtMusicClient::requestDeviceCode(const std::string& clientId, const std::st
   (void)clientSecret;
   outInfo = {};
   if (clientId.empty()) {
-    outInfo.error = "Set your Google Cloud TV OAuth Client ID first";
+    outInfo.error = "Сначала задайте Client ID Google Cloud TV OAuth";
     return false;
   }
   const std::string form = "client_id=" + urlEncodeForm(clientId) +
@@ -2252,13 +2252,13 @@ bool YtMusicClient::requestDeviceCode(const std::string& clientId, const std::st
   long code = 0;
   const std::string resp = httpPostForm("https://oauth2.googleapis.com/device/code", form, &code);
   if (resp.empty()) {
-    outInfo.error = "Network error contacting Google OAuth";
+    outInfo.error = "Ошибка сети при подключении к Google OAuth";
     return false;
   }
   try {
     auto j = json::parse(resp);
     if (j.contains("error")) {
-      outInfo.error = j.value("error_description", j.value("error", "OAuth device code failed"));
+      outInfo.error = j.value("error_description", j.value("error", "Не удалось получить код устройства OAuth"));
       return false;
     }
     outInfo.deviceCode = j.value("device_code", "");
@@ -2267,12 +2267,12 @@ bool YtMusicClient::requestDeviceCode(const std::string& clientId, const std::st
     outInfo.intervalSec = std::max(3, j.value("interval", 5));
     outInfo.expiresInSec = j.value("expires_in", 1800);
     if (outInfo.deviceCode.empty() || outInfo.userCode.empty()) {
-      outInfo.error = "Invalid response from Google OAuth (HTTP " + std::to_string(code) + ")";
+      outInfo.error = "Неверный ответ Google OAuth (HTTP " + std::to_string(code) + ")";
       return false;
     }
     return true;
   } catch (...) {
-    outInfo.error = "Failed to parse Google OAuth response";
+    outInfo.error = "Ошибка разбора ответа Google OAuth";
     return false;
   }
 }
@@ -2303,7 +2303,7 @@ int YtMusicClient::pollDeviceToken(const std::string& clientId, const std::strin
     const std::string err = j.value("error", "");
     if (err == "authorization_pending") return 0;
     if (err == "slow_down") return 2;
-    outErr = j.value("error_description", err.empty() ? "Authorization denied or expired" : err);
+    outErr = j.value("error_description", err.empty() ? "Доступ запрещён или срок авторизации истёк" : err);
     return -1;
   } catch (...) {
     return 0;
@@ -2369,7 +2369,7 @@ bool YtMusicClient::verifyAndFetchAccountInfo(YtAuthConfig& inOutAuth, std::stri
     const std::string resp = postInnerTube("account/account_menu", payload.dump(),
                                            "https://music.youtube.com", "", true, true);
     if (resp.empty()) {
-      outErr = "Failed to contact music.youtube.com";
+      outErr = "Нет связи с music.youtube.com";
       return false;
     }
     try {
@@ -2395,20 +2395,20 @@ bool YtMusicClient::verifyAndFetchAccountInfo(YtAuthConfig& inOutAuth, std::stri
       };
       findAcct(j, 0);
       if (!found) {
-        outErr = "Cookie rejected or expired — copy a fresh music.youtube.com Cookie";
+        outErr = "Cookie отклонён или устарел. Скопируйте новый с music.youtube.com";
         return false;
       }
       setAuth(inOutAuth);
       return true;
     } catch (...) {
-      outErr = "Invalid response verifying YouTube Music cookie";
+      outErr = "Неверный ответ при проверке cookie YouTube Music";
       return false;
     }
   }
 
   if (inOutAuth.mode == YtAuthMode::OAuth) {
     if (!ensureOAuthFresh(inOutAuth)) {
-      outErr = "OAuth token expired — sign in again";
+      outErr = "Токен OAuth истёк. Войдите снова";
       return false;
     }
     long code = 0;
@@ -2416,15 +2416,15 @@ bool YtMusicClient::verifyAndFetchAccountInfo(YtAuthConfig& inOutAuth, std::stri
         "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
         inOutAuth.accessToken, &code);
     if (code == 401) {
-      outErr = "Google OAuth token unauthorized (HTTP 401)";
+      outErr = "Токен Google OAuth отклонён (HTTP 401)";
       return false;
     }
     if (code == 403) {
-      outErr = "YouTube Data API v3 denied (HTTP 403) — check OAuth scope & API quota";
+      outErr = "Отказ YouTube Data API v3 (HTTP 403). Проверьте права OAuth и квоту API";
       return false;
     }
     if (code < 200 || code >= 300) {
-      outErr = "YouTube OAuth verification failed (HTTP " + std::to_string(code) + ")";
+      outErr = "Сбой проверки YouTube OAuth (HTTP " + std::to_string(code) + ")";
       return false;
     }
     if (!resp.empty()) {
@@ -2432,7 +2432,7 @@ bool YtMusicClient::verifyAndFetchAccountInfo(YtAuthConfig& inOutAuth, std::stri
         auto j = json::parse(resp);
         if (j.contains("items") && j["items"].is_array() && !j["items"].empty()) {
           const auto& sn = j["items"][0]["snippet"];
-          inOutAuth.accountName = sn.value("title", "YouTube Account");
+          inOutAuth.accountName = sn.value("title", "Аккаунт YouTube");
           inOutAuth.accountHandle = sn.value("customUrl", "");
           if (sn.contains("thumbnails") && sn["thumbnails"].is_object()) {
             for (const char* k : {"medium", "default", "high"}) {
@@ -2445,12 +2445,12 @@ bool YtMusicClient::verifyAndFetchAccountInfo(YtAuthConfig& inOutAuth, std::stri
         }
       } catch (...) {}
     }
-    if (inOutAuth.accountName.empty()) inOutAuth.accountName = "YouTube Account";
+    if (inOutAuth.accountName.empty()) inOutAuth.accountName = "Аккаунт YouTube";
     setAuth(inOutAuth);
     return true;
   }
 
-  outErr = "Not signed in";
+  outErr = "Вход не выполнен";
   return false;
 }
 
@@ -2555,7 +2555,7 @@ bool YtMusicClient::getAccountPlaylists(std::vector<YtTrack>& outPlaylists, std:
   outPlaylists.clear();
   YtAuthConfig cur = auth();
   if (!cur.isSignedIn()) {
-    outErr = "Sign in to YouTube Music first";
+    outErr = "Сначала войдите в YouTube Music";
     return false;
   }
 
@@ -2571,7 +2571,7 @@ bool YtMusicClient::getAccountPlaylists(std::vector<YtTrack>& outPlaylists, std:
     };
     const std::string resp = postInnerTube("browse", payload.dump(), "https://music.youtube.com", "", true, true);
     if (resp.empty()) {
-      outErr = "Failed to load YouTube Music playlists";
+      outErr = "Не удалось загрузить плейлисты YouTube Music";
       return false;
     }
     try {
@@ -2612,16 +2612,16 @@ bool YtMusicClient::getAccountPlaylists(std::vector<YtTrack>& outPlaylists, std:
       };
       scan(j, 0);
     } catch (...) {
-      outErr = "Error parsing YouTube Music playlists";
+      outErr = "Ошибка разбора плейлистов YouTube Music";
       return false;
     }
-    if (outPlaylists.empty()) outErr = "No playlists found (your Cookie may have expired)";
+    if (outPlaylists.empty()) outErr = "Плейлисты не найдены. Возможно, cookie устарел";
     return !outPlaylists.empty();
   }
 
   if (cur.mode == YtAuthMode::OAuth) {
     if (!ensureOAuthFresh(cur)) {
-      outErr = "Google OAuth token expired — sign in again";
+      outErr = "Токен Google OAuth истёк. Войдите снова";
       return false;
     }
     long code = 0;
@@ -2629,7 +2629,7 @@ bool YtMusicClient::getAccountPlaylists(std::vector<YtTrack>& outPlaylists, std:
         "https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=50",
         cur.accessToken, &code);
     if (resp.empty() || code < 200 || code >= 300) {
-      outErr = "YouTube API error (HTTP " + std::to_string(code) + ")";
+      outErr = "Ошибка API YouTube (HTTP " + std::to_string(code) + ")";
       return false;
     }
     try {
@@ -2642,10 +2642,10 @@ bool YtMusicClient::getAccountPlaylists(std::vector<YtTrack>& outPlaylists, std:
           YtTrack pl;
           pl.id = "VL" + pid;
           pl.isPlaylist = true;
-          pl.title = sn.value("title", "Untitled Playlist");
+          pl.title = sn.value("title", "Плейлист без названия");
           int cnt = (it.contains("contentDetails") && it["contentDetails"].is_object())
               ? it["contentDetails"].value("itemCount", 0) : 0;
-          pl.artist = cnt > 0 ? (std::to_string(cnt) + " tracks") : "YouTube Playlist";
+          pl.artist = cnt > 0 ? (std::to_string(cnt) + " тр.") : "Плейлист YouTube";
           if (sn.contains("thumbnails") && sn["thumbnails"].is_object()) {
             for (const char* k : {"high", "medium", "default"}) {
               if (sn["thumbnails"].contains(k) && sn["thumbnails"][k].contains("url")) {
@@ -2658,10 +2658,10 @@ bool YtMusicClient::getAccountPlaylists(std::vector<YtTrack>& outPlaylists, std:
         }
       }
     } catch (...) {
-      outErr = "Error parsing YouTube playlists";
+      outErr = "Ошибка разбора плейлистов YouTube";
       return false;
     }
-    if (outPlaylists.empty()) outErr = "No playlists found on your YouTube account";
+    if (outPlaylists.empty()) outErr = "В аккаунте YouTube нет плейлистов";
     return !outPlaylists.empty();
   }
 
@@ -2672,7 +2672,7 @@ bool YtMusicClient::getLikedTracks(std::vector<YtTrack>& outTracks, std::string&
   outTracks.clear();
   YtAuthConfig cur = auth();
   if (!cur.isSignedIn()) {
-    outErr = "Sign in to YouTube Music first";
+    outErr = "Сначала войдите в YouTube Music";
     return false;
   }
 
@@ -2687,13 +2687,13 @@ bool YtMusicClient::getLikedTracks(std::vector<YtTrack>& outTracks, std::string&
         for (auto& t : more) outTracks.push_back(std::move(t));
       }
     }
-    if (outTracks.empty()) outErr = "No Liked Songs found (check that your Cookie is still active)";
+    if (outTracks.empty()) outErr = "Нет понравившихся треков. Проверьте срок действия cookie";
     return !outTracks.empty();
   }
 
   if (cur.mode == YtAuthMode::OAuth) {
     if (!ensureOAuthFresh(cur)) {
-      outErr = "Google OAuth token expired — sign in again";
+      outErr = "Токен Google OAuth истёк. Войдите снова";
       return false;
     }
     std::string pageToken;
@@ -2704,7 +2704,7 @@ bool YtMusicClient::getLikedTracks(std::vector<YtTrack>& outTracks, std::string&
       long code = 0;
       const std::string resp = httpGetWithBearer(url, cur.accessToken, &code);
       if (resp.empty() || code < 200 || code >= 300) {
-        if (outTracks.empty()) outErr = "Failed to load Liked Songs (HTTP " + std::to_string(code) + ")";
+        if (outTracks.empty()) outErr = "Не удалось загрузить понравившиеся треки (HTTP " + std::to_string(code) + ")";
         break;
       }
       try {
@@ -2741,11 +2741,11 @@ bool YtMusicClient::getLikedTracks(std::vector<YtTrack>& outTracks, std::string&
         pageToken = j.value("nextPageToken", "");
         if (pageToken.empty()) break;
       } catch (...) {
-        if (outTracks.empty()) outErr = "Error parsing Liked Songs";
+        if (outTracks.empty()) outErr = "Ошибка разбора понравившихся треков";
         break;
       }
     }
-    if (outTracks.empty() && outErr.empty()) outErr = "No Liked Songs found on your YouTube account";
+    if (outTracks.empty() && outErr.empty()) outErr = "В аккаунте YouTube нет понравившихся треков";
     return !outTracks.empty();
   }
 
@@ -2767,9 +2767,9 @@ static bool isLikedBrowseId(const std::string& browseId) {
 }
 
 bool YtMusicClient::setRemoteLikeStatus(const std::string& videoId, bool liked, std::string& outErr) {
-  if (videoId.size() != 11) { outErr = "Invalid video ID"; return false; }
+  if (videoId.size() != 11) { outErr = "Неверный ID видео"; return false; }
   YtAuthConfig cur = auth();
-  if (!cur.isSignedIn()) { outErr = "Not signed in"; return false; }
+  if (!cur.isSignedIn()) { outErr = "Вход не выполнен"; return false; }
 
   if (cur.mode == YtAuthMode::Cookie) {
     json payload = {
@@ -2783,19 +2783,19 @@ bool YtMusicClient::setRemoteLikeStatus(const std::string& videoId, bool liked, 
     };
     const std::string ep = liked ? "like/like" : "like/removelike";
     const std::string resp = postInnerTube(ep, payload.dump(), "https://music.youtube.com", "", true, true);
-    if (resp.empty()) { outErr = "Failed to update Like on YouTube Music"; return false; }
+    if (resp.empty()) { outErr = "Не удалось изменить отметку «Нравится» в YouTube Music"; return false; }
     return true;
   }
 
   if (cur.mode == YtAuthMode::OAuth) {
-    if (!ensureOAuthFresh(cur)) { outErr = "OAuth token expired"; return false; }
+    if (!ensureOAuthFresh(cur)) { outErr = "Токен OAuth истёк"; return false; }
     const std::string url = "https://www.googleapis.com/youtube/v3/videos/rate?id=" +
                             urlEncodeForm(videoId) + "&rating=" + (liked ? "like" : "none");
     long code = 0;
     httpRequestWithBearer("POST", url, cur.accessToken, "", &code);
     if (code >= 200 && code < 300) return true;
-    if (code == 403) outErr = "Sign Out & re-scan QR once to enable YouTube write sync";
-    else outErr = "YouTube like sync failed (HTTP " + std::to_string(code) + ")";
+    if (code == 403) outErr = "Выйдите и снова войдите по QR-коду для записи в YouTube";
+    else outErr = "Ошибка синхронизации отметки YouTube (HTTP " + std::to_string(code) + ")";
     return false;
   }
   return false;
@@ -2803,9 +2803,9 @@ bool YtMusicClient::setRemoteLikeStatus(const std::string& videoId, bool liked, 
 
 bool YtMusicClient::createRemotePlaylist(const std::string& title, std::string& outBrowseId, std::string& outErr) {
   outBrowseId.clear();
-  if (title.empty()) { outErr = "Empty playlist title"; return false; }
+  if (title.empty()) { outErr = "Пустое название плейлиста"; return false; }
   YtAuthConfig cur = auth();
-  if (!cur.isSignedIn()) { outErr = "Not signed in"; return false; }
+  if (!cur.isSignedIn()) { outErr = "Вход не выполнен"; return false; }
 
   if (cur.mode == YtAuthMode::Cookie) {
     json payload = {
@@ -2820,7 +2820,7 @@ bool YtMusicClient::createRemotePlaylist(const std::string& title, std::string& 
     };
     const std::string resp = postInnerTube("playlist/create", payload.dump(),
                                            "https://music.youtube.com", "", true, true);
-    if (resp.empty()) { outErr = "Failed to create playlist on YouTube Music"; return false; }
+    if (resp.empty()) { outErr = "Не удалось создать плейлист YouTube Music"; return false; }
     try {
       auto j = json::parse(resp);
       std::string pid = j.value("playlistId", "");
@@ -2829,12 +2829,12 @@ bool YtMusicClient::createRemotePlaylist(const std::string& title, std::string& 
         return true;
       }
     } catch (...) {}
-    outErr = "YouTube Music did not return a playlist ID";
+    outErr = "YouTube Music не вернул ID плейлиста";
     return false;
   }
 
   if (cur.mode == YtAuthMode::OAuth) {
-    if (!ensureOAuthFresh(cur)) { outErr = "OAuth token expired"; return false; }
+    if (!ensureOAuthFresh(cur)) { outErr = "Токен OAuth истёк"; return false; }
     json payload = {
         {"snippet", {{"title", title}, {"description", "Created on Chrysalis"}}},
         {"status", {{"privacyStatus", "private"}}}
@@ -2853,19 +2853,19 @@ bool YtMusicClient::createRemotePlaylist(const std::string& title, std::string& 
         }
       } catch (...) {}
     }
-    if (code == 403) outErr = "Sign Out & re-scan QR once to enable YouTube playlist sync";
-    else outErr = "Failed to create YouTube playlist (HTTP " + std::to_string(code) + ")";
+    if (code == 403) outErr = "Для синхронизации плейлистов выйдите и снова войдите по QR-коду";
+    else outErr = "Не удалось создать плейлист YouTube (HTTP " + std::to_string(code) + ")";
     return false;
   }
   return false;
 }
 
 bool YtMusicClient::addTrackToRemotePlaylist(const std::string& browseId, const std::string& videoId, std::string& outErr) {
-  if (browseId.empty() || videoId.size() != 11) { outErr = "Invalid playlist/track ID"; return false; }
+  if (browseId.empty() || videoId.size() != 11) { outErr = "Неверный ID плейлиста или трека"; return false; }
   if (isLikedBrowseId(browseId)) return setRemoteLikeStatus(videoId, true, outErr);
 
   YtAuthConfig cur = auth();
-  if (!cur.isSignedIn()) { outErr = "Not signed in"; return false; }
+  if (!cur.isSignedIn()) { outErr = "Вход не выполнен"; return false; }
   const std::string pid = stripVlPrefix(browseId);
 
   if (cur.mode == YtAuthMode::Cookie) {
@@ -2884,12 +2884,12 @@ bool YtMusicClient::addTrackToRemotePlaylist(const std::string& browseId, const 
     const std::string resp = postInnerTube("browse/edit_playlist", payload.dump(),
                                            "https://music.youtube.com", "", true, true);
     if (!resp.empty() && resp.find("STATUS_FAILED") == std::string::npos) return true;
-    outErr = "Could not add song to YouTube Music playlist";
+    outErr = "Не удалось добавить трек в плейлист YouTube Music";
     return false;
   }
 
   if (cur.mode == YtAuthMode::OAuth) {
-    if (!ensureOAuthFresh(cur)) { outErr = "OAuth token expired"; return false; }
+    if (!ensureOAuthFresh(cur)) { outErr = "Токен OAuth истёк"; return false; }
     json payload = {
         {"snippet", {
             {"playlistId", pid},
@@ -2900,19 +2900,19 @@ bool YtMusicClient::addTrackToRemotePlaylist(const std::string& browseId, const 
     httpRequestWithBearer("POST", "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet",
                           cur.accessToken, payload.dump(), &code);
     if (code >= 200 && code < 300) return true;
-    if (code == 403) outErr = "Sign Out & re-scan QR once to enable YouTube playlist sync";
-    else outErr = "Could not add song to YouTube playlist (HTTP " + std::to_string(code) + ")";
+    if (code == 403) outErr = "Для синхронизации плейлистов выйдите и снова войдите по QR-коду";
+    else outErr = "Не удалось добавить трек в плейлист YouTube (HTTP " + std::to_string(code) + ")";
     return false;
   }
   return false;
 }
 
 bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, const std::string& videoId, std::string& outErr) {
-  if (browseId.empty() || videoId.size() != 11) { outErr = "Invalid playlist/track ID"; return false; }
+  if (browseId.empty() || videoId.size() != 11) { outErr = "Неверный ID плейлиста или трека"; return false; }
   if (isLikedBrowseId(browseId)) return setRemoteLikeStatus(videoId, false, outErr);
 
   YtAuthConfig cur = auth();
-  if (!cur.isSignedIn()) { outErr = "Not signed in"; return false; }
+  if (!cur.isSignedIn()) { outErr = "Вход не выполнен"; return false; }
   const std::string pid = stripVlPrefix(browseId);
 
   if (cur.mode == YtAuthMode::Cookie) {
@@ -2921,7 +2921,7 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
     std::string contToken;
     for (int page = 0; page < 5 && setVideoId.empty(); ++page) {
       if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) {
-        outErr = "Cancelled";
+        outErr = "Отменено";
         return false;
       }
       json browsePayload = {
@@ -2980,10 +2980,10 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
       contToken = std::move(nextCont);
     }
     if (switube::native::cancel && switube::native::cancel->load(std::memory_order_relaxed)) {
-      outErr = "Cancelled";
+      outErr = "Отменено";
       return false;
     }
-    if (setVideoId.empty()) { outErr = "Could not locate track in YouTube Music playlist"; return false; }
+    if (setVideoId.empty()) { outErr = "Трек не найден в плейлисте YouTube Music"; return false; }
 
     json payload = {
         {"context", {{"client", {
@@ -3000,12 +3000,12 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
     const std::string resp = postInnerTube("browse/edit_playlist", payload.dump(),
                                            "https://music.youtube.com", "", true, true);
     if (!resp.empty() && resp.find("STATUS_FAILED") == std::string::npos) return true;
-    outErr = "Could not remove song from YouTube Music playlist";
+    outErr = "Не удалось убрать трек из плейлиста YouTube Music";
     return false;
   }
 
   if (cur.mode == YtAuthMode::OAuth) {
-    if (!ensureOAuthFresh(cur)) { outErr = "OAuth token expired"; return false; }
+    if (!ensureOAuthFresh(cur)) { outErr = "Токен OAuth истёк"; return false; }
     const std::string findUrl = "https://www.googleapis.com/youtube/v3/playlistItems?part=id&maxResults=5&playlistId=" +
                                 urlEncodeForm(pid) + "&videoId=" + urlEncodeForm(videoId);
     long code = 0;
@@ -3019,14 +3019,14 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
         }
       } catch (...) {}
     }
-    if (itemId.empty()) { outErr = "Track not found on YouTube playlist"; return false; }
+    if (itemId.empty()) { outErr = "Трек не найден в плейлисте YouTube"; return false; }
     long delCode = 0;
     httpRequestWithBearer("DELETE",
                           "https://www.googleapis.com/youtube/v3/playlistItems?id=" + urlEncodeForm(itemId),
                           cur.accessToken, "", &delCode);
     if (delCode >= 200 && delCode < 300) return true;
-    if (delCode == 403) outErr = "Sign Out & re-scan QR once to enable YouTube playlist sync";
-    else outErr = "Could not remove song on YouTube (HTTP " + std::to_string(delCode) + ")";
+    if (delCode == 403) outErr = "Для синхронизации плейлистов выйдите и снова войдите по QR-коду";
+    else outErr = "Не удалось удалить трек на YouTube (HTTP " + std::to_string(delCode) + ")";
     return false;
   }
   return false;
@@ -3035,7 +3035,7 @@ bool YtMusicClient::removeTrackFromRemotePlaylist(const std::string& browseId, c
 bool YtMusicClient::deleteRemotePlaylist(const std::string& browseId, std::string& outErr) {
   if (browseId.empty() || isLikedBrowseId(browseId)) return false;
   YtAuthConfig cur = auth();
-  if (!cur.isSignedIn()) { outErr = "Not signed in"; return false; }
+  if (!cur.isSignedIn()) { outErr = "Вход не выполнен"; return false; }
   const std::string pid = stripVlPrefix(browseId);
 
   if (cur.mode == YtAuthMode::Cookie) {
@@ -3054,14 +3054,14 @@ bool YtMusicClient::deleteRemotePlaylist(const std::string& browseId, std::strin
   }
 
   if (cur.mode == YtAuthMode::OAuth) {
-    if (!ensureOAuthFresh(cur)) { outErr = "OAuth token expired"; return false; }
+    if (!ensureOAuthFresh(cur)) { outErr = "Токен OAuth истёк"; return false; }
     long code = 0;
     httpRequestWithBearer("DELETE",
                           "https://www.googleapis.com/youtube/v3/playlists?id=" + urlEncodeForm(pid),
                           cur.accessToken, "", &code);
     if (code >= 200 && code < 300) return true;
-    if (code == 403) outErr = "Sign Out & re-scan QR once to enable YouTube playlist sync";
-    else outErr = "Could not delete YouTube playlist (HTTP " + std::to_string(code) + ")";
+    if (code == 403) outErr = "Для синхронизации плейлистов выйдите и снова войдите по QR-коду";
+    else outErr = "Не удалось удалить плейлист YouTube (HTTP " + std::to_string(code) + ")";
     return false;
   }
   return false;

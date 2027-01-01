@@ -59,27 +59,27 @@ struct KnownModuleMeta {
 };
 
 constexpr KnownModuleMeta kWellKnownModules[] = {
-    {0x0100000000001000ULL, "Chrysalis-NX / QLaunch", "HOME Menu replacement (protected)"},
-    {0x010000000000100DULL, "PhotoViewer Applet",     "System Album applet (protected)"},
-    {0x010041544D530000ULL, "Atmosphère ams_mitm",    "Core Atmosphère MITM service (protected)"},
-    {0x010000000000BD00ULL, "MissionControl",         "Bluetooth controller compatibility"},
-    {0x00FF0000636C6BFFULL, "sys-clk",                "CPU/GPU/MEM clock profile manager"},
-    {0x0100000000000351ULL, "sys-clk-OC",             "Overclocked sys-clk profile manager"},
-    {0x0100000000000F12ULL, "Fizeau",                 "Display color & night-shift filter"},
-    {0x420000000007E51AULL, "nx-ovlloader",           "Tesla / Ultrahand overlay loader"},
-    {0x0000000000534C56ULL, "SaltyNX",                "FPS & runtime patching sysmodule"},
-    {0x420000000000000EULL, "sys-ftpd",               "Background FTP file server"},
-    {0x0100000000000352ULL, "emuiibo",                "Virtual amiibo emulation"},
-    {0x4200000000000010ULL, "ldn_mitm",               "Local wireless LAN-play bridge"},
-    {0x420000000000000BULL, "sys-patch",              "Runtime Atmosphère patches"},
-    {0x690000000000000DULL, "sys-con",                "USB third-party controller driver"},
-    {0x00FF0000A53BB665ULL, "sys-con",                "USB third-party controller driver"},
-    {0x4200000000000000ULL, "sys-tune",               "Background audio player"},
-    {0x4200000000000005ULL, "sys-botbase",            "Network automation & memory bridge"},
-    {0x0100000000000069ULL, "sys-dvr",                "USB/Network video streaming"},
-    {0x00FF747765616BFFULL, "sys-tweak",              "Custom system tweaks"},
-    {0x4200000000000013ULL, "TriPlayer",              "Background music sysmodule"},
-    {0x00FF0000B378D640ULL, "sys-screenuploader",     "Automatic screenshot uploader"},
+    {0x0100000000001000ULL, "Chrysalis-NX / QLaunch", "Замена меню HOME (защищено)"},
+    {0x010000000000100DULL, "PhotoViewer Applet",     "Системный альбом (защищено)"},
+    {0x010041544D530000ULL, "Atmosphère ams_mitm",    "Служба MITM Atmosphère (защищено)"},
+    {0x010000000000BD00ULL, "MissionControl",         "Поддержка контроллеров Bluetooth"},
+    {0x00FF0000636C6BFFULL, "sys-clk",                "Профили частот CPU/GPU/ОЗУ"},
+    {0x0100000000000351ULL, "sys-clk-OC",             "Профили разгона sys-clk"},
+    {0x0100000000000F12ULL, "Fizeau",                 "Цветокоррекция и ночной фильтр"},
+    {0x420000000007E51AULL, "nx-ovlloader",           "Загрузчик оверлеев Tesla / Ultrahand"},
+    {0x0000000000534C56ULL, "SaltyNX",                "FPS и патчи во время работы"},
+    {0x420000000000000EULL, "sys-ftpd",               "Фоновый FTP-сервер"},
+    {0x0100000000000352ULL, "emuiibo",                "Эмуляция amiibo"},
+    {0x4200000000000010ULL, "ldn_mitm",               "Мост для сетевой игры по LAN"},
+    {0x420000000000000BULL, "sys-patch",              "Патчи Atmosphère во время работы"},
+    {0x690000000000000DULL, "sys-con",                "Драйвер сторонних контроллеров USB"},
+    {0x00FF0000A53BB665ULL, "sys-con",                "Драйвер сторонних контроллеров USB"},
+    {0x4200000000000000ULL, "sys-tune",               "Фоновый аудиоплеер"},
+    {0x4200000000000005ULL, "sys-botbase",            "Автоматизация сети и доступ к памяти"},
+    {0x0100000000000069ULL, "sys-dvr",                "Трансляция видео по USB или сети"},
+    {0x00FF747765616BFFULL, "sys-tweak",              "Системные настройки"},
+    {0x4200000000000013ULL, "TriPlayer",              "Модуль фоновой музыки"},
+    {0x00FF0000B378D640ULL, "sys-screenuploader",     "Автоотправка снимков экрана"},
 };
 
 const KnownModuleMeta* findKnownMeta(uint64_t tid) {
@@ -250,7 +250,7 @@ bool SysmoduleManager::toggleBoot(uint64_t tid, std::string* outError) {
         auto it = std::find_if(m_modules.begin(), m_modules.end(),
                                [tid](const SysmoduleInfo& m) { return m.tid == tid; });
         if (it == m_modules.end()) {
-            if (outError) *outError = "Sysmodule not found.";
+            if (outError) *outError = "Системный модуль не найден.";
             return false;
         }
         curEnabled = it->bootEnabled;
@@ -262,7 +262,7 @@ bool SysmoduleManager::setBootEnabled(uint64_t tid, bool enable, std::string* ou
     if (outError) outError->clear();
 
     if (isProtected(tid)) {
-        if (outError) *outError = "Protected system module cannot be modified.";
+        if (outError) *outError = "Защищённый модуль нельзя изменить.";
         return false;
     }
 
@@ -273,7 +273,7 @@ bool SysmoduleManager::setBootEnabled(uint64_t tid, bool enable, std::string* ou
         auto it = std::find_if(m_modules.begin(), m_modules.end(),
                                [tid](const SysmoduleInfo& m) { return m.tid == tid; });
         if (it == m_modules.end()) {
-            if (outError) *outError = "Sysmodule not found.";
+            if (outError) *outError = "Системный модуль не найден.";
             return false;
         }
         dirPath = it->dirPath;
@@ -291,12 +291,12 @@ bool SysmoduleManager::setBootEnabled(uint64_t tid, bool enable, std::string* ou
     if (enable) {
         fs::create_directories(flagsDir, ec);
         if (ec) {
-            if (outError) *outError = "Failed to create flags directory on SD.";
+            if (outError) *outError = "Не удалось создать папку флагов на SD.";
             return false;
         }
         FILE* f = std::fopen(boot2Flag.string().c_str(), "wb");
         if (!f) {
-            if (outError) *outError = "Failed to create boot2.flag on SD.";
+            if (outError) *outError = "Не удалось создать boot2.flag на SD.";
             return false;
         }
         const bool flushOk = (std::fflush(f) == 0);
@@ -304,24 +304,24 @@ bool SysmoduleManager::setBootEnabled(uint64_t tid, bool enable, std::string* ou
         if (!flushOk || !closeOk) {
             std::error_code rmEc;
             fs::remove(boot2Flag, rmEc);
-            if (outError) *outError = "Failed to finalize boot2.flag on SD.";
+            if (outError) *outError = "Не удалось завершить создание boot2.flag на SD.";
             return false;
         }
         if (!switchu::commitSdCard("sysmodule_enable")) {
             std::error_code rmEc;
             fs::remove(boot2Flag, rmEc);
-            if (outError) *outError = "Failed to commit boot2.flag to SD.";
+            if (outError) *outError = "Не удалось записать boot2.flag на SD.";
             return false;
         }
     } else {
         fs::remove(boot2Flag, ec);
         std::error_code existsEc;
         if (ec && (fs::exists(boot2Flag, existsEc) || existsEc)) {
-            if (outError) *outError = "Failed to remove boot2.flag from SD.";
+            if (outError) *outError = "Не удалось удалить boot2.flag с SD.";
             return false;
         }
         if (!switchu::commitSdCard("sysmodule_disable")) {
-            if (outError) *outError = "Failed to commit SD changes after disabling sysmodule.";
+            if (outError) *outError = "Не удалось сохранить изменения на SD после отключения модуля.";
             return false;
         }
     }

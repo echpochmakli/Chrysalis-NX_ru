@@ -165,7 +165,7 @@ void RemoteAuth::Run() {
     if (!generated) {
         std::lock_guard<std::mutex> lk(mu_);
         snap_.phase = Phase::Failed;
-        snap_.error = "Couldn't create the login key.";
+        snap_.error = "Не удалось создать ключ входа.";
         Http::ThreadCleanup();
         return;
     }
@@ -197,7 +197,7 @@ bool RemoteAuth::Session(Key& key) {
         LOG("remote auth: %s", err.c_str());
         {
             std::lock_guard<std::mutex> lk(mu_);
-            snap_.error = "Can't reach Discord (" + err + ")";
+            snap_.error = "Нет связи с Discord (" + err + ")";
         }
         // Retry after a pause without holding mu_ so the UI never blocks.
         for (int i = 0; i < 30 && !stop_; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -228,7 +228,7 @@ bool RemoteAuth::Session(Key& key) {
                 if (!key.Decrypt(J::S(root, "encrypted_nonce"), nonce)) {
                     std::lock_guard<std::mutex> lk(mu_);
                     snap_.phase = Phase::Failed;
-                    snap_.error = "Login handshake failed.";
+                    snap_.error = "Ошибка согласования при входе.";
                     return false;
                 }
                 std::string nonceB64 = Str::Base64Url(nonce.data(), nonce.size());
@@ -288,7 +288,7 @@ bool RemoteAuth::Session(Key& key) {
                     LOG("remote auth: logged in as %s", snap_.username.c_str());
                 } else {
                     snap_.phase = Phase::Failed;
-                    snap_.error = r.Ok() ? "Discord sent an unreadable token." : Api::ErrorText(r);
+                    snap_.error = r.Ok() ? "Не удалось прочитать токен Discord." : Api::ErrorText(r);
                     LOG("remote auth: ticket exchange failed: HTTP %ld %s", r.status, r.body.substr(0, 200).c_str());
                 }
                 ws.Close();

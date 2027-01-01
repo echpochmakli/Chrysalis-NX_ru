@@ -1,3 +1,4 @@
+#include "core/RussianText.hpp"
 #include "services/HbUpdaterService.hpp"
 #include "core/ClockWrap.hpp"
 #include "core/DisplayFit.hpp"
@@ -803,7 +804,7 @@ bool HbUpdaterService::fetchRepoJson(const std::shared_ptr<State>& st, void* cur
             if (cachedUtc > 0 && nowUtc >= cachedUtc && (nowUtc - cachedUtc) < kCacheTtlSec) {
                 if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) &&
                     isValidRepoCatalogJson(outJson)) {
-                    setProgress(st, 40.f, "Loaded HB App Store catalog from cache");
+                    setProgress(st, 40.f, "Каталог HB App Store загружен из кэша");
                     return true;
                 }
                 outJson.clear();
@@ -819,7 +820,7 @@ bool HbUpdaterService::fetchRepoJson(const std::shared_ptr<State>& st, void* cur
         if (!curl) {
             curl = curl_easy_init();
             if (!curl) {
-                outErr = "HTTP client initialization failed.";
+                outErr = "Ошибка запуска клиента HTTP.";
                 return false;
             }
             ownedHere = true;
@@ -854,29 +855,29 @@ bool HbUpdaterService::fetchRepoJson(const std::shared_ptr<State>& st, void* cur
         if (ownedHere) curl_easy_cleanup(curl);
 
         if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
-            outErr = "Cancelled.";
+            outErr = "Отменено.";
             return false;
         }
         if (rc != CURLE_OK) {
             outErr = (rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT)
-                   ? "No internet connection."
-                   : (std::string("Catalog download error (") + std::to_string(static_cast<int>(rc)) + ").");
+                   ? "Нет подключения к интернету."
+                   : (std::string("Ошибка загрузки каталога (") + std::to_string(static_cast<int>(rc)) + ").");
             return false;
         }
         if (code < 200 || code >= 300 || outJson.size() < 32) {
-            outErr = "HB App Store returned HTTP " + std::to_string(code) + ".";
+            outErr = "Ответ HB App Store: HTTP " + std::to_string(code) + ".";
             return false;
         }
         // M-06: Validate JSON schema ("packages" array) BEFORE trusting or caching the 6h response!
         if (!isValidRepoCatalogJson(outJson)) {
             outJson.clear();
-            outErr = "Invalid HB App Store catalog response.";
+            outErr = "Неверный ответ каталога HB App Store.";
             return false;
         }
         return true;
     };
 
-    setProgress(st, 5.f, "Fetching HB App Store catalog...");
+    setProgress(st, 5.f, "Загрузка каталога HB App Store...");
     bool ok = tryUrl(kRepoUrl);
     if (!ok && !st->stop.load(std::memory_order_acquire) && !st->cancel.load(std::memory_order_acquire)) {
         ok = tryUrl(kRepoMirrorUrl);
@@ -894,7 +895,7 @@ bool HbUpdaterService::fetchRepoJson(const std::shared_ptr<State>& st, void* cur
     // Fallback to stale disk cache if offline (validated before use)
     if (readFileString(kCacheJsonPath, outJson, kMaxRepoJsonBytes) && isValidRepoCatalogJson(outJson)) {
         outErr.clear();
-        setProgress(st, 45.f, "Using cached HB App Store catalog (offline)");
+        setProgress(st, 45.f, "Каталог HB App Store из кэша (без сети)");
         return true;
     }
     outJson.clear();
@@ -902,27 +903,27 @@ bool HbUpdaterService::fetchRepoJson(const std::shared_ptr<State>& st, void* cur
 }
 
 void HbUpdaterService::runCheck(const std::shared_ptr<State>& st, void* curlHandle, bool forceRefresh) {
-    setProgress(st, 2.f, "Scanning installed homebrew...");
+    setProgress(st, 2.f, "Поиск установленного Homebrew...");
     const auto installed = scanInstalledNros(st->stop, st->cancel);
     const auto getRecords = scanAppstoreGetRecords(st->stop, st->cancel);
 
     if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
-        setProgress(st, 0.f, "Cancelled");
+        setProgress(st, 0.f, "Отменено");
         return;
     }
 
     std::string rawJson, err;
     if (!fetchRepoJson(st, curlHandle, forceRefresh, rawJson, err)) {
-        setError(st, err.empty() ? "Could not fetch HB App Store catalog." : err);
+        setError(st, err.empty() ? "Не удалось получить каталог HB App Store." : err);
         return;
     }
 
     if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
-        setProgress(st, 0.f, "Cancelled");
+        setProgress(st, 0.f, "Отменено");
         return;
     }
 
-    setProgress(st, 60.f, "Matching installed apps...");
+    setProgress(st, 60.f, "Сверка приложений...");
 
     // Build fast lookup tables for installed NROs
     std::unordered_map<std::string, size_t> byRelPath;
@@ -934,7 +935,7 @@ void HbUpdaterService::runCheck(const std::shared_ptr<State>& st, void* curlHand
 
     yyjson_doc* doc = yyjson_read(rawJson.data(), rawJson.size(), 0);
     if (!doc) {
-        setError(st, "Failed to parse HB App Store catalog.");
+        setError(st, "Ошибка разбора каталога HB App Store.");
         return;
     }
 
@@ -1048,7 +1049,7 @@ void HbUpdaterService::runCheck(const std::shared_ptr<State>& st, void* curlHand
 
     // M-06: On cancel/stop, bail out WITHOUT publishing a partial list or setting hasChecked!
     if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
-        setProgress(st, 0.f, "Cancelled");
+        setProgress(st, 0.f, "Отменено");
         return;
     }
 
@@ -1072,8 +1073,8 @@ void HbUpdaterService::runCheck(const std::shared_ptr<State>& st, void* curlHand
     st->hasChecked.store(true, std::memory_order_release);
 
     const std::string doneMsg = (updCount > 0)
-        ? (std::to_string(updCount) + (updCount == 1 ? " homebrew update available" : " homebrew updates available"))
-        : "All matched homebrew apps are up to date";
+        ? (std::to_string(updCount) + countForm(updCount, " обновление Homebrew", " обновления Homebrew", " обновлений Homebrew"))
+        : "Все найденные приложения Homebrew обновлены";
     setProgress(st, 100.f, doneMsg);
 }
 
@@ -1082,7 +1083,7 @@ bool HbUpdaterService::downloadZip(const std::shared_ptr<State>& st, void* curlH
                                    float progStart, float progSpan, std::string& outErr) {
     outErr.clear();
     if (!isSafePkgName(pkgName)) {
-        outErr = "Invalid package name.";
+        outErr = "Неверное имя пакета.";
         return false;
     }
 
@@ -1091,7 +1092,7 @@ bool HbUpdaterService::downloadZip(const std::shared_ptr<State>& st, void* curlH
     if (statvfs("sdmc:/", &vfs) == 0) {
         const uint64_t freeBytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
         if (freeBytes < 32ULL * 1024ULL * 1024ULL) {
-            outErr = "Not enough free space on microSD.";
+            outErr = "Недостаточно места на microSD.";
             return false;
         }
     }
@@ -1107,14 +1108,14 @@ bool HbUpdaterService::downloadZip(const std::shared_ptr<State>& st, void* curlH
 
     for (const std::string& url : urls) {
         if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
-            outErr = "Download cancelled.";
+            outErr = "Загрузка отменена.";
             return false;
         }
 
         fs::remove(dstPath, ec);
         FILE* fp = std::fopen(dstPath.c_str(), "wb");
         if (!fp) {
-            outErr = "Failed to open temporary download file on SD.";
+            outErr = "Не удалось открыть временный файл на SD.";
             return false;
         }
         std::vector<char> ioBuf(64 * 1024);
@@ -1130,7 +1131,7 @@ bool HbUpdaterService::downloadZip(const std::shared_ptr<State>& st, void* curlH
             if (!curl) {
                 std::fclose(fp);
                 fs::remove(dstPath, ec);
-                outErr = "HTTP client init failed.";
+                outErr = "Ошибка запуска клиента HTTP.";
                 return false;
             }
             ownedHere = true;
@@ -1177,7 +1178,7 @@ bool HbUpdaterService::downloadZip(const std::shared_ptr<State>& st, void* curlH
 
         if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
             fs::remove(dstPath, ec);
-            outErr = "Download cancelled.";
+            outErr = "Загрузка отменена.";
             return false;
         }
 
@@ -1187,12 +1188,12 @@ bool HbUpdaterService::downloadZip(const std::shared_ptr<State>& st, void* curlH
 
         fs::remove(dstPath, ec);
         if (wctx.writeError || !flushOk || !closeOk) {
-            outErr = "microSD write error while downloading.";
+            outErr = "Ошибка записи на microSD при загрузке.";
             return false;
         }
         outErr = (rc != CURLE_OK)
-               ? (std::string("Download failed (") + std::to_string(static_cast<int>(rc)) + ").")
-               : ("Package download HTTP " + std::to_string(code) + ".");
+               ? (std::string("Ошибка загрузки (") + std::to_string(static_cast<int>(rc)) + ").")
+               : ("Загрузка пакета: HTTP " + std::to_string(code) + ".");
     }
     return false;
 }
@@ -1203,13 +1204,13 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
     outErr.clear();
     unzFile uf = unzOpen64(zipPath.c_str());
     if (!uf) {
-        outErr = "Invalid or corrupt ZIP archive.";
+        outErr = "Неверный или повреждённый архив ZIP.";
         return false;
     }
 
     if (unzGoToFirstFile(uf) != UNZ_OK) {
         unzClose(uf);
-        outErr = "Empty ZIP archive.";
+        outErr = "Пустой архив ZIP.";
         return false;
     }
 
@@ -1228,13 +1229,13 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
         char nameBuf[512]{};
         if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
             unzClose(uf);
-            outErr = "Corrupt ZIP directory entry.";
+            outErr = "Повреждена запись каталога ZIP.";
             return false;
         }
         std::string norm;
         if (!isSafeZipRelPath(nameBuf, norm)) {
             unzClose(uf);
-            outErr = "Refused unsafe path inside ZIP archive.";
+            outErr = "Заблокирован небезопасный путь в ZIP.";
             return false;
         }
         if (norm.back() == '/') continue; // Directory entry
@@ -1242,13 +1243,13 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
 
         if (!isSafeExtractDestination(norm)) {
             unzClose(uf);
-            outErr = "Refused protected destination inside ZIP: " + norm;
+            outErr = "Путь назначения в ZIP защищён: " + norm;
             return false;
         }
 
         if (!seenLowerRel.insert(toLowerAscii(norm)).second) {
             unzClose(uf);
-            outErr = "Duplicate entry inside package ZIP.";
+            outErr = "Повторяющаяся запись в ZIP пакета.";
             return false;
         }
 
@@ -1257,12 +1258,12 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
             ++nroCount;
             if (fi.uncompressed_size < sizeof(NroStart) + sizeof(NroHeader)) {
                 unzClose(uf);
-                outErr = "Invalid NRO payload (too small).";
+                outErr = "Файл NRO слишком мал.";
                 return false;
             }
             if (unzOpenCurrentFile(uf) != UNZ_OK) {
                 unzClose(uf);
-                outErr = "Failed to inspect NRO inside ZIP.";
+                outErr = "Не удалось проверить NRO в ZIP.";
                 return false;
             }
             uint8_t head[sizeof(NroStart) + sizeof(NroHeader)]{};
@@ -1275,14 +1276,14 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
             unzCloseCurrentFile(uf);
             if (got < sizeof(head)) {
                 unzClose(uf);
-                outErr = "Truncated NRO header inside ZIP.";
+                outErr = "Неполный заголовок NRO в ZIP.";
                 return false;
             }
             NroHeader nroHdr{};
             std::memcpy(&nroHdr, head + sizeof(NroStart), sizeof(nroHdr));
             if (nroHdr.magic != NROHEADER_MAGIC) {
                 unzClose(uf);
-                outErr = "Invalid NRO0 magic header in archive.";
+                outErr = "Неверная сигнатура NRO0 в архиве.";
                 return false;
             }
         }
@@ -1293,7 +1294,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
 
     if (plan.empty() || nroCount == 0) {
         unzClose(uf);
-        outErr = "Package ZIP does not contain a valid .nro application.";
+        outErr = "В ZIP нет корректного приложения .nro.";
         return false;
     }
 
@@ -1304,7 +1305,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
         const uint64_t needBytes = totalUncompressed + (16ULL * 1024ULL * 1024ULL);
         if (freeBytes < needBytes) {
             unzClose(uf);
-            outErr = "Not enough microSD space to extract package.";
+            outErr = "Недостаточно места на microSD для распаковки.";
             return false;
         }
     }
@@ -1330,7 +1331,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
 
     if (unzGoToFirstFile(uf) != UNZ_OK) {
         unzClose(uf);
-        outErr = "Failed to rewind ZIP archive.";
+        outErr = "Не удалось вернуться в начало ZIP.";
         return false;
     }
 
@@ -1341,14 +1342,14 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
     do {
         if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
             stageOk = false;
-            outErr = "Update cancelled.";
+            outErr = "Обновление отменено.";
             break;
         }
         unz_file_info64 fi{};
         char nameBuf[512]{};
         if (unzGetCurrentFileInfo64(uf, &fi, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
             stageOk = false;
-            outErr = "ZIP entry read error.";
+            outErr = "Ошибка чтения записи ZIP.";
             break;
         }
         std::string norm;
@@ -1367,7 +1368,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
 
         if (unzOpenCurrentFile(uf) != UNZ_OK) {
             stageOk = false;
-            outErr = "Failed to open ZIP entry.";
+            outErr = "Не удалось открыть запись ZIP.";
             break;
         }
 
@@ -1375,7 +1376,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
         if (!out) {
             unzCloseCurrentFile(uf);
             stageOk = false;
-            outErr = "Failed to create staging file on SD.";
+            outErr = "Не удалось создать временный файл на SD.";
             break;
         }
 
@@ -1383,19 +1384,19 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
         while (true) {
             if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
                 fileOk = false;
-                outErr = "Update cancelled.";
+                outErr = "Обновление отменено.";
                 break;
             }
             const int n = unzReadCurrentFile(uf, buf.data(), static_cast<unsigned>(buf.size()));
             if (n < 0) {
                 fileOk = false;
-                outErr = "ZIP decompression failed.";
+                outErr = "Ошибка распаковки ZIP.";
                 break;
             }
             if (n == 0) break;
             if (std::fwrite(buf.data(), 1, static_cast<size_t>(n), out) != static_cast<size_t>(n)) {
                 fileOk = false;
-                outErr = "microSD write failed during extraction.";
+                outErr = "Ошибка записи на microSD при распаковке.";
                 break;
             }
         }
@@ -1408,7 +1409,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
             fs::remove(tmpPath, ec);
             stageOk = false;
             if (outErr.empty()) {
-                outErr = (crcRes != UNZ_OK) ? "ZIP CRC32 verification failed." : "SD write failed.";
+                outErr = (crcRes != UNZ_OK) ? "Не совпадает CRC32 в ZIP." : "Ошибка записи на SD.";
             }
             break;
         }
@@ -1416,14 +1417,14 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
         if (isNro && !verifyNroFileMagic(tmpPath)) {
             fs::remove(tmpPath, ec);
             stageOk = false;
-            outErr = "Extracted NRO failed NRO0 verification.";
+            outErr = "Распакованный NRO не прошёл проверку NRO0.";
             break;
         }
 
         staged.push_back(StagedFile{tmpPath, dstPath, bakPath, false, false, false});
         ++doneCount;
         const float frac = static_cast<float>(doneCount) / static_cast<float>(std::max<size_t>(1, plan.size()));
-        setProgress(st, progStart + frac * progSpan * 0.85f, "Staging " + pkg.title + "...");
+        setProgress(st, progStart + frac * progSpan * 0.85f, "Подготовка: " + pkg.title + "...");
     } while (unzGoToNextFile(uf) == UNZ_OK);
 
     unzClose(uf);
@@ -1435,7 +1436,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
             fs::remove(sf.tmpPath, ec);
             ec.clear();
         }
-        if (outErr.empty()) outErr = "Incomplete package extraction.";
+        if (outErr.empty()) outErr = "Пакет распакован не полностью.";
         return false;
     }
 
@@ -1446,7 +1447,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
         ~CriticalGuard() { flag.store(false, std::memory_order_release); }
     } critGuard(st->inCriticalSdCommit);
 
-    setProgress(st, progStart + progSpan * 0.90f, "Installing " + pkg.title + "...");
+    setProgress(st, progStart + progSpan * 0.90f, "Установка: " + pkg.title + "...");
 
     auto rollbackAll = [&]() {
         for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
@@ -1476,7 +1477,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
             fs::rename(sf.dstPath, sf.bakPath, ec);
             if (ec) {
                 allPromoted = false;
-                outErr = "Failed to back up " + fs::path(sf.dstPath).filename().string();
+                outErr = "Не удалось создать копию: " + fs::path(sf.dstPath).filename().string();
                 break;
             }
             sf.backedUp = true;
@@ -1485,7 +1486,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
         fs::rename(sf.tmpPath, sf.dstPath, ec);
         if (ec) {
             allPromoted = false;
-            outErr = "Failed to install " + fs::path(sf.dstPath).filename().string();
+            outErr = "Ошибка установки: " + fs::path(sf.dstPath).filename().string();
             break;
         }
         sf.promoted = true;
@@ -1493,7 +1494,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
 
     if (!allPromoted) {
         rollbackAll();
-        outErr += " (rolled back safely).";
+        outErr += " (изменения отменены).";
         return false;
     }
 
@@ -1502,7 +1503,7 @@ bool HbUpdaterService::validateAndExtractZip(const std::shared_ptr<State>& st,
     // Commit live promoted files FIRST while .hbupd.bak backups still exist; roll back if commit fails!
     if (!switchu::commitSdCard("hb_updater_install")) {
         rollbackAll();
-        outErr = "microSD commit failed (rolled back safely).";
+        outErr = "Ошибка записи на microSD (изменения отменены).";
         return false;
     }
 
@@ -1557,7 +1558,7 @@ bool HbUpdaterService::writePackageInfoMarker(const HbPackageInfo& pkg) {
 bool HbUpdaterService::runUpdateSingle(const std::shared_ptr<State>& st, void* curlHandle,
                                        const std::string& pkgName, float progStart, float progSpan) {
     if (!isSafePkgName(pkgName)) {
-        setError(st, "Invalid package name.");
+        setError(st, "Неверное имя пакета.");
         return false;
     }
 
@@ -1575,22 +1576,22 @@ bool HbUpdaterService::runUpdateSingle(const std::shared_ptr<State>& st, void* c
     }
 
     if (!found) {
-        setError(st, "Homebrew package not found: " + pkgName);
+        setError(st, "Пакет Homebrew не найден: " + pkgName);
         return false;
     }
     if (!isSafePkgName(target.pkgName)) {
-        setError(st, "Refused unsafe package name.");
+        setError(st, "Небезопасное имя пакета.");
         return false;
     }
     if (target.isProtected || isProtectedApp(target.pkgName, target.installedPath)) {
-        setError(st, target.title + " is a protected system app.");
+        setError(st, target.title + " — защищённое системное приложение.");
         return false;
     }
 
     const std::string zipPart = "sdmc:/switch/ChrysalisNX/cache/hb_upd_" + target.pkgName + ".zip.part";
     std::string err;
 
-    setProgress(st, progStart, "Downloading " + target.title + "...");
+    setProgress(st, progStart, "Загрузка: " + target.title + "...");
     if (!downloadZip(st, curlHandle, target.pkgName, zipPart, progStart, progSpan * 0.70f, err)) {
         {
             std::lock_guard<std::mutex> lk(st->mutex);
@@ -1605,7 +1606,7 @@ bool HbUpdaterService::runUpdateSingle(const std::shared_ptr<State>& st, void* c
         return false;
     }
 
-    setProgress(st, progStart + progSpan * 0.72f, "Verifying " + target.title + "...");
+    setProgress(st, progStart + progSpan * 0.72f, "Проверка: " + target.title + "...");
     const bool ok = validateAndExtractZip(st, zipPart, target, progStart + progSpan * 0.72f, progSpan * 0.28f, err);
     std::error_code ec;
     fs::remove(zipPart, ec);
@@ -1636,7 +1637,7 @@ bool HbUpdaterService::runUpdateSingle(const std::shared_ptr<State>& st, void* c
             }
         }
     }
-    setProgress(st, progStart + progSpan, "Updated " + target.title + " to " + target.remoteVersion);
+    setProgress(st, progStart + progSpan, "Обновлено: " + target.title + " до " + target.remoteVersion);
     return true;
 }
 
@@ -1652,7 +1653,7 @@ void HbUpdaterService::runUpdateAll(const std::shared_ptr<State>& st, void* curl
     }
 
     if (targets.empty()) {
-        setProgress(st, 100.f, "No homebrew updates available");
+        setProgress(st, 100.f, "Нет обновлений Homebrew");
         return;
     }
 
@@ -1661,7 +1662,7 @@ void HbUpdaterService::runUpdateAll(const std::shared_ptr<State>& st, void* curl
     int failed = 0;
     for (size_t i = 0; i < targets.size(); ++i) {
         if (st->stop.load(std::memory_order_acquire) || st->cancel.load(std::memory_order_acquire)) {
-            setProgress(st, static_cast<float>(i) * slice, "Update All cancelled");
+            setProgress(st, static_cast<float>(i) * slice, "Обновление всех пакетов отменено");
             return;
         }
         if (runUpdateSingle(st, curlHandle, targets[i], static_cast<float>(i) * slice, slice)) {
@@ -1672,10 +1673,10 @@ void HbUpdaterService::runUpdateAll(const std::shared_ptr<State>& st, void* curl
     }
 
     if (failed == 0) {
-        setProgress(st, 100.f, "Updated " + std::to_string(succeeded) +
-                               (succeeded == 1 ? " app successfully" : " apps successfully"));
+        setProgress(st, 100.f, "Обновлено: " + std::to_string(succeeded) +
+                               countForm(succeeded, " приложение", " приложения", " приложений"));
     } else {
-        setProgress(st, 100.f, "Updated " + std::to_string(succeeded) + ", failed " + std::to_string(failed));
+        setProgress(st, 100.f, "Обновлено: " + std::to_string(succeeded) + ", ошибок: " + std::to_string(failed));
     }
 }
 

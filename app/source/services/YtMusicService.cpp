@@ -1,3 +1,4 @@
+#include "core/RussianText.hpp"
 #include "services/YtMusicService.hpp"
 #include "core/BackgroundThread.hpp"
 #include "core/DisplayFit.hpp"
@@ -52,7 +53,7 @@ switube::YtTrack cleanTrack(switube::YtTrack t) {
     t.title  = CleanDiscordText(t.title);
     t.artist = CleanDiscordText(t.artist);
     t.album  = CleanDiscordText(t.album);
-    if (t.title.empty()) t.title = "Untitled Track";
+    if (t.title.empty()) t.title = "Трек без названия";
     return t;
 }
 
@@ -271,7 +272,7 @@ bool spawnNxThread(Thread& outThread, void (*fn)(void*), void* arg, size_t stack
 YtMusicService::YtMusicService() : m_state(std::make_shared<State>()) {
     YtSavedPlaylist liked;
     liked.id = "liked";
-    liked.name = "Liked Songs";
+    liked.name = "Понравившиеся";
     m_state->playlists.push_back(std::move(liked));
 }
 
@@ -614,7 +615,7 @@ void YtMusicService::loadDiskInitialState(const std::shared_ptr<State>& st) {
             }
             if (!alreadyQueued) {
                 st->authBusy = true;
-                st->authStatus = "Syncing Liked Songs, Playlists & Speed Dial...";
+                st->authStatus = "Синхронизация отметок, плейлистов и быстрого доступа...";
                 st->authError.clear();
                 Job j;
                 j.kind = JobKind::AutoSyncAccount;
@@ -698,7 +699,7 @@ void YtMusicService::signInWithCookieInternal(const std::string& rawCookieOrHead
     {
         WriteGuard lk(m_state->mutex, m_state->revision);
         m_state->authBusy = true;
-        m_state->authStatus = "Verifying YouTube Music cookie...";
+        m_state->authStatus = "Проверка cookie YouTube Music...";
         m_state->authError.clear();
     }
     Job j;
@@ -720,10 +721,10 @@ bool YtMusicService::importCookieFromFile(std::string& outMsg) {
         std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         if (content.size() < 16) continue;
         signInWithCookieInternal(content, path);
-        outMsg = std::string("Loaded ") + path + " — verifying...";
+        outMsg = std::string("Загружено: ") + path + " — проверка...";
         return true;
     }
-    outMsg = "Place your music.youtube.com Cookie in sdmc:/switch/ChrysalisNX/yt_cookie.txt via MTP";
+    outMsg = "Скопируйте cookie music.youtube.com в sdmc:/switch/ChrysalisNX/yt_cookie.txt через MTP";
     WriteGuard lk(m_state->mutex, m_state->revision);
     m_state->authError = outMsg;
     return false;
@@ -738,7 +739,7 @@ void YtMusicService::setOAuthCredentials(const std::string& clientId, const std:
         m_state->auth.oauthClientId = clientId;
         m_state->auth.oauthClientSecret = clientSecret;
         m_state->authError.clear();
-        m_state->authStatus = clientId.empty() ? "Cleared Google OAuth credentials" : "Saved Google Cloud TV OAuth credentials";
+        m_state->authStatus = clientId.empty() ? "Данные Google OAuth удалены" : "Данные Google Cloud TV OAuth сохранены";
         copy = m_state->auth;
         scheduleSaveAuthLocked(*m_state, copy);
     }
@@ -775,7 +776,7 @@ void YtMusicService::startOAuthQrLogin() {
         cid = m_state->auth.oauthClientId;
         csec = m_state->auth.oauthClientSecret;
         if (cid.empty()) {
-            m_state->authError = "Set your Google Cloud TV OAuth Client ID first (Row 2) or use Cookie Auth";
+            m_state->authError = "Укажите Client ID Google Cloud TV OAuth (строка 2) или войдите по cookie";
             return;
         }
         myGen = ++m_state->oauthGen;
@@ -784,7 +785,7 @@ void YtMusicService::startOAuthQrLogin() {
         m_state->authBusy = true;
         m_state->qrUrl.clear();
         m_state->qrUserCode.clear();
-        m_state->authStatus = "Requesting Google device code...";
+        m_state->authStatus = "Запрос кода устройства Google...";
         m_state->authError.clear();
     }
 
@@ -818,7 +819,7 @@ void YtMusicService::startOAuthQrLogin() {
         if (m_state->oauthGen == myGen) {
             m_state->oauthPolling = false;
             m_state->authBusy = false;
-            m_state->authError = "Could not start Google QR login worker";
+            m_state->authError = "Не удалось запустить обработчик входа Google по QR-коду";
             m_state->authStatus.clear();
         }
     }
@@ -851,7 +852,7 @@ void YtMusicService::oauthPollLoop(std::shared_ptr<State> st, uint64_t myGen,
         if (st->oauthGen != myGen || isAborted()) return;
         st->oauthPolling = false;
         st->authBusy = false;
-        st->authError = info.error.empty() ? "Could not start Google QR login" : info.error;
+        st->authError = info.error.empty() ? "Не удалось начать вход в Google по QR-коду" : info.error;
         st->authStatus.clear();
         return;
     }
@@ -861,7 +862,7 @@ void YtMusicService::oauthPollLoop(std::shared_ptr<State> st, uint64_t myGen,
         st->authBusy = false;
         st->qrUrl = info.verificationUrl;
         st->qrUserCode = info.userCode;
-        st->authStatus = "Scan QR or open google.com/device and enter code";
+        st->authStatus = "Сканируйте QR-код или введите код на google.com/device";
         st->authError.clear();
     }
 
@@ -886,7 +887,7 @@ void YtMusicService::oauthPollLoop(std::shared_ptr<State> st, uint64_t myGen,
             if (isAborted()) return;
             nextAuth.accountName = CleanDiscordText(nextAuth.accountName);
             nextAuth.accountHandle = CleanDiscordText(nextAuth.accountHandle);
-            if (nextAuth.accountName.empty()) nextAuth.accountName = "YouTube Account";
+            if (nextAuth.accountName.empty()) nextAuth.accountName = "Аккаунт YouTube";
 
             bool applied = false;
             {
@@ -898,7 +899,7 @@ void YtMusicService::oauthPollLoop(std::shared_ptr<State> st, uint64_t myGen,
                 st->authBusy = true;
                 st->qrUrl.clear();
                 st->qrUserCode.clear();
-                st->authStatus = "Signed in as " + nextAuth.accountName + "!";
+                st->authStatus = "Вы вошли как " + nextAuth.accountName + "!";
                 st->authError.clear();
                 st->loadingFeed = true;
                 st->browseTitle = "Home Feed";
@@ -929,7 +930,7 @@ void YtMusicService::oauthPollLoop(std::shared_ptr<State> st, uint64_t myGen,
             st->authBusy = false;
             st->qrUrl.clear();
             st->qrUserCode.clear();
-            st->authError = err.empty() ? "Google login was cancelled or expired" : err;
+            st->authError = err.empty() ? "Вход в Google отменён или время истекло" : err;
             st->authStatus.clear();
             return;
         }
@@ -942,7 +943,7 @@ void YtMusicService::oauthPollLoop(std::shared_ptr<State> st, uint64_t myGen,
         st->authBusy = false;
         st->qrUrl.clear();
         st->qrUserCode.clear();
-        st->authError = "Device code expired — start QR Sign In again";
+        st->authError = "Код устройства истёк. Повторите вход по QR-коду";
         st->authStatus.clear();
     }
 }
@@ -959,7 +960,7 @@ void YtMusicService::signOut() {
         cleared.oauthClientSecret = m_state->auth.oauthClientSecret;
         m_state->auth = cleared;
         m_state->authBusy = false;
-        m_state->authStatus = "Signed out of YouTube Music";
+        m_state->authStatus = "Вы вышли из YouTube Music";
         m_state->authError.clear();
         scheduleSaveAuthLocked(*m_state, cleared);
     }
@@ -974,7 +975,7 @@ void YtMusicService::requestAutoSyncAccount() {
         WriteGuard lk(m_state->mutex, m_state->revision);
         if (!m_state->auth.isSignedIn()) return;
         m_state->authBusy = true;
-        m_state->authStatus = "Syncing Liked Songs, Playlists & Speed Dial...";
+        m_state->authStatus = "Синхронизация отметок, плейлистов и быстрого доступа...";
         m_state->authError.clear();
     }
     Job j;
@@ -986,11 +987,11 @@ void YtMusicService::requestLikedSongs() {
     {
         WriteGuard lk(m_state->mutex, m_state->revision);
         m_state->loadingFeed = true;
-        m_state->browseTitle = "Liked Songs (YT)";
+        m_state->browseTitle = "Понравившиеся (YT)";
         m_state->browsePlaylistId = "VLLM";
         m_state->browsePlaylistCover.clear();
         m_state->errorText.clear();
-        m_state->authStatus = "Loading your Liked Songs from YouTube Music...";
+        m_state->authStatus = "Загрузка понравившихся треков YouTube Music...";
     }
     Job j;
     j.kind = JobKind::FetchLikedSongs;
@@ -1002,11 +1003,11 @@ void YtMusicService::requestSyncAccountPlaylists() {
         WriteGuard lk(m_state->mutex, m_state->revision);
         m_state->authBusy = true;
         m_state->loadingFeed = true;
-        m_state->browseTitle = "My YT Playlists";
+        m_state->browseTitle = "Плейлисты YT";
         m_state->browsePlaylistId.clear();
         m_state->browsePlaylistCover.clear();
         m_state->errorText.clear();
-        m_state->authStatus = "Syncing your YouTube Music playlists...";
+        m_state->authStatus = "Синхронизация плейлистов YouTube Music...";
         m_state->authError.clear();
     }
     Job j;
@@ -1018,10 +1019,10 @@ void YtMusicService::requestImportPlaylistByUrl(const std::string& urlOrId) {
     const std::string bid = switube::YtMusicClient::extractPlaylistIdFromInput(urlOrId);
     if (bid.empty()) {
         WriteGuard lk(m_state->mutex, m_state->revision);
-        m_state->authError = "Enter a valid YouTube playlist URL or PL... ID";
+        m_state->authError = "Введите ссылку на плейлист YouTube или ID вида PL...";
         return;
     }
-    requestPlaylist(bid, "Imported Playlist");
+    requestPlaylist(bid, "Импортированный плейлист");
 }
 
 void YtMusicService::loadRecentFromDisk(const std::shared_ptr<State>& st) {
@@ -1061,7 +1062,7 @@ void YtMusicService::loadPlaylistsFromDisk(const std::shared_ptr<State>& st) {
     if (loaded.empty()) {
         YtSavedPlaylist liked;
         liked.id = "liked";
-        liked.name = "Liked Songs";
+        liked.name = "Понравившиеся";
         loaded.push_back(std::move(liked));
     }
 
@@ -1181,7 +1182,7 @@ void YtMusicService::downloadTrack(const switube::YtTrack& track) {
     if (!validVideoId(track.id) || track.isPlaylist || track.isArtist) return;
     if (isTrackDownloaded(track.id)) {
         WriteGuard lk(m_state->mutex, m_state->revision);
-        m_state->statusText = "Already saved offline: " + track.title;
+        m_state->statusText = "Уже скачано: " + track.title;
         return;
     }
     initialize();
@@ -1190,7 +1191,7 @@ void YtMusicService::downloadTrack(const switube::YtTrack& track) {
         m_state->deletedDownloadIds.erase(track.id);
         m_state->downloading = true;
         m_state->downloadingTitle = track.title;
-        m_state->statusText = "Downloading offline: " + track.title + "...";
+        m_state->statusText = "Скачивание: " + track.title + "...";
         m_state->errorText.clear();
         m_state->dlJobs.push_back(cleanTrack(track));
     }
@@ -1277,7 +1278,7 @@ void YtMusicService::requestPlaylist(const std::string& browseId, const std::str
     {
         WriteGuard lk(m_state->mutex, m_state->revision);
         m_state->loadingFeed = true;
-        m_state->browseTitle = title.empty() ? "Playlist" : title;
+        m_state->browseTitle = title.empty() ? "Плейлист" : title;
         m_state->browsePlaylistId = browseId;
         m_state->browsePlaylistCover = coverUrl;
         m_state->errorText.clear();
@@ -1285,7 +1286,7 @@ void YtMusicService::requestPlaylist(const std::string& browseId, const std::str
     Job j;
     j.kind = JobKind::Playlist;
     j.arg = browseId;
-    j.title = title.empty() ? "Playlist" : title;
+    j.title = title.empty() ? "Плейлист" : title;
     j.coverUrl = coverUrl;
     enqueueJob(std::move(j));
 }
@@ -1315,7 +1316,7 @@ void YtMusicService::playFromBrowse(int index) {
         m_state->streamRetryCount = 0;
         m_state->streamRetryCountAtomic.store(0, std::memory_order_relaxed);
         m_state->loadingPlay = true;
-        m_state->statusText = "Loading stream...";
+        m_state->statusText = "Загрузка потока...";
         m_state->errorText.clear();
         myGen = ++m_state->playGen;
     }
@@ -1363,7 +1364,7 @@ void YtMusicService::playFromSpeedDial(int index) {
             m_state->streamRetryCountAtomic.store(0, std::memory_order_relaxed);
             m_state->loadingPlay = true;
             m_state->currentOffline = (m_state->downloadedIds.find(picked.id) != m_state->downloadedIds.end());
-            m_state->statusText = m_state->currentOffline ? ("Playing offline: " + picked.title) : ("Loading " + picked.title + "...");
+            m_state->statusText = m_state->currentOffline ? ("С SD: " + picked.title) : ("Загрузка: " + picked.title + "...");
             m_state->errorText.clear();
             myGen = ++m_state->playGen;
             recordRecentLocked(*m_state, picked);
@@ -1448,7 +1449,7 @@ void YtMusicService::rebuildSpeedDialLocked(State& st, const std::vector<switube
         switube::YtTrack card;
         card.id = pl.browseId.empty() ? pl.id : pl.browseId;
         card.title = pl.name;
-        card.artist = std::to_string(std::max<int>(static_cast<int>(pl.tracks.size()), pl.remoteTrackCount)) + " tracks";
+        card.artist = std::to_string(std::max<int>(static_cast<int>(pl.tracks.size()), pl.remoteTrackCount)) + " тр.";
         card.imageUrl = !pl.coverUrl.empty() ? pl.coverUrl : (!pl.tracks.empty() ? pl.tracks[0].imageUrl : "");
         card.isPlaylist = true;
         if (!pl.browseId.empty()) pushUnique(card);
@@ -1481,7 +1482,7 @@ void YtMusicService::playFromQueueInternal(int index, bool isRetry) {
             m_state->streamRetryCountAtomic.store(0, std::memory_order_relaxed);
         }
         m_state->loadingPlay = true;
-        m_state->statusText = isRetry ? "Refreshing audio stream URL..." : "Loading stream...";
+        m_state->statusText = isRetry ? "Обновление адреса аудиопотока..." : "Загрузка потока...";
         m_state->errorText.clear();
         myGen = ++m_state->playGen;
     }
@@ -1511,7 +1512,7 @@ void YtMusicService::playFromRecent(int index) {
         m_state->streamRetryCount = 0;
         m_state->streamRetryCountAtomic.store(0, std::memory_order_relaxed);
         m_state->loadingPlay = true;
-        m_state->statusText = "Loading stream...";
+        m_state->statusText = "Загрузка потока...";
         m_state->errorText.clear();
         myGen = ++m_state->playGen;
     }
@@ -1543,7 +1544,7 @@ void YtMusicService::playFromPlaylist(int playlistIdx, int trackIdx) {
         m_state->streamRetryCount = 0;
         m_state->streamRetryCountAtomic.store(0, std::memory_order_relaxed);
         m_state->loadingPlay = true;
-        m_state->statusText = "Loading stream...";
+        m_state->statusText = "Загрузка потока...";
         m_state->errorText.clear();
         myGen = ++m_state->playGen;
     }
@@ -1722,7 +1723,7 @@ int YtMusicService::saveTracksAsPlaylistState(const std::shared_ptr<State>& st,
                                               const std::string& coverUrl,
                                               std::vector<Job>& outPushJobs) {
     std::string cleanName = CleanDiscordText(name);
-    if (cleanName.empty()) cleanName = "Saved Playlist";
+    if (cleanName.empty()) cleanName = "Сохранённый плейлист";
 
     std::vector<switube::YtTrack> filtered;
     filtered.reserve(tracks.size());
@@ -1819,12 +1820,12 @@ void YtMusicService::saveRemotePlaylist(const std::string& browseId, const std::
     {
         WriteGuard lk(m_state->mutex, m_state->revision);
         m_state->syncingPlaylist = true;
-        m_state->statusText = "Loading playlist \"" + (title.empty() ? "Playlist" : title) + "\"...";
+        m_state->statusText = "Загрузка плейлиста \"" + (title.empty() ? "Плейлист" : title) + "\"...";
     }
     Job j;
     j.kind = JobKind::SaveRemotePlaylist;
     j.arg = browseId;
-    j.title = title.empty() ? "Saved Playlist" : title;
+    j.title = title.empty() ? "Сохранённый плейлист" : title;
     j.coverUrl = coverUrl;
     enqueueJob(std::move(j));
 }
@@ -2008,7 +2009,7 @@ void YtMusicService::update() {
                 m_state->streamRetryCountAtomic.store(1, std::memory_order_relaxed);
                 retryIdx = m_state->queueIndex;
                 retryNow = true;
-                m_state->statusText = "Refreshing audio stream URL...";
+                m_state->statusText = "Обновление адреса аудиопотока...";
             } else {
                 m_state->errorText = err;
                 m_state->loadingPlay = false;
@@ -2088,20 +2089,20 @@ void YtMusicService::refreshSnapshot(YtMusicSnapshot& cache, uint64_t& lastRev) 
 
 std::string YtMusicService::downloadTrackToDisk(const std::shared_ptr<State>& st, const switube::YtTrack& track) {
     const std::string dst = offlineFilePath(track.id);
-    if (dst.empty()) return "Invalid track ID.";
+    if (dst.empty()) return "Неверный ID трека.";
 
     switube::AudioStreamUrl stream;
     if (!st->client.resolveAudioStream(track.id, stream) || stream.url.empty()) {
-        return "Could not resolve audio stream for download.";
+        return "Не удалось найти аудиопоток для загрузки.";
     }
-    if (st->stop.load(std::memory_order_acquire)) return "Download cancelled.";
+    if (st->stop.load(std::memory_order_acquire)) return "Загрузка отменена.";
 
     std::error_code ec;
     fs::create_directories(kDownloadsDir, ec);
     const std::string tmp = dst + ".tmp";
     const std::string bak = dst + ".bak";
     FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return "Could not create offline file on microSD.";
+    if (!f) return "Не удалось создать файл на microSD.";
 
     size_t totalWritten = 0;
     std::string errMsg = switube::native::transferAudio(
@@ -2116,7 +2117,7 @@ std::string YtMusicService::downloadTrackToDisk(const std::shared_ptr<State>& st
     const int fErr = std::ferror(f);
     const int closeRc = std::fclose(f);
     if (flushRc != 0 || fErr != 0 || closeRc != 0) {
-        if (errMsg.empty()) errMsg = "Failed writing offline file to microSD.";
+        if (errMsg.empty()) errMsg = "Ошибка записи файла на microSD.";
     }
 
     if (errMsg.empty() && !st->stop.load(std::memory_order_acquire) && totalWritten > 4096) {
@@ -2130,7 +2131,7 @@ std::string YtMusicService::downloadTrackToDisk(const std::shared_ptr<State>& st
             fs::rename(dst, bak, ec);
             if (ec) {
                 fs::remove(tmp, ec);
-                return "Could not prepare offline file swap.";
+                return "Не удалось подготовить замену файла.";
             }
             hadExisting = true;
         }
@@ -2142,7 +2143,7 @@ std::string YtMusicService::downloadTrackToDisk(const std::shared_ptr<State>& st
                 ec.clear();
                 fs::rename(bak, dst, ec);
             }
-            return "Could not save offline file.";
+            return "Не удалось сохранить файл.";
         }
         if (!switchu::commitSdCard("yt_download")) {
             if (hadExisting) {
@@ -2152,7 +2153,7 @@ std::string YtMusicService::downloadTrackToDisk(const std::shared_ptr<State>& st
                 fs::rename(bak, dst, rec);
                 switchu::commitSdCard("yt_download");
             }
-            return "Could not commit offline file to microSD.";
+            return "Не удалось завершить запись на microSD.";
         }
         if (hadExisting) {
             ec.clear();
@@ -2163,7 +2164,7 @@ std::string YtMusicService::downloadTrackToDisk(const std::shared_ptr<State>& st
     }
 
     fs::remove(tmp, ec);
-    if (errMsg.empty()) errMsg = "Offline download was incomplete.";
+    if (errMsg.empty()) errMsg = "Трек скачан не полностью.";
     return errMsg;
 }
 
@@ -2194,7 +2195,7 @@ void YtMusicService::downloadWorkerLoop(std::shared_ptr<State> st) {
         if (errMsg.empty()) {
             st->downloadedIds.insert(track.id);
             st->deletedDownloadIds.erase(track.id);
-            st->statusText = "Saved offline: " + track.title;
+            st->statusText = "Скачано: " + track.title;
             st->errorText.clear();
         } else if (!st->stop.load(std::memory_order_acquire)) {
             st->errorText = errMsg;
@@ -2279,7 +2280,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                         switube::YtTrack card;
                         card.id = pl.browseId;
                         card.title = pl.name;
-                        card.artist = std::to_string(std::max<int>(static_cast<int>(pl.tracks.size()), pl.remoteTrackCount)) + " tracks";
+                        card.artist = std::to_string(std::max<int>(static_cast<int>(pl.tracks.size()), pl.remoteTrackCount)) + " тр.";
                         card.imageUrl = !pl.coverUrl.empty() ? pl.coverUrl : (!pl.tracks.empty() ? pl.tracks[0].imageUrl : "");
                         card.isPlaylist = true;
                         if (personalDial.size() < 5) personalDial.push_back(card);
@@ -2305,7 +2306,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 rebuildSpeedDialLocked(*st, speedDialCands);
                 st->errorText.clear();
             } else {
-                st->errorText = "Could not load YouTube Music feed (check Wi-Fi).";
+                st->errorText = "Не удалось загрузить ленту YouTube Music. Проверьте Wi-Fi.";
             }
         } else if (job.kind == JobKind::Search) {
             std::vector<switube::YtTrack> res;
@@ -2325,7 +2326,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 st->errorText.clear();
             } else {
                 st->browseItems.clear();
-                st->errorText = "No YouTube Music results for \"" + job.arg + "\".";
+                st->errorText = "Нет результатов YouTube Music для \"" + job.arg + "\".";
             }
         } else if (job.kind == JobKind::Playlist) {
             std::vector<switube::YtTrack> res;
@@ -2341,7 +2342,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 }
                 st->errorText.clear();
             } else {
-                st->errorText = "Could not open playlist.";
+                st->errorText = "Не удалось открыть плейлист.";
             }
         } else if (job.kind == JobKind::SaveRemotePlaylist) {
             std::vector<switube::YtTrack> res;
@@ -2355,16 +2356,16 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 WriteGuard lk(st->mutex, st->revision);
                 st->syncingPlaylist = false;
                 if (idx >= 0) {
-                    st->statusText = "Synced \"" + job.title + "\" (" +
-                                     std::to_string(res.size()) + " tracks)";
+                    st->statusText = "Синхронизация: \"" + job.title + "\" (" +
+                                     std::to_string(res.size()) + " тр.)";
                     st->errorText.clear();
                 } else {
-                    st->errorText = "No playable songs found in playlist.";
+                    st->errorText = "В плейлисте нет доступных треков.";
                 }
             } else {
                 WriteGuard lk(st->mutex, st->revision);
                 st->syncingPlaylist = false;
-                st->errorText = "Could not fetch tracks for playlist \"" + job.title + "\".";
+                st->errorText = "Не удалось загрузить треки плейлиста \"" + job.title + "\".";
             }
         } else if (job.kind == JobKind::ResolveAndPlay) {
             uint64_t myGen = job.playGen;
@@ -2391,7 +2392,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 if (st->playGen == myGen) {
                     st->loadingPlay = false;
                     st->currentOffline = true;
-                    st->statusText = "Playing Offline (microSD)";
+                    st->statusText = "Воспроизведение с microSD";
                     st->errorText.clear();
                 }
                 continue;
@@ -2415,7 +2416,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 if (st->playGen == myGen) {
                     st->loadingPlay = false;
                     st->currentOffline = false;
-                    st->statusText = "Streaming " + (stream.codec.empty() ? "Audio" : stream.codec);
+                    st->statusText = "Поток: " + (stream.codec.empty() ? "Аудио" : stream.codec);
                     st->errorText.clear();
                 }
             } else {
@@ -2424,7 +2425,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                     st->loadingPlay = false;
                     st->currentOffline = false;
                     st->statusText.clear();
-                    st->errorText = "Could not resolve audio stream for this track.";
+                    st->errorText = "Не удалось найти аудиопоток трека.";
                 }
             }
         } else if (job.kind == JobKind::DownloadTrack) {
@@ -2435,7 +2436,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
             if (errMsg.empty()) {
                 st->downloadedIds.insert(job.track.id);
                 st->deletedDownloadIds.erase(job.track.id);
-                st->statusText = "Saved offline: " + job.track.title;
+                st->statusText = "Скачано: " + job.track.title;
                 st->errorText.clear();
             } else if (!st->stop.load(std::memory_order_acquire)) {
                 st->errorText = errMsg;
@@ -2456,13 +2457,13 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
             if (ok) {
                 parsed.accountName = CleanDiscordText(parsed.accountName);
                 parsed.accountHandle = CleanDiscordText(parsed.accountHandle);
-                if (parsed.accountName.empty()) parsed.accountName = "YouTube Music User";
+                if (parsed.accountName.empty()) parsed.accountName = "Пользователь YouTube Music";
                 {
                     WriteGuard lk(st->mutex, st->revision);
                     st->authTouchedByUser = true;
                     st->auth = parsed;
                     st->authBusy = true;
-                    st->authStatus = "Signed in as " + parsed.accountName + "!";
+                    st->authStatus = "Вы вошли как " + parsed.accountName + "!";
                     st->authError.clear();
                     st->loadingFeed = true;
                     st->browseTitle = "Home Feed";
@@ -2489,7 +2490,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                     WriteGuard lk(st->mutex, st->revision);
                     prev = st->auth;
                     st->authBusy = false;
-                    st->authError = err.empty() ? "Could not verify YouTube Music cookie" : err;
+                    st->authError = err.empty() ? "Не удалось проверить cookie YouTube Music" : err;
                     st->authStatus.clear();
                 }
                 st->client.setAuth(prev);
@@ -2502,21 +2503,21 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
             for (auto& t : liked) t = cleanTrack(std::move(t));
             if (ok && !liked.empty()) {
                 std::vector<Job> pushJobs;
-                saveTracksAsPlaylistState(st, "Liked Songs", liked, "VLLM", liked[0].imageUrl, pushJobs);
+                saveTracksAsPlaylistState(st, "Понравившиеся", liked, "VLLM", liked[0].imageUrl, pushJobs);
                 for (auto& pj : pushJobs) enqueueJobToState(st, std::move(pj));
                 WriteGuard lk(st->mutex, st->revision);
                 st->loadingFeed = false;
                 st->browseItems = std::move(liked);
-                st->browseTitle = "Liked Songs (YT)";
+                st->browseTitle = "Понравившиеся (YT)";
                 st->browsePlaylistId = "VLLM";
                 if (!st->browseItems.empty()) st->browsePlaylistCover = st->browseItems[0].imageUrl;
-                st->authStatus = "Loaded " + std::to_string(st->browseItems.size()) + " Liked Songs";
+                st->authStatus = "Загружено: " + std::to_string(st->browseItems.size()) + countForm(st->browseItems.size(), " понравившийся трек", " понравившихся трека", " понравившихся треков");
                 st->authError.clear();
                 st->errorText.clear();
             } else {
                 WriteGuard lk(st->mutex, st->revision);
                 st->loadingFeed = false;
-                st->authError = err.empty() ? "Could not load Liked Songs" : err;
+                st->authError = err.empty() ? "Не удалось загрузить понравившиеся треки" : err;
                 st->errorText = st->authError;
             }
         } else if (job.kind == JobKind::SyncAccountPlaylists) {
@@ -2533,11 +2534,11 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
             st->loadingFeed = false;
             if (ok && !pls.empty()) {
                 rebuildSpeedDialLocked(*st, pls);
-                st->authStatus = "Synced " + std::to_string(pls.size()) + " YouTube playlists into Playlists tab!";
+                st->authStatus = "Синхронизировано: " + std::to_string(pls.size()) + countForm(pls.size(), " плейлист", " плейлиста", " плейлистов") + " YouTube на вкладке «Плейлисты»";
                 st->authError.clear();
                 st->errorText.clear();
             } else {
-                st->authError = err.empty() ? "No YouTube playlists found" : err;
+                st->authError = err.empty() ? "Плейлисты YouTube не найдены" : err;
                 st->errorText = st->authError;
             }
         } else if (job.kind == JobKind::AutoSyncAccount) {
@@ -2546,7 +2547,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
             if (st->client.getLikedTracks(liked, likedErr) && !liked.empty()) {
                 for (auto& t : liked) t = cleanTrack(std::move(t));
                 std::vector<Job> pushJobs;
-                saveTracksAsPlaylistState(st, "Liked Songs", liked, "VLLM", liked[0].imageUrl, pushJobs);
+                saveTracksAsPlaylistState(st, "Понравившиеся", liked, "VLLM", liked[0].imageUrl, pushJobs);
                 for (auto& pj : pushJobs) enqueueJobToState(st, std::move(pj));
             }
             if (st->stop.load(std::memory_order_acquire)) break;
@@ -2593,11 +2594,11 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                     }
                     st->browseItems = std::move(merged);
                 }
-                std::string msg = "Synced ";
-                if (!liked.empty()) msg += std::to_string(liked.size()) + " Liked Songs";
+                std::string msg = "Синхронизировано: ";
+                if (!liked.empty()) msg += std::to_string(liked.size()) + countForm(liked.size(), " понравившийся трек", " понравившихся трека", " понравившихся треков");
                 if (!pls.empty()) {
                     if (!liked.empty()) msg += " & ";
-                    msg += std::to_string(pls.size()) + " YouTube Playlists";
+                    msg += std::to_string(pls.size()) + countForm(pls.size(), " плейлист", " плейлиста", " плейлистов") + " YouTube";
                 }
                 if (!liked.empty() || !pls.empty()) {
                     st->authStatus = msg + "!";
@@ -2621,7 +2622,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                         }
                     }
                     if (updated) scheduleSavePlaylistsLocked(*st);
-                    st->statusText = "Created \"" + job.title + "\" on YouTube!";
+                    st->statusText = "Создан плейлист \"" + job.title + "\" на YouTube!";
                     st->authStatus = st->statusText;
                     st->authError.clear();
                 }
@@ -2651,8 +2652,8 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 if (st->client.addTrackToRemotePlaylist(targetBrowseId, job.track.id, err)) {
                     WriteGuard lk(st->mutex, st->revision);
                     st->statusText = (targetBrowseId == "VLLM")
-                        ? ("Liked \"" + job.track.title + "\" on YouTube!")
-                        : ("Synced \"" + job.track.title + "\" to YouTube playlist!");
+                        ? ("Нравится: \"" + job.track.title + "\" на YouTube!")
+                        : ("Синхронизация: \"" + job.track.title + "\" в плейлист YouTube!");
                     st->authError.clear();
                 } else if (!st->stop.load(std::memory_order_acquire)) {
                     WriteGuard lk(st->mutex, st->revision);
@@ -2680,8 +2681,8 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 if (st->client.removeTrackFromRemotePlaylist(targetBrowseId, job.track.id, err)) {
                     WriteGuard lk(st->mutex, st->revision);
                     st->statusText = (targetBrowseId == "VLLM")
-                        ? ("Unliked \"" + job.track.title + "\" on YouTube")
-                        : ("Removed \"" + job.track.title + "\" from YouTube playlist");
+                        ? ("Снята отметка «Нравится»: \"" + job.track.title + "\" на YouTube")
+                        : ("Удалено: \"" + job.track.title + "\" из плейлиста YouTube");
                     st->authError.clear();
                 } else if (!st->stop.load(std::memory_order_acquire)) {
                     WriteGuard lk(st->mutex, st->revision);
@@ -2701,7 +2702,7 @@ void YtMusicService::workerLoop(std::shared_ptr<State> st) {
                 if (st->client.deleteRemotePlaylist(targetBrowseId, err)) {
                     WriteGuard lk(st->mutex, st->revision);
                     if (!job.localPlId.empty()) st->createdRemoteIdByLocal.erase(job.localPlId);
-                    st->statusText = "Deleted \"" + job.title + "\" from YouTube";
+                    st->statusText = "Удалено: \"" + job.title + "\" с YouTube";
                     st->authError.clear();
                 } else if (!st->stop.load(std::memory_order_acquire)) {
                     WriteGuard lk(st->mutex, st->revision);

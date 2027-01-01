@@ -136,14 +136,14 @@ std::string Utf8Truncate(std::string_view s, size_t maxBytes) {
 }
 
 std::string HumanSize(uint64_t bytes) {
-    const char* units[] = {"B", "KB", "MB", "GB"};
+    const char* units[] = {"B", "КБ", "МБ", "GB"};
     double v = (double)bytes;
     int u = 0;
     while (v >= 1024 && u < 3) {
         v /= 1024;
         u++;
     }
-    return u == 0 ? Format("%llu B", (unsigned long long)bytes) : Format("%.1f %s", v, units[u]);
+    return u == 0 ? Format("%llu Б", (unsigned long long)bytes) : Format("%.1f %s", v, units[u]);
 }
 
 std::string UrlEncode(std::string_view s) {

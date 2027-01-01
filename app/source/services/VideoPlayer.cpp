@@ -369,7 +369,7 @@ bool VideoPlayer::startSource(Source src) {
         m_ringBuf.clear();
         m_ringBuf.shrink_to_fit();
         m_open.store(false);
-        setError("Could not start video decoder thread");
+        setError("Не удалось создать поток видеодекодера");
         return false;
     }
     LaunchCtx* raw = ctx.release();
@@ -382,7 +382,7 @@ bool VideoPlayer::startSource(Source src) {
         m_ringBuf.clear();
         m_ringBuf.shrink_to_fit();
         m_open.store(false);
-        setError("Could not launch video decoder thread");
+        setError("Не удалось запустить поток видеодекодера");
         return false;
     }
     m_nxThreadActive = true;
@@ -431,7 +431,7 @@ void VideoPlayer::run(Source src) {
 
     uint8_t* avioBuf = static_cast<uint8_t*>(av_malloc(kAvioBufSize));
     if (!avioBuf) {
-        setError("Out of memory opening video clip");
+        setError("Мало памяти для открытия видео");
         m_failed.store(true);
         m_ended.store(true);
         return;
@@ -442,8 +442,8 @@ void VideoPlayer::run(Source src) {
         Result rc = capsaOpenAlbumMovieStream(&capsaReader->stream, &src.fileId);
         if (R_FAILED(rc) || capsaReader->stream == 0) {
             av_free(avioBuf);
-            char buf[64]{};
-            std::snprintf(buf, sizeof(buf), "Could not open Album movie stream (0x%X)", rc);
+            char buf[112]{};
+            std::snprintf(buf, sizeof(buf), "Не удалось открыть видеопоток альбома (0x%X)", rc);
             setError(buf);
             m_failed.store(true);
             m_ended.store(true);
@@ -453,7 +453,7 @@ void VideoPlayer::run(Source src) {
         rc = capsaGetAlbumMovieStreamSize(capsaReader->stream, &streamSz);
         if (R_FAILED(rc) || streamSz < 128) {
             av_free(avioBuf);
-            setError("Album video clip is empty or unreadable");
+            setError("Видео в альбоме пусто или не читается");
             m_failed.store(true);
             m_ended.store(true);
             return;
@@ -466,7 +466,7 @@ void VideoPlayer::run(Source src) {
         fileReader->fp = std::fopen(src.path.c_str(), "rb");
         if (!fileReader->fp) {
             av_free(avioBuf);
-            setError("Could not open video file on microSD");
+            setError("Не удалось открыть видео на microSD");
             m_failed.store(true);
             m_ended.store(true);
             return;
@@ -480,7 +480,7 @@ void VideoPlayer::run(Source src) {
 
     if (!avioCtx) {
         av_free(avioBuf);
-        setError("Could not allocate video I/O context");
+        setError("Ошибка выделения памяти для ввода и вывода видео");
         m_failed.store(true);
         m_ended.store(true);
         return;
@@ -489,7 +489,7 @@ void VideoPlayer::run(Source src) {
     fmt = avformat_alloc_context();
     if (!fmt) {
         cleanupDemux();
-        setError("Could not allocate video demuxer");
+        setError("Ошибка выделения памяти для демультиплексора");
         m_failed.store(true);
         m_ended.store(true);
         return;
@@ -499,14 +499,14 @@ void VideoPlayer::run(Source src) {
 
     if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0) {
         cleanupDemux();
-        setError("Could not demux MP4 video clip");
+        setError("Не удалось разделить потоки MP4");
         m_failed.store(true);
         m_ended.store(true);
         return;
     }
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
         cleanupDemux();
-        setError("Could not read MP4 stream info");
+        setError("Не удалось прочитать данные потоков MP4");
         m_failed.store(true);
         m_ended.store(true);
         return;
@@ -535,7 +535,7 @@ void VideoPlayer::run(Source src) {
     if (!vc) {
         avcodec_free_context(&ac);
         cleanupDemux();
-        setError("Unsupported video codec in clip");
+        setError("Видеокодек не поддерживается");
         m_failed.store(true);
         m_ended.store(true);
         return;

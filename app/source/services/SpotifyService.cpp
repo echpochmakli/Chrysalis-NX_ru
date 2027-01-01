@@ -227,7 +227,7 @@ std::string buildLoginHtml(const std::string& sessionToken,
     std::string html =
         "<!doctype html><html><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
-        "<title>Chrysalis-NX • Spotify Sign In</title>"
+        "<title>Chrysalis-NX • Вход в Spotify</title>"
         "<style>"
         "body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0e1217;color:#eef2f7;padding:20px}"
         ".card{max-width:520px;margin:0 auto;background:#171d26;border:1px solid #263140;border-radius:18px;padding:22px}"
@@ -244,10 +244,10 @@ std::string buildLoginHtml(const std::string& sessionToken,
         + std::string(isError ? "#3d1b22;color:#ff9aa8" : "#123522;color:#7ff0a8") + "}"
         "</style></head><body><div class=card>"
         "<h1>Chrysalis-NX • Spotify</h1>"
-        "<p>Connect Spotify Connect remote control to your Switch (uses Spotify Web API PKCE — no secret needed).</p>"
-        "<div class=msg style='background:#332810;color:#ffd26a'><b>Not Free — Spotify Premium Required:</b> "
-        "Spotify's Web API blocks Play/Pause/Skip/Track selection on Free accounts (Free accounts can only view Now Playing). "
-        "Use <b>YouTube Music</b> in Chrysalis-NX for free on-Switch streaming!</div>";
+        "<p>Управляйте Spotify Connect со Switch через Spotify Web API PKCE. Секретный ключ не требуется.</p>"
+        "<div class=msg style='background:#332810;color:#ffd26a'><b>Для управления нужен Spotify Premium.</b> "
+        "В Spotify Free через Web API можно только видеть текущий трек. Пуск, пауза, пропуск и выбор трека недоступны. "
+        "В Chrysalis-NX можно бесплатно слушать музыку через <b>YouTube Music</b>!</div>";
 
     if (!bannerMsg.empty()) {
         html += "<div class=msg>" + htmlEscape(bannerMsg) + "</div>";
@@ -255,25 +255,25 @@ std::string buildLoginHtml(const std::string& sessionToken,
 
     // H-14: Forms use POST and per-session secret token path prefix.
     html +=
-        "<div class=step><b>Step 1 — Spotify App Client ID (one-time)</b>"
-        "<p>Open <a style='color:#1ed760' href='https://developer.spotify.com/dashboard' target=_blank>"
+        "<div class=step><b>Шаг 1 — Client ID приложения Spotify (один раз)</b>"
+        "<p>Откройте <a style='color:#1ed760' href='https://developer.spotify.com/dashboard' target=_blank>"
         "developer.spotify.com/dashboard</a> → Create App → Redirect URI: "
-        "<code>http://127.0.0.1:8955/callback</code> → tick <b>Web API</b> → Save → paste Client ID below:</p>"
+        "<code>http://127.0.0.1:8955/callback</code> → отметьте <b>Web API</b> → Save → вставьте Client ID ниже:</p>"
         "<form action='" + base + "/setid' method='POST'>"
-        "<input name='id' value='" + htmlEscape(clientId) + "' placeholder='32-character Client ID' autocomplete='off'>"
-        "<button type='submit'>Save Client ID</button></form></div>";
+        "<input name='id' value='" + htmlEscape(clientId) + "' placeholder='Client ID из 32 знаков' autocomplete='off'>"
+        "<button type='submit'>Сохранить Client ID</button></form></div>";
 
     if (!clientId.empty() && !authUrl.empty()) {
         html +=
-            "<div class=step><b>Step 2 — Authorize on Spotify</b>"
-            "<p>Tap below to sign in to Spotify. After clicking <b>Agree</b>, your browser will redirect to "
-            "<code>http://127.0.0.1:8955/callback?code=...&amp;state=...</code> (an unreachable page — that's expected!).</p>"
-            "<a class='btn' href='" + htmlEscape(authUrl) + "' target='_blank'>Open Spotify Login</a></div>"
-            "<div class=step><b>Step 3 — Paste Full Redirect URL</b>"
-            "<p>Copy the <b>full URL</b> from your browser's address bar (including <code>code=</code> and <code>state=</code>) and paste it here:</p>"
+            "<div class=step><b>Шаг 2 — Вход в Spotify</b>"
+            "<p>Нажмите кнопку ниже для входа в Spotify. После нажатия <b>Agree</b> браузер перенаправит вас на "
+            "<code>http://127.0.0.1:8955/callback?code=...&amp;state=...</code> (страница не откроется, так и должно быть).</p>"
+            "<a class='btn' href='" + htmlEscape(authUrl) + "' target='_blank'>Войти в Spotify</a></div>"
+            "<div class=step><b>Шаг 3 — Полный адрес перенаправления</b>"
+            "<p>Скопируйте <b>весь URL</b> из адресной строки браузера, включая <code>code=</code> и <code>state=</code>, и вставьте сюда:</p>"
             "<form action='" + base + "/finish' method='POST'>"
             "<input name='input' placeholder='http://127.0.0.1:8955/callback?code=...&amp;state=...' autocomplete='off'>"
-            "<button type='submit'>Finish Sign In</button></form></div>";
+            "<button type='submit'>Завершить вход</button></form></div>";
     }
 
     html += "</div></body></html>";
@@ -700,14 +700,14 @@ std::string SpotifyService::beginQrLogin(std::string& outErr) {
     auto st = m_state;
     const std::string ip = querySwitchLanIp();
     if (ip.empty()) {
-        outErr = "Connect your Switch to Wi-Fi first.";
+        outErr = "Сначала подключите Switch к Wi-Fi.";
         return {};
     }
     std::string urlOut;
     {
         std::lock_guard<std::mutex> lk(st->mutex);
         if (st->loginServerFd < 0 && !openLoginServerLocked(*st)) {
-            outErr = "Could not start local login server (port 8955 busy).";
+            outErr = "Не удалось запустить сервер входа (порт 8955 занят).";
             return {};
         }
         st->pkceVerifier      = randomAlnum(64);
@@ -717,7 +717,7 @@ std::string SpotifyService::beginQrLogin(std::string& outErr) {
         st->loginError.clear();
         // H-14: Include per-session random secret token in QR URL path.
         st->loginUrl    = "http://" + ip + ":" + std::to_string(kLoginPort) + "/" + st->loginSessionToken + "/";
-        st->loginStatus = "Scan QR on your phone (same Wi-Fi) to authorize Spotify";
+        st->loginStatus = "Сканируйте QR-код на телефоне в той же сети Wi-Fi для входа в Spotify";
         st->loginState  = SpotifyLoginState::Waiting;
         urlOut = st->loginUrl;
         bumpRevisionLocked(*st);
@@ -734,20 +734,20 @@ void SpotifyService::submitCallbackInput(const std::string& rawInput) {
     {
         std::lock_guard<std::mutex> lk(st->mutex);
         if (!hasCode) {
-            st->loginError = !err.empty() ? ("Spotify denied: " + err)
-                                          : "Could not find authorization code in pasted URL.";
+            st->loginError = !err.empty() ? ("Отказ Spotify: " + err)
+                                          : "В адресе нет кода авторизации.";
             st->loginState = SpotifyLoginState::Failed;
         } else if (st->oauthState.empty() || state.empty() || !ctEqual(state, st->oauthState)) {
             // H-14: Strict OAuth state verification prevents CSRF account fixation.
-            st->loginError = "OAuth state mismatch — paste the full redirect URL (including state=) from Step 2.";
+            st->loginError = "Значение OAuth state не совпадает. Вставьте весь URL из шага 2, включая state=.";
             st->loginState = SpotifyLoginState::Failed;
         } else if (!st->clientId.empty() && !st->pkceVerifier.empty()) {
             st->authCode = std::move(code);
             st->loginError.clear();
-            st->loginStatus = "Exchanging Spotify token...";
+            st->loginStatus = "Получение токена Spotify...";
             st->loginState = SpotifyLoginState::Exchanging;
         } else {
-            st->loginError = "Missing Client ID or login session.";
+            st->loginError = "Нет Client ID или сеанса входа.";
             st->loginState = SpotifyLoginState::Failed;
         }
         bumpRevisionLocked(*st);
@@ -792,7 +792,7 @@ void SpotifyService::signOut() {
         st->decodedCover = {};
         st->hasNewCover = false;
         st->errorText.clear();
-        st->statusText = "Signed out of Spotify";
+        st->statusText = "Вы вышли из Spotify";
         st->loginState = SpotifyLoginState::Idle;
         st->loginSessionToken.clear();
         st->oauthState.clear();
@@ -1125,7 +1125,7 @@ void SpotifyService::serveLoginOnce(const std::shared_ptr<State>& st) {
     if (subPath == "/setid") {
         if (method != "POST") {
             lk.unlock();
-            sendStatus(cfd, 405, "Method Not Allowed", "Use POST");
+            sendStatus(cfd, 405, "Method Not Allowed", "Используйте POST");
             return;
         }
         const std::string id = trimAscii(queryParam(postBody, "id"));
@@ -1137,45 +1137,45 @@ void SpotifyService::serveLoginOnce(const std::shared_ptr<State>& st) {
             credsToSave = snapshotCredsLocked(*st);
             needSaveDisk = true;
             bumpRevisionLocked(*st);
-            banner = "Client ID saved! Now tap Open Spotify Login in Step 2.";
+            banner = "Client ID сохранён. Нажмите «Войти в Spotify» на шаге 2.";
         } else {
-            banner = "Invalid Client ID — Spotify Client IDs are exactly 32 hex characters.";
+            banner = "Client ID Spotify должен содержать 32 шестнадцатеричных знака.";
             isErr = true;
         }
     } else if (subPath == "/finish" || subPath == "/callback") {
         if (subPath == "/finish" && method != "POST") {
             lk.unlock();
-            sendStatus(cfd, 405, "Method Not Allowed", "Use POST");
+            sendStatus(cfd, 405, "Method Not Allowed", "Используйте POST");
             return;
         }
         const std::string raw = (subPath == "/finish") ? queryParam(postBody, "input") : ("?" + qs);
         std::string code, state, errStr;
         const bool hasCode = extractCodeAndState(raw, code, state, errStr);
         if (!hasCode) {
-            banner = !errStr.empty() ? ("Spotify returned error: " + errStr)
-                                     : "Could not read code= from that URL. Copy the full address bar after clicking Agree.";
+            banner = !errStr.empty() ? ("Ошибка Spotify: " + errStr)
+                                     : "Не удалось прочитать code=. После нажатия Agree скопируйте весь адрес.";
             isErr = true;
         } else if (st->oauthState.empty() || state.empty() || !ctEqual(state, st->oauthState)) {
             // H-14: Strict OAuth state CSRF verification!
-            banner = "OAuth state verification failed — paste the full redirect URL (including state=) from Step 2.";
+            banner = "Ошибка проверки OAuth state. Вставьте весь URL из шага 2, включая state=.";
             isErr = true;
         } else if (!st->clientId.empty()) {
             st->authCode = std::move(code);
             st->loginError.clear();
-            st->loginStatus = "Exchanging Spotify token...";
+            st->loginStatus = "Получение токена Spotify...";
             st->loginState = SpotifyLoginState::Exchanging;
             bumpRevisionLocked(*st);
             lk.unlock();
             sendHtml(cfd,
                 "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-                "<title>Chrysalis-NX • Connected</title></head>"
+                "<title>Chrysalis-NX • Подключено</title></head>"
                 "<body style='font-family:sans-serif;background:#0e1217;color:#eef2f7;text-align:center;padding:48px 20px'>"
-                "<h2 style='color:#1ed760'>Spotify Connected!</h2>"
-                "<p>You can close this page and return to your Nintendo Switch.</p></body></html>");
+                "<h2 style='color:#1ed760'>Spotify подключён!</h2>"
+                "<p>Закройте страницу и вернитесь к Nintendo Switch.</p></body></html>");
             st->cv.notify_all();
             return;
         } else {
-            banner = "Enter and save your Spotify Client ID in Step 1 first.";
+            banner = "Сначала введите и сохраните Client ID Spotify на шаге 1.";
             isErr = true;
         }
     }
@@ -1305,8 +1305,8 @@ void SpotifyService::exchangeAuthCode(const std::shared_ptr<State>& st, void* cu
                 st->loginError.clear();
                 st->loginSessionToken.clear();
                 st->oauthState.clear();
-                st->loginStatus     = "Signed in to Spotify!";
-                st->statusText      = "Connected to Spotify";
+                st->loginStatus     = "Вход в Spotify выполнен";
+                st->statusText      = "Spotify подключён";
                 st->errorText.clear();
                 st->nextPollMs      = 0;
                 st->nextDevicesMs   = steadyNowMs() + 12000;
@@ -1317,14 +1317,14 @@ void SpotifyService::exchangeAuthCode(const std::shared_ptr<State>& st, void* cu
                 needSave = true;
                 bumpRevisionLocked(*st);
             } else {
-                st->loginError = "Spotify refused sign-in: " +
+                st->loginError = "Spotify отклонил вход: " +
                                  j.value("error_description", j.value("error", std::string("HTTP " + std::to_string(status))));
                 st->loginState = SpotifyLoginState::Failed;
                 bumpRevisionLocked(*st);
             }
         } catch (...) {
-            st->loginError = status ? ("Spotify token error (HTTP " + std::to_string(status) + ")")
-                                    : "Could not reach accounts.spotify.com";
+            st->loginError = status ? ("Ошибка токена Spotify (HTTP " + std::to_string(status) + ")")
+                                    : "Нет связи с accounts.spotify.com";
             st->loginState = SpotifyLoginState::Failed;
             bumpRevisionLocked(*st);
         }
@@ -1376,7 +1376,7 @@ bool SpotifyService::refreshAccessToken(const std::shared_ptr<State>& st, void* 
                 st->refreshToken.clear();
                 st->accessToken.clear();
                 st->expiresEpochSec = 0;
-                st->errorText = "Spotify session expired — please sign in again.";
+                st->errorText = "Сеанс Spotify истёк. Войдите снова.";
                 credsToSave = snapshotCredsLocked(*st);
                 needSave = true;
                 bumpRevisionLocked(*st);
@@ -1495,10 +1495,10 @@ void SpotifyService::pollPlayback(const std::shared_ptr<State>& st, void* curlHa
         }
         st->now = np;
         if (status == 204) {
-            st->statusText = "No active Spotify device — open Spotify on phone or PC";
+            st->statusText = "Нет активного устройства. Откройте Spotify на телефоне или ПК";
         } else if (np.active) {
-            st->statusText = np.deviceName.empty() ? "Spotify Connect active"
-                                                   : ("Playing on " + np.deviceName);
+            st->statusText = np.deviceName.empty() ? "Spotify Connect активен"
+                                                   : ("Играет на " + np.deviceName);
             st->errorText.clear();
         }
         if (!np.coverUrl.empty() && np.coverUrl != st->coverForUrl) {
@@ -1541,7 +1541,7 @@ void SpotifyService::fetchDevices(const std::shared_ptr<State>& st, void* curlHa
                 if (!d.is_object()) continue;
                 SpotifyDevice dev;
                 dev.id     = d.value("id", std::string{});
-                dev.name   = d.value("name", std::string("Device"));
+                dev.name   = d.value("name", std::string("Устройство"));
                 dev.type   = d.value("type", std::string{});
                 dev.active = d.value("is_active", false);
                 if (d.contains("volume_percent") && d["volume_percent"].is_number()) {
@@ -1756,15 +1756,15 @@ void SpotifyService::executeCommand(const std::shared_ptr<State>& st, void* curl
 
     std::lock_guard<std::mutex> lk(st->mutex);
     if (status == 403) {
-        st->errorText = "Spotify Premium is required for remote playback controls.";
+        st->errorText = "Для управления нужен Spotify Premium.";
         st->pendingToastErr = st->errorText;
     } else if (status == 404) {
-        st->errorText = "No active Spotify device — open Spotify on your phone or PC first.";
+        st->errorText = "Нет активного устройства. Откройте Spotify на телефоне или ПК.";
         st->pendingToastErr = st->errorText;
     } else if (status == 0) {
         // L-06: Preserve refreshAccessToken()'s "Spotify session expired..." error on invalid_grant!
         if (!st->refreshToken.empty()) {
-            st->errorText = "Could not reach Spotify (check Wi-Fi).";
+            st->errorText = "Нет связи со Spotify. Проверьте Wi-Fi.";
             st->pendingToastErr = st->errorText;
         }
     } else if (status >= 200 && status < 300) {

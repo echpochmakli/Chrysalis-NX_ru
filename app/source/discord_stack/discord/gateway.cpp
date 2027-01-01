@@ -265,7 +265,7 @@ void Gateway::Run() {
     while (!stop_) {
         state_ = (sessionId_.empty() && attempt == 0) ? State::Connecting : State::Reconnecting;
         if (!Platform::NetworkUp()) {
-            SetError("No internet connection");
+            SetError("Нет подключения к интернету");
             if (!Sleep(2000)) break;
             continue;
         }
@@ -364,7 +364,7 @@ Gateway::After Gateway::Session(const std::string& url) {
                 LOG("gateway: unparseable payload (%zu bytes, ready=%d)", rawSize, ready ? 1 : 0);
                 if (!ready) {
                     // Likely OOM parsing READY/HELLO — reconnect instead of staying stuck in Connecting (H-07).
-                    SetError("Out of memory loading Discord data");
+                    SetError("Недостаточно памяти для данных Discord");
                     ws.Close();
                     return After::Retry;
                 }
@@ -431,7 +431,7 @@ Gateway::After Gateway::Session(const std::string& url) {
                         }
                         if (!prebuilt) {
                             LOG("gateway: READY parse OOM; reconnecting");
-                            SetError("Out of memory loading Discord data");
+                            SetError("Недостаточно памяти для данных Discord");
                             ws.Close();
                             return After::Retry;
                         }
@@ -480,9 +480,9 @@ Gateway::After Gateway::Session(const std::string& url) {
         if (!alive) {
             int code = ws.CloseCode();
             LOG("gateway: closed with %d %s", code, ws.CloseReason().c_str());
-            SetError(Str::Format("Disconnected (%d)", code));
+            SetError(Str::Format("Связь прервана (%d)", code));
             if (code == 4004) {
-                SetError("This account's token is no longer valid. Sign in again.");
+                SetError("Токен аккаунта больше не действует. Войдите снова.");
                 return After::AuthFailed;
             }
             if ((code == 4001 || code == 4002) && g_bulkSubs && Now() - g_lastSubMs.load() < 5000) {

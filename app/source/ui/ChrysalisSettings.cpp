@@ -1,3 +1,4 @@
+#include "core/RussianText.hpp"
 #include "ui/ChrysalisApp.hpp"
 #include "core/DisplayFit.hpp"
 #include <nxui/Application.hpp>
@@ -41,13 +42,13 @@ struct TabMeta {
 };
 
 constexpr TabMeta kTabs[kTabCount] = {
-    {"Chrysalis & Home",   "Theme, Accent, Home Layout, Polish, Artwork & Keys",     draw::icon::kSparkle},
-    {"Controllers",        "Tester, HD Rumble Haptics, Grip/Order & Hardware",       draw::icon::kGamepad},
-    {"Internet & BT",      "Wi-Fi Setup, Bluetooth Audio, IP & Ping Check",          draw::icon::kWifi},
-    {"Display & Audio",    "Brightness, OLED, TV Size, SFX Packs, Ambient & Volume", draw::icon::kTv},
-    {"Sleep Mode",         "Auto-Sleep Timers, Wake Lock Screen & AC Options",       draw::icon::kBedtime},
-    {"Data & Storage",     "Segmented microSD & NAND Space, Speed Test & Art Cache", draw::icon::kStorage},
-    {"System & Power",     "Power-User Tools, USB 3.0, Updates, Clock & Power",      draw::icon::kPower},
+    {"Chrysalis и HOME",   "Тема, цвет, вид HOME, эффекты, обложки и ключи",     draw::icon::kSparkle},
+    {"Контроллеры",        "Проверка, вибрация и порядок подключения",       draw::icon::kGamepad},
+    {"Сеть и Bluetooth",      "Wi-Fi, аудио Bluetooth, IP и задержка",          draw::icon::kWifi},
+    {"Экран и звук",    "Яркость, OLED, ТВ, звуки, музыка и громкость", draw::icon::kTv},
+    {"Спящий режим",         "Таймеры, экран блокировки и питание",       draw::icon::kBedtime},
+    {"Хранилище",     "Место на microSD и NAND, скорость и кэш", draw::icon::kStorage},
+    {"Система и питание",     "Утилиты, USB 3.0, обновления, часы и питание",      draw::icon::kPower},
 };
 
 enum class ControlKind : uint8_t {
@@ -209,13 +210,7 @@ std::string toLowerAsciiSet(std::string s) {
 bool containsCaseInsensitive(std::string_view haystack, std::string_view needleLower) {
     if (needleLower.empty()) return true;
     if (haystack.size() < needleLower.size()) return false;
-    auto it = std::search(
-        haystack.begin(), haystack.end(),
-        needleLower.begin(), needleLower.end(),
-        [](char a, char b) {
-            return static_cast<char>(std::tolower(static_cast<unsigned char>(a))) == b;
-        });
-    return it != haystack.end();
+    return foldSearchText(haystack).find(needleLower) != std::string::npos;
 }
 
 bool isWallpaperImage(const std::string& p) {
@@ -252,106 +247,106 @@ void refreshLockWallpaperCandidates() {
 }
 
 std::string lockWallpaperDisplayName(const std::string& path) {
-    if (path.empty()) return "None (Blurred Hero)";
+    if (path.empty()) return "Нет (размытый фон)";
     return fs::path(path).filename().string();
 }
 
 const char* handheldSleepLabel(int plan) {
     switch (plan) {
-        case 0: return "1 min";
-        case 1: return "3 min";
-        case 2: return "5 min";
-        case 3: return "10 min";
-        case 4: return "30 min";
-        default: return "Never";
+        case 0: return "1 мин";
+        case 1: return "3 мин";
+        case 2: return "5 мин";
+        case 3: return "10 мин";
+        case 4: return "30 мин";
+        default: return "Никогда";
     }
 }
 
 const char* consoleSleepLabel(int plan) {
     switch (plan) {
-        case 0: return "1 hour";
-        case 1: return "2 hours";
-        case 2: return "3 hours";
-        case 3: return "6 hours";
-        case 4: return "12 hours";
-        default: return "Never";
+        case 0: return "1 ч";
+        case 1: return "2 ч";
+        case 2: return "3 ч";
+        case 3: return "6 ч";
+        case 4: return "12 ч";
+        default: return "Никогда";
     }
 }
 
 const char* tvResLabel(int r) {
     switch (r) {
-        case 0: return "Automatic";
+        case 0: return "Авто";
         case 1: return "1080p";
         case 2: return "720p";
         case 3: return "480p";
-        default: return "Automatic";
+        default: return "Авто";
     }
 }
 
 const char* rgbRangeLabel(int r) {
     switch (r) {
-        case 0: return "Automatic";
-        case 1: return "Full Range";
-        case 2: return "Limited Range";
-        default: return "Automatic";
+        case 0: return "Авто";
+        case 1: return "Полный";
+        case 2: return "Ограниченный";
+        default: return "Авто";
     }
 }
 
 const char* audioOutLabel(int m) {
     switch (m) {
-        case 0: return "Mono";
-        case 1: return "Stereo";
-        case 2: return "Surround";
-        default: return "Stereo";
+        case 0: return "Моно";
+        case 1: return "Стерео";
+        case 2: return "Объёмный";
+        default: return "Стерео";
     }
 }
 
 const char* sortModeLabel(SortMode m) {
     switch (m) {
-        case SortMode::LastPlayed:     return "Last Played";
-        case SortMode::Alphabetical:   return "A - Z";
-        case SortMode::MostPlayed:     return "Most Played";
-        case SortMode::FavoritesFirst: return "Favorites First";
-        case SortMode::Custom:         return "Custom Order";
-        default:                       return "Last Played";
+        case SortMode::LastPlayed:     return "Последний запуск";
+        case SortMode::Alphabetical:   return "По алфавиту";
+        case SortMode::MostPlayed:     return "По времени в игре";
+        case SortMode::FavoritesFirst: return "Сначала избранное";
+        case SortMode::Custom:         return "Свой порядок";
+        default:                       return "Последний запуск";
     }
 }
 
 const char* browserChoiceLabel(BrowserChoice b) {
     switch (b) {
-        case BrowserChoice::Auto:          return "Auto (Best)";
+        case BrowserChoice::Auto:          return "Автовыбор";
         case BrowserChoice::ChromiumNX:    return "Chromium NX";
         case BrowserChoice::BrowseNX:      return "BrowseNX";
         case BrowserChoice::NetSurf:       return "NetSurf";
         case BrowserChoice::Brewser:       return "Brewser";
-        case BrowserChoice::BuiltinApplet: return "Built-in Applet";
-        default:                           return "Auto (Best)";
+        case BrowserChoice::BuiltinApplet: return "Встроенный апплет";
+        default:                           return "Автовыбор";
     }
 }
 
 const char* ambientBgmLabel(int mode) {
     switch (mode) {
-        case 0: return "Off";
-        case 2: return "Always Cozy";
-        default: return "Auto Fallback";
+        case 0: return "Выкл.";
+        case 2: return "Всегда";
+        default: return "Авто";
     }
 }
 
 const char* returnAnimLabel(int style) {
     switch (style) {
-        case 1: return "Crossfade";
-        case 2: return "Off";
-        default: return "Smooth Shrink";
+        case 1: return "Наплыв";
+        case 2: return "Выкл.";
+        default: return "Плавное сжатие";
     }
 }
 
 const char* layoutShortLabel(HomeLayoutMode m) {
     switch (m) {
-        case HomeLayoutMode::HeroShelf:    return "Hero + Shelf";
-        case HomeLayoutMode::FullGrid:     return "Full Grid";
-        case HomeLayoutMode::CinemaCovers: return "Cinema Covers";
-        case HomeLayoutMode::DeckStage:    return "PlayStation (Top)";
-        default:                           return "Hero + Shelf";
+        case HomeLayoutMode::HeroShelf:    return "Баннер и панель";
+        case HomeLayoutMode::FullGrid:     return "Сетка";
+        case HomeLayoutMode::CinemaCovers: return "Карусель";
+        case HomeLayoutMode::DeckStage:    return "PlayStation (сверху)";
+        default:                           return "Баннер и панель";
     }
 }
 
@@ -418,7 +413,7 @@ uint64_t scanMultiRootBytes(const char* directDir, const char* emuSubpath, const
 std::string battBarsText(int lvl, bool chg) {
     if (lvl < 0) return "--";
     int pct = std::clamp(lvl, 0, 4) * 25;
-    return std::to_string(pct) + "%" + (chg ? " (Chg)" : "");
+    return std::to_string(pct) + "%" + (chg ? " (зарядка)" : "");
 }
 
 void sendVibPulse(int side, float amp) {
@@ -459,37 +454,37 @@ bool hasInstalledExefsNsp() {
 std::string formatUpdaterValue(const UpdateSnapshot& up) {
     switch (up.state) {
         case UpdateState::Checking:
-            return "Checking GitHub...";
+            return "Проверка GitHub...";
         case UpdateState::UpToDate:
-            return "Up to Date (v" + up.currentVersion + ")";
+            return "Актуальная версия (v" + up.currentVersion + ")";
         case UpdateState::UpdateAvailable:
-            return "v" + up.latestVersion + " Available — Install!";
+            return "v" + up.latestVersion + " доступна — установить";
         case UpdateState::Downloading: {
             if (up.totalBytes > 0) {
                 const int pct = std::clamp(static_cast<int>((up.downloadedBytes * 100ULL) / up.totalBytes), 0, 100);
                 char buf[64]{};
-                std::snprintf(buf, sizeof(buf), "Downloading %d%% (%.1f/%.1f MB)",
+                std::snprintf(buf, sizeof(buf), "Загрузка %d%% (%.1f/%.1f МБ)",
                               pct,
                               static_cast<double>(up.downloadedBytes) / 1048576.0,
                               static_cast<double>(up.totalBytes) / 1048576.0);
                 return buf;
             }
-            return "Downloading...";
+            return "Загрузка...";
         }
         case UpdateState::Installing: {
             if (up.extractTotal > 0) {
-                return "Installing " + std::to_string(up.extractDone) + "/" +
-                       std::to_string(up.extractTotal) + " files...";
+                return "Установка файлов: " + std::to_string(up.extractDone) + "/" +
+                       std::to_string(up.extractTotal) + "...";
             }
-            return "Installing update...";
+            return "Установка обновления...";
         }
         case UpdateState::ReadyToReboot:
-            return "v" + up.latestVersion + " Ready — Reboot!";
+            return "v" + up.latestVersion + " готова — перезапустите";
         case UpdateState::Error:
-            return up.errorText.empty() ? "Update Failed (Retry)" : (up.errorText + " (Retry)");
+            return up.errorText.empty() ? "Сбой. Повторить" : (up.errorText + " (повторить)");
         case UpdateState::Idle:
         default:
-            return "v" + up.currentVersion + "  •  Check GitHub";
+            return "v" + up.currentVersion + "  •  Проверить GitHub";
     }
 }
 
@@ -581,7 +576,7 @@ void ChrysalisApp::prepareForSleep() {
 void ChrysalisApp::rebootToHekateStandalone() {
     SetSysProductModel model = SetSysProductModel_Invalid;
     if (R_FAILED(setsysGetProductModel(&model)) || model == SetSysProductModel_Invalid) {
-        showToast("Unable to detect console model — Hekate reboot cancelled", 3.0f);
+        showToast("Модель неизвестна. Перезапуск в Hekate отменён", 3.0f);
         return;
     }
     if (model != SetSysProductModel_Nx) {
@@ -607,7 +602,7 @@ void ChrysalisApp::rebootToHekateStandalone() {
         std::unique_ptr<u8, decltype(&std::free)> payload(
             static_cast<u8*>(::memalign(0x1000u, kPayloadSize)), &std::free);
         if (!payload) {
-            showToast("Low memory — unable to load Hekate payload", 3.0f);
+            showToast("Недостаточно памяти для загрузки Hekate", 3.0f);
             return;
         }
         std::memset(payload.get(), 0, kPayloadSize);
@@ -638,13 +633,13 @@ void ChrysalisApp::rebootToHekateStandalone() {
             }
         }
     }
-    showToast("Hekate payload missing (check sdmc:/bootloader/update.bin)", 3.0f);
+    showToast("Нет загрузчика Hekate (проверьте sdmc:/bootloader/update.bin)", 3.0f);
 }
 
 bool ChrysalisApp::prepareSafePowerAction() {
     // V1-H26: NEVER reboot/power-off while OTA install or title storage transfer is actively writing!
     if (m_updater.isInstalling() || m_lib.moveStatus().active) {
-        showToast("Wait for active transfer/update to finish first!", 2.6f);
+        showToast("Дождитесь окончания передачи или обновления", 2.6f);
         m_audio.play(SoundId::Back);
         return false;
     }
@@ -716,11 +711,11 @@ void ChrysalisApp::startAsyncCacheSizeScan() {
 
 void ChrysalisApp::startAsyncPingTest() {
     if (m_utilBusy.exchange(true)) {
-        showToast("Another utility check is already running...", 1.8f);
+        showToast("Уже идёт другая проверка...", 1.8f);
         return;
     }
     if (m_utilThread.joinable()) m_utilThread.join();
-    m_sysSet.pingTestResult = "Testing...";
+    m_sysSet.pingTestResult = "Проверка...";
     invalidateSettingsRowsCache();
     m_utilThread = std::thread([this]() {
         try {
@@ -728,12 +723,12 @@ void ChrysalisApp::startAsyncPingTest() {
             {
                 std::lock_guard<std::mutex> lk(m_utilMutex);
                 m_pendingPingResult = res;
-                m_pendingUtilToast = "Internet Ping: " + res;
+                m_pendingUtilToast = "Задержка: " + res;
             }
         } catch (...) {
             std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingPingResult = "Error";
-            m_pendingUtilToast = "Internet Ping failed";
+            m_pendingPingResult = "Ошибка";
+            m_pendingUtilToast = "Не удалось измерить задержку";
         }
         m_utilBusy.store(false);
     });
@@ -741,11 +736,11 @@ void ChrysalisApp::startAsyncPingTest() {
 
 void ChrysalisApp::startAsyncSdBench() {
     if (m_utilBusy.exchange(true)) {
-        showToast("Another utility check is already running...", 1.8f);
+        showToast("Уже идёт другая проверка...", 1.8f);
         return;
     }
     if (m_utilThread.joinable()) m_utilThread.join();
-    m_sysSet.sdBenchResult = "Benchmarking 8 MiB...";
+    m_sysSet.sdBenchResult = "Тест 8 МиБ...";
     invalidateSettingsRowsCache();
     m_utilThread = std::thread([this]() {
         try {
@@ -753,12 +748,12 @@ void ChrysalisApp::startAsyncSdBench() {
             {
                 std::lock_guard<std::mutex> lk(m_utilMutex);
                 m_pendingSdBenchResult = res;
-                m_pendingUtilToast = "microSD Speed: " + res;
+                m_pendingUtilToast = "Скорость microSD: " + res;
             }
         } catch (...) {
             std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingSdBenchResult = "Error";
-            m_pendingUtilToast = "microSD Benchmark failed";
+            m_pendingSdBenchResult = "Ошибка";
+            m_pendingUtilToast = "Ошибка теста microSD";
         }
         m_utilBusy.store(false);
     });
@@ -766,11 +761,11 @@ void ChrysalisApp::startAsyncSdBench() {
 
 void ChrysalisApp::startAsyncClockSync() {
     if (m_utilBusy.exchange(true)) {
-        showToast("Another utility check is already running...", 1.8f);
+        showToast("Уже идёт другая проверка...", 1.8f);
         return;
     }
     if (m_utilThread.joinable()) m_utilThread.join();
-    showToast("Syncing clock via HTTPS...", 2.0f);
+    showToast("Сверка часов по HTTPS...", 2.0f);
     m_utilThread = std::thread([this]() {
         try {
             std::string msg;
@@ -781,7 +776,7 @@ void ChrysalisApp::startAsyncClockSync() {
             }
         } catch (...) {
             std::lock_guard<std::mutex> lk(m_utilMutex);
-            m_pendingUtilToast = "HTTPS clock sync failed";
+            m_pendingUtilToast = "Не удалось сверить часы по HTTPS";
         }
         m_utilBusy.store(false);
     });
@@ -833,14 +828,14 @@ void ChrysalisApp::refreshSystemSettingsCache() {
     u32 hhStyle = hidGetNpadStyleSet(HidNpadIdType_Handheld);
     u32 p1Style = hidGetNpadStyleSet(HidNpadIdType_No1);
     if (hhStyle != 0) {
-        s.controllerSummary = "Handheld (Attached Joy-Con)";
+        s.controllerSummary = "Портативный (Joy-Con на консоли)";
         HidPowerInfo pl{}, pr{};
         hidGetNpadPowerInfoSplit(HidNpadIdType_Handheld, &pl, &pr);
         if (pl.is_powered) { s.joyLeftBatt = static_cast<int>(pl.battery_level); s.joyLeftChg = pl.is_charging; }
         if (pr.is_powered) { s.joyRightBatt = static_cast<int>(pr.battery_level); s.joyRightChg = pr.is_charging; }
     } else if (p1Style != 0) {
         if (p1Style & HidNpadStyleTag_NpadJoyDual) {
-            s.controllerSummary = "Wireless Dual Joy-Con (P1)";
+            s.controllerSummary = "Пара Joy-Con без проводов (P1)";
             HidPowerInfo pl{}, pr{};
             hidGetNpadPowerInfoSplit(HidNpadIdType_No1, &pl, &pr);
             if (pl.is_powered) { s.joyLeftBatt = static_cast<int>(pl.battery_level); s.joyLeftChg = pl.is_charging; }
@@ -851,13 +846,13 @@ void ChrysalisApp::refreshSystemSettingsCache() {
             hidGetNpadPowerInfoSingle(HidNpadIdType_No1, &pi);
             if (pi.is_powered) { s.singleBatt = static_cast<int>(pi.battery_level); s.singleChg = pi.is_charging; }
         } else {
-            s.controllerSummary = "Wireless Controller (P1)";
+            s.controllerSummary = "Беспроводной контроллер (P1)";
             HidPowerInfo pi{};
             hidGetNpadPowerInfoSingle(HidNpadIdType_No1, &pi);
             if (pi.is_powered) { s.singleBatt = static_cast<int>(pi.battery_level); s.singleChg = pi.is_charging; }
         }
     } else {
-        s.controllerSummary = "No External Controller";
+        s.controllerSummary = "Нет внешнего контроллера";
     }
 
     bool flag = false;
@@ -878,7 +873,7 @@ void ChrysalisApp::refreshSystemSettingsCache() {
                       ip & 0xFFu, (ip >> 8) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 24) & 0xFFu);
         s.ipAddress = buf;
     } else {
-        s.ipAddress = "Not Connected";
+        s.ipAddress = "Нет связи";
     }
 
     // 4. Display & Audio (V1-H25: Burn-In Reduction = bit 3 [0x8], HDMI-CEC TV Power = bit 2 [0x4] in SetSysTvSettings.flags!)
@@ -958,7 +953,7 @@ static std::vector<SettingRow> buildTabSettingsRows(
 
     auto addToggle = [&](SetId id, const char* sec, std::string lbl, bool state,
                          const char* desc, uint32_t glyph) {
-        rows.push_back({id, sec, std::move(lbl), state ? "On" : "Off", desc, glyph,
+        rows.push_back({id, sec, std::move(lbl), state ? "Вкл." : "Выкл.", desc, glyph,
                         ControlKind::Toggle, state, 0.f, false, false, tab});
     };
     auto addSlider = [&](SetId id, const char* sec, std::string lbl, float val01, std::string valTxt,
@@ -984,67 +979,67 @@ static std::vector<SettingRow> buildTabSettingsRows(
 
     if (tab == 0) {
         // ── Tab 0: Chrysalis & Home ──────────────────────────────────────────
-        const char* modeName = (cfg.visualMode == VisualMode::Light) ? "Light Porcelain"
-                             : (cfg.visualMode == VisualMode::Dark)  ? "Dark Slate" : "Frosted Glass";
-        const std::string packName = theme.activePack() ? theme.activePack()->name : "Built-in Default";
+        const char* modeName = (cfg.visualMode == VisualMode::Light) ? "Светлый фарфор"
+                             : (cfg.visualMode == VisualMode::Dark)  ? "Тёмный сланец" : "Матовое стекло";
+        const std::string packName = theme.activePack() ? theme.activePack()->name : "Стандартная";
 
-        addCycle(SetId::VisualMode, "Appearance & Theme", "Visual Mode", modeName,
-                 "Switch between warm Wii U Light Porcelain, Dark Slate, and real-time deko3d Frosted Glass.",
+        addCycle(SetId::VisualMode, "Внешний вид и тема", "Тема оформления", modeName,
+                 "Светлый фарфор в стиле Wii U, тёмный сланец или матовое стекло с отрисовкой deko3d.",
                  draw::icon::kPalette);
-        addCycle(SetId::AccentPreset, "Appearance & Theme", "Accent Color Preset",
+        addCycle(SetId::AccentPreset, "Внешний вид и тема", "Цвет выделения",
                  Config::accentPresetName(cfg.accentPreset),
-                 "Pick a signature highlight tint (Chrysalis Mint, Wii U Sky, iiSU Violet, Famicom Coral, Sakura Peach, or Adaptive Game Art).",
+                 "Мятный Chrysalis, голубой Wii U, фиолетовый iiSU, коралловый Famicom, персиковый Sakura или цвет игры.",
                  draw::icon::kSparkle);
-        addToggle(SetId::AdaptiveAccentGlow, "Appearance & Theme", "Adaptive Accent Glow", cfg.adaptiveAccentGlow,
-                  "Dynamically tint focus halos, badges & accents from the currently focused game's Hero artwork.",
+        addToggle(SetId::AdaptiveAccentGlow, "Внешний вид и тема", "Подсветка по цвету игры", cfg.adaptiveAccentGlow,
+                  "Подбирать цвет подсветки, значков и выделения по фону выбранной игры.",
                   draw::icon::kBlur);
-        addToggle(SetId::AutoDayNight, "Appearance & Theme", "Auto Day / Night Theme", cfg.autoDayNightTheme,
-                  "Automatically uses Light mode from 07:00-19:00 and Dark mode from 19:00-07:00.",
+        addToggle(SetId::AutoDayNight, "Внешний вид и тема", "Автосмена темы", cfg.autoDayNightTheme,
+                  "Светлая тема с 07:00 до 19:00, тёмная — с 19:00 до 07:00.",
                   draw::icon::kSun);
-        addCycle(SetId::ThemePack, "Appearance & Theme", "SD Theme Pack", packName,
-                 "Load custom wallpapers, BGM, SFX & palette overrides from sdmc:/switch/ChrysalisNX/themes/.",
+        addCycle(SetId::ThemePack, "Внешний вид и тема", "Тема с SD", packName,
+                 "Загрузить обои, музыку, звуки и палитру из sdmc:/switch/ChrysalisNX/themes/.",
                  draw::icon::kSparkle);
-        addCycle(SetId::CustomLockWallpaper, "Appearance & Theme", "Custom Lock Screen Wallpaper",
+        addCycle(SetId::CustomLockWallpaper, "Внешний вид и тема", "Обои экрана блокировки",
                  lockWallpaperDisplayName(cfg.customLockWallpaper),
-                 "Pick a custom PNG/JPG from wallpapers/ or custom_art/ (X clears back to blurred Hero; upload from phone via QR Companion).",
+                 "PNG/JPG из wallpapers/ или custom_art/. X — вернуть размытый фон. Загрузка с телефона по QR-коду.",
                  draw::icon::kLock);
 
         // Home & Navigation
-        addCycle(SetId::HomeLayout, "Home & Navigation", "Home Layout Mode", layoutShortLabel(cfg.layoutMode),
-                 "Switch between Hero + Glass Shelf, Full Squircle Grid, Cinema Cover Flow (600x900), and PlayStation (Top).",
+        addCycle(SetId::HomeLayout, "Главный экран и навигация", "Вид главного экрана", layoutShortLabel(cfg.layoutMode),
+                 "Баннер и панель, сетка, карусель обложек (600x900) или PlayStation с верхним рядом.",
                  draw::icon::kGridView);
-        addCycle(SetId::GridColumns, "Home & Navigation", "Full Grid Columns",
-                 std::to_string(std::clamp(cfg.gridColumns, 4, 7)) + " Columns",
-                 "3DS-style live tile density in Full Grid layout (4 chunky tiles up to 7 compact columns).",
+        addCycle(SetId::GridColumns, "Главный экран и навигация", "Столбцы сетки",
+                 std::to_string(std::clamp(cfg.gridColumns, 4, 7)) + " ст.",
+                 "Плотность плиток в стиле 3DS: от 4 крупных до 7 компактных в ряду.",
                  draw::icon::kApps);
-        addCycle(SetId::ShelfRows, "Home & Navigation", "Hero Shelf Rows",
-                 cfg.shelfRows == 1 ? "1 Row" : "2 Rows",
-                 "Display 1 spacious row or 2 stacked rows of tiles beneath the Hero showcase.",
+        addCycle(SetId::ShelfRows, "Главный экран и навигация", "Ряды под баннером",
+                 cfg.shelfRows == 1 ? "1 ряд" : "2 ряда",
+                 "Показывать под баннером один ряд крупных плиток или два ряда поменьше.",
                  draw::icon::kApps);
-        addCycle(SetId::SortMode, "Home & Navigation", "Sort Library", sortModeLabel(cfg.sortMode),
-                 "Order games by Last Played, A-Z Alphabetical (with A-Z edge scrubber), Most Played, Favorites, or Custom Order.",
+        addCycle(SetId::SortMode, "Главный экран и навигация", "Порядок игр", sortModeLabel(cfg.sortMode),
+                 "По последнему запуску, алфавиту (с указателем A–Z), времени в игре, избранному или вручную.",
                  draw::icon::kSort);
-        addCycle(SetId::FolderPlacement, "Home & Navigation", "Folder Position",
+        addCycle(SetId::FolderPlacement, "Главный экран и навигация", "Расположение папок",
                  Config::folderPlacementName(cfg.folderPlacement),
-                 "Place folders at the start of HOME, move them to the end, or hide folders completely.",
+                 "Поместить папки в начало или конец HOME либо скрыть их.",
                  draw::icon::kFolder);
-        addToggle(SetId::CategoryPills, "Home & Navigation", "Category Filter Pills", cfg.showCategoryPills,
-                  "Show the iiSU quick-filter pill bar (All / Switch / Retro / Homebrew / Favorites / Playing / Backlog) on HOME.",
+        addToggle(SetId::CategoryPills, "Главный экран и навигация", "Панель фильтров", cfg.showCategoryPills,
+                  "Фильтры HOME: все, Switch, ретро, Homebrew, избранное, играю и в планах.",
                   draw::icon::kFilter);
-        addCycle(SetId::FolderPeekIcons, "Home & Navigation", "Folder Cover Icon",
+        addCycle(SetId::FolderPeekIcons, "Главный экран и навигация", "Обложки папок",
                  Config::folderCoverStyleName(cfg.folderCoverStyle),
-                 "Standalone folder cover choice: 2x2 Game Icons, Compact Console Icon, Full-Color HD Logo, or Minimal White.",
+                 "Четыре значка игр (2×2), эмблема консоли, цветной логотип HD или белый логотип.",
                  draw::icon::kFolder);
-        addToggle(SetId::PlatformBadges, "Home & Navigation", "Show Logos on Game Icons", cfg.showPlatformBadges,
-                  "Show or hide console logos (Switch, DS, 3DS, PSP, Homebrew & all retro systems) on game icons.",
+        addToggle(SetId::PlatformBadges, "Главный экран и навигация", "Логотипы на значках игр", cfg.showPlatformBadges,
+                  "Показывать логотипы Switch, DS, 3DS, PSP, Homebrew и ретроконсолей на значках игр.",
                   draw::icon::kGamepad);
-        addCycle(SetId::PlatformBadgeStyle, "Home & Navigation", "Platform Logo Style",
+        addCycle(SetId::PlatformBadgeStyle, "Главный экран и навигация", "Стиль логотипов",
                  Config::platformBadgeStyleName(cfg.platformBadgeStyle),
-                 "Compact Emblems (compact tile icons + HD white Switch / color retro headers), Full-Color HD, Minimal White, or Classic Text.",
+                 "Эмблемы (в заголовках белый Switch и цветные ретролого), цветные HD, белые или текст.",
                  draw::icon::kPalette);
-        addCycle(SetId::DockIconStyle, "Home & Navigation", "Bottom Dock Icons",
+        addCycle(SetId::DockIconStyle, "Главный экран и навигация", "Значки нижней панели",
                  Config::dockIconStyleName(cfg.dockIconStyle),
-                 "Switch between the new Sculpted Glossy 3DS/Wii U pods and the classic minimal Chrysalis dock icons.",
+                 "Глянцевые объёмные кнопки в стиле 3DS/Wii U или классические простые значки Chrysalis.",
                  draw::icon::kSparkle);
         {
             const auto defSlots = Config::defaultDockSlots();
@@ -1055,111 +1050,111 @@ static std::vector<SettingRow> buildTabSettingsRows(
                     ++customCount;
                 }
             }
-            addAction(SetId::CustomizeDock, "Home & Navigation", "Customize Bottom Dock",
-                      customCount > 0 ? (std::to_string(customCount) + " Custom (Edit)") : "Edit 8 Buttons",
-                      "Redirect any of the 8 bottom dock buttons to a Homebrew .nro app, swap their order, or assign actions.",
+            addAction(SetId::CustomizeDock, "Главный экран и навигация", "Настроить нижнюю панель",
+                      customCount > 0 ? (std::to_string(customCount) + " своих (изменить)") : "8 кнопок",
+                      "Меняйте порядок 8 кнопок и назначайте им действия или приложения Homebrew .nro.",
                       draw::icon::kApps, customCount > 0);
         }
-        addAction(SetId::RunSetupWizard, "Home & Navigation", "First-Time Setup Wizard",
-                  "Launch Setup",
-                  "Re-run the clean Nintendo-style welcome setup (Profile, Discord, Layout, ROMs, Audio & Extras).",
+        addAction(SetId::RunSetupWizard, "Главный экран и навигация", "Начальная настройка",
+                  "Запустить",
+                  "Пройти настройку заново: профиль, Discord, вид HOME, ROM, звук и другие параметры.",
                   draw::icon::kSparkle);
-        addToggle(SetId::GreetingBanner, "Home & Navigation", "Boot & Wake Greeting Pill", cfg.showGreetingBanner,
-                  "Show a brief time-of-day welcome pill with battery & title count on boot and wake from sleep.",
+        addToggle(SetId::GreetingBanner, "Главный экран и навигация", "Приветствие при запуске", cfg.showGreetingBanner,
+                  "При запуске и выходе из сна показывать приветствие, заряд батареи и число игр.",
                   draw::icon::kSun);
-        addToggle(SetId::ZlZrPageSkip, "Home & Navigation", "ZL / ZR Fast Page-Skip", cfg.zlZrPageSkip,
-                  "Jump 5 tiles or a full grid page with ZL / ZR on HOME (turn Off for legacy ZL=Theme / ZR=Snapshots).",
+        addToggle(SetId::ZlZrPageSkip, "Главный экран и навигация", "Быстрая прокрутка ZL / ZR", cfg.zlZrPageSkip,
+                  "ZL / ZR — сдвиг на 5 плиток или страницу сетки. Если выключить, ZL меняет тему, ZR открывает галерею.",
                   draw::icon::kChevron);
-        addToggle(SetId::NowPlayingPill, "Home & Navigation", "HOME Now Playing Pill", cfg.showNowPlayingPill,
-                  "Display an animated Now Playing pill with live mini-FFT bars on HOME while music is active.",
+        addToggle(SetId::NowPlayingPill, "Главный экран и навигация", "Музыкальная панель HOME", cfg.showNowPlayingPill,
+                  "Показывать название трека и миниатюрный спектр FFT во время воспроизведения.",
                   draw::icon::kMusic);
-        addCycle(SetId::ReturnAnimStyle, "Home & Navigation", "Return-from-Game Transition",
+        addCycle(SetId::ReturnAnimStyle, "Главный экран и навигация", "Возврат из игры",
                  returnAnimLabel(cfg.returnAnimStyle),
-                 "Visual animation when returning from a suspended game to HOME (zero persistent VRAM after 320ms).",
+                 "Анимация перехода из приостановленной игры в HOME. Видеопамять освобождается через 320 мс.",
                  draw::icon::kFullscreen);
-        addToggle(SetId::PortsRetroHome, "Home & Navigation", "Ports & Retro on HOME", cfg.showPortsRetroOnHome,
-                  "Include Tico ROMs and retro emulators directly on the main HOME shelf instead of Folders only.",
+        addToggle(SetId::PortsRetroHome, "Главный экран и навигация", "Порты и ретро на HOME", cfg.showPortsRetroOnHome,
+                  "Показывать ROM Tico и эмуляторы также на главном экране.",
                   draw::icon::kRetro);
-        addToggle(SetId::HomebrewFolder, "Home & Navigation", "Homebrew Folder", cfg.showHomebrewFolder,
-                  "Show the Homebrew .nro folder on HOME so apps in sdmc:/switch/ are one click away.",
+        addToggle(SetId::HomebrewFolder, "Главный экран и навигация", "Папка Homebrew", cfg.showHomebrewFolder,
+                  "Показывать приложения .nro из sdmc:/switch/ в папке Homebrew на HOME.",
                   draw::icon::kCode);
-        addToggle(SetId::GiftWrap, "Home & Navigation", "3DS Gift Wrap New Installs", cfg.giftWrapNewInstalls,
-                  "Wrap newly installed Switch games in a 3DS-style gift box that unwraps with a chime on first focus.",
+        addToggle(SetId::GiftWrap, "Главный экран и навигация", "Новые игры в подарочной упаковке", cfg.giftWrapNewInstalls,
+                  "Упаковать новые игры Switch в стиле 3DS. При первом выборе подарок откроется со звуком.",
                   draw::icon::kGift);
-        addAction(SetId::ViewHidden, "Home & Navigation", "Hidden Titles",
-                  cfg.hiddenKeys.empty() ? "None" : (std::to_string(cfg.hiddenKeys.size()) + " Hidden (Open)"),
-                  "Browse hidden titles to launch or restore them back to HOME.",
+        addAction(SetId::ViewHidden, "Главный экран и навигация", "Скрытые игры",
+                  cfg.hiddenKeys.empty() ? "Нет" : (std::to_string(cfg.hiddenKeys.size()) + " скрыто (открыть)"),
+                  "Запустить скрытую игру или вернуть её на HOME.",
                   draw::icon::kHide, !cfg.hiddenKeys.empty());
         if (!cfg.customOrder.empty() || !cfg.customFolderOrders.empty()) {
-            addAction(SetId::ResetCustomOrder, "Home & Navigation", "Reset Custom Icon Order",
-                      "Restore Default Order",
-                      "Clear saved manual icon positions on HOME and inside folders.",
+            addAction(SetId::ResetCustomOrder, "Главный экран и навигация", "Сбросить порядок значков",
+                      "Исходный порядок",
+                      "Удалить сохранённые позиции значков на HOME и в папках.",
                       draw::icon::kMove);
         }
-        addCycle(SetId::WebBrowserApp, "Home & Navigation", "Web Browser Button",
+        addCycle(SetId::WebBrowserApp, "Главный экран и навигация", "Кнопка браузера",
                  browserChoiceLabel(cfg.preferredBrowser),
-                 "Choose which homebrew browser or Horizon Web Applet launches from Quick Drawer / Dock.",
+                 "Выбрать браузер Homebrew или веб-апплет Horizon для быстрого запуска с панели.",
                  draw::icon::kBrowser);
 
         // Artwork & Services
         const auto bulk = sgdb.bulkStatus();
         std::string bulkVal = bulk.active
             ? (std::to_string(bulk.done) + "/" + std::to_string(bulk.total) +
-               " (" + std::to_string(bulk.downloaded) + " downloaded) — Cancel")
-            : "Download Missing";
-        std::string defUserLabel = "Ask on Launch";
+               " (" + std::to_string(bulk.downloaded) + " загружено) — отмена")
+            : "Догрузить";
+        std::string defUserLabel = "Спрашивать";
         if (!cfg.defaultUserUidHex.empty()) {
-            defUserLabel = "Locked Profile";
+            defUserLabel = "Один профиль";
             for (const auto& u : sys.accounts()) {
                 if (u.uidHex == cfg.defaultUserUidHex) { defUserLabel = u.nickname; break; }
             }
         }
-        addToggle(SetId::ZeroKeyArt, "Artwork & Services", "Zero-Key Instant Art", cfg.zeroKeyArtFallback,
-                  "Automatically fetch Heroes, Logos & Covers from Steam Store, nlib.cc, tinfoil.media & Libretro even with no SGDB key.",
+        addToggle(SetId::ZeroKeyArt, "Изображения и сервисы", "Изображения без ключа", cfg.zeroKeyArtFallback,
+                  "Загружать фон, логотипы и обложки из Steam Store, nlib.cc, tinfoil.media и Libretro без ключа SGDB.",
                   draw::icon::kSparkle);
-        addToggle(SetId::HeroQuality, "Artwork & Services", "High-Quality 720p Heroes", cfg.heroHighQuality,
-                  "Decode Heroes at crisp 1280x720 (On) vs lightweight 640x360 fast cache (Off).",
+        addToggle(SetId::HeroQuality, "Изображения и сервисы", "Фоны в качестве 720p", cfg.heroHighQuality,
+                  "Вкл. — чёткие фоны 1280x720. Выкл. — быстрый кэш 640x360.",
                   draw::icon::kHeroView);
-        addAction(SetId::FetchAllSgdb, "Artwork & Services", "Fetch All Missing Artwork", bulkVal,
-                  "Download missing Heroes & Logos cleanly in background (select again while active to cancel).",
+        addAction(SetId::FetchAllSgdb, "Изображения и сервисы", "Недостающие изображения", bulkVal,
+                  "Загрузить недостающие фоны и логотипы во время работы. Выберите повторно для отмены.",
                   draw::icon::kDownload, bulk.active);
-        addToggle(SetId::AutoFetchSgdb, "Artwork & Services", "Auto-Fetch on Browse", cfg.autoFetchSgdb,
-                  "Automatically fetch missing online artwork as you scroll through games on HOME.",
+        addToggle(SetId::AutoFetchSgdb, "Изображения и сервисы", "Загрузка при просмотре", cfg.autoFetchSgdb,
+                  "Загружать недостающие изображения из сети при прокрутке игр на HOME.",
                   draw::icon::kRefresh);
-        addAction(SetId::AutoImportSgdbKey, "Artwork & Services", "Auto-Import SGDB Key",
-                  "Scan SwitchU / CardsNX / Helium",
-                  "Read-only scan of existing SwitchU, CardsNX & HeliumNX configs to import your SteamGridDB key in 1 tap.",
+        addAction(SetId::AutoImportSgdbKey, "Изображения и сервисы", "Импорт ключа SGDB",
+                  "Поиск в SwitchU / CardsNX / Helium",
+                  "Найти и импортировать ключ SteamGridDB из настроек SwitchU, CardsNX или HeliumNX без изменения файлов.",
                   draw::icon::kKey);
-        addAction(SetId::SetSgdbKey, "Artwork & Services", "SteamGridDB API Key",
-                  cfg.sgdbApiKey.empty() ? "Not Set (Tap to Enter)" : "Configured ••••••",
-                  "Enter your free SteamGridDB API key manually (or paste effortlessly from your phone with QR Companion!).",
+        addAction(SetId::SetSgdbKey, "Изображения и сервисы", "Ключ API SteamGridDB",
+                  cfg.sgdbApiKey.empty() ? "Не задан (ввести)" : "Задан ••••••",
+                  "Введите бесплатный ключ API SteamGridDB или отправьте его с телефона по QR-коду.",
                   draw::icon::kKey);
-        addAction(SetId::SetRaUser, "Artwork & Services", "RetroAchievements User",
-                  cfg.raUsername.empty() ? "Not Set (Tap to Enter)" : cfg.raUsername,
-                  "Your RetroAchievements.org username for tracking retro game trophies.",
+        addAction(SetId::SetRaUser, "Изображения и сервисы", "Пользователь RetroAchievements",
+                  cfg.raUsername.empty() ? "Не задан (ввести)" : cfg.raUsername,
+                  "Имя пользователя RetroAchievements.org для учёта достижений в ретроиграх.",
                   draw::icon::kTrophy);
-        addAction(SetId::SetRaKey, "Artwork & Services", "RetroAchievements API Key",
-                  cfg.raApiKey.empty() ? "Not Set (Tap to Enter)" : "Configured ••••••",
-                  "Your RetroAchievements Web API key (paste quickly via QR Phone Companion).",
+        addAction(SetId::SetRaKey, "Изображения и сервисы", "Ключ API RetroAchievements",
+                  cfg.raApiKey.empty() ? "Не задан (ввести)" : "Задан ••••••",
+                  "Ключ Web API RetroAchievements можно передать с телефона по QR-коду.",
                   draw::icon::kKey);
-        addAction(SetId::SyncRa, "Artwork & Services", "Sync RetroAchievements",
-                  cfg.raUsername.empty() ? "Configure Above" : "Refresh Now",
-                  "Refresh your RetroAchievements profile summary and console-scoped progress.",
+        addAction(SetId::SyncRa, "Изображения и сервисы", "Синхронизация RetroAchievements",
+                  cfg.raUsername.empty() ? "Заполните выше" : "Обновить",
+                  "Обновить профиль RetroAchievements и прогресс по консолям.",
                   draw::icon::kRefresh);
-        addToggle(SetId::DiscordRpc, "Artwork & Services", "Discord Rich Presence", cfg.discordRpcEnabled,
-                  "Display your active Switch game on Discord (off by default; zero background pm IPC when disabled).",
+        addToggle(SetId::DiscordRpc, "Изображения и сервисы", "Discord Rich Presence", cfg.discordRpcEnabled,
+                  "Показывать текущую игру Switch в Discord. По умолчанию выключено, без фоновых запросов pm IPC.",
                   draw::icon::kCast);
-        addCycle(SetId::DefaultUser, "Artwork & Services", "Default Launch Profile", defUserLabel,
-                 "Lock game launches to one Switch user profile or ask every time when multiple users exist.",
+        addCycle(SetId::DefaultUser, "Изображения и сервисы", "Профиль запуска", defUserLabel,
+                 "Запускать игры с одним профилем Switch или спрашивать каждый раз, если профилей несколько.",
                  draw::icon::kPerson);
-        addAction(SetId::RescanAll, "Artwork & Services", "Rescan Libraries",
-                  "Switch / Tico / Themes / Album",
-                  "Rescan installed games, Tico ROMs, SD theme packs, and Snapshots Album captures.",
+        addAction(SetId::RescanAll, "Изображения и сервисы", "Обновить библиотеки",
+                  "Switch / Tico / Темы / Альбом",
+                  "Заново найти установленные игры, ROM Tico, темы на SD и записи альбома.",
                   draw::icon::kFolder);
 
         // Updates & Transfer
         const auto mtpSnap = mtp.snapshot();
-        std::string mtpVal = "Off";
+        std::string mtpVal = "Выкл.";
         if (mtpSnap.active) {
             if (mtpSnap.op == MtpTransferOp::Receive && mtpSnap.totalBytes > 0) {
                 int pct = static_cast<int>((mtpSnap.doneBytes * 100ULL) / mtpSnap.totalBytes);
@@ -1168,93 +1163,93 @@ static std::vector<SettingRow> buildTabSettingsRows(
                 int pct = static_cast<int>((mtpSnap.doneBytes * 100ULL) / mtpSnap.totalBytes);
                 mtpVal = "TX " + std::to_string(std::clamp(pct, 0, 100)) + "%";
             } else if (mtpSnap.usbConnected) {
-                mtpVal = "Connected";
+                mtpVal = "Подключено";
             } else {
-                mtpVal = "Waiting USB";
+                mtpVal = "Ожидание USB";
             }
         }
-        addAction(SetId::MtpToggle, "Updates & Transfer", "USB MTP (SD Card)", mtpVal,
-                  "Mount your microSD card over USB-C to transfer files directly from PC without rebooting.",
+        addAction(SetId::MtpToggle, "Обновления и передача", "USB MTP (SD Card)", mtpVal,
+                  "Подключить microSD к ПК по USB-C для передачи файлов без перезагрузки.",
                   draw::icon::kUsb, mtpSnap.active);
-        addAction(SetId::CheckUpdate, "Updates & Transfer", "Chrysalis Update", formatUpdaterValue(upSnap),
-                  "Check GitHub Releases for new Chrysalis versions (X force-reinstalls latest release).",
+        addAction(SetId::CheckUpdate, "Обновления и передача", "Обновление Chrysalis", formatUpdaterValue(upSnap),
+                  "Проверить версии на GitHub Releases. X — переустановить последнюю версию.",
                   updaterIcon(upSnap), upHighlight);
-        addToggle(SetId::AutoCheckUpdates, "Updates & Transfer", "Auto-Check Updates on Boot", cfg.autoCheckUpdates,
-                  "Quietly check GitHub Releases in the background when Chrysalis starts.",
+        addToggle(SetId::AutoCheckUpdates, "Обновления и передача", "Проверка при запуске", cfg.autoCheckUpdates,
+                  "Проверять обновления на GitHub в фоне при запуске Chrysalis.",
                   draw::icon::kRefresh);
 
     } else if (tab == 1) {
         // ── Tab 1: Controllers & Haptics ─────────────────────────────────────
-        std::string vibStr = (ss.vibMasterVol < 0.05f) ? "Off"
-                           : (ss.vibMasterVol < 0.75f) ? "Medium (50%)" : "Full (100%)";
-        addAction(SetId::CtrlTester, "Testing & Pairing", "Test Input, Sticks & Rumble", "Open Live Tester",
-                  "Verify every button, check analog sticks for drift, and test Left/Right HD Rumble motors.",
+        std::string vibStr = (ss.vibMasterVol < 0.05f) ? "Выкл."
+                           : (ss.vibMasterVol < 0.75f) ? "Средняя (50%)" : "Полная (100%)";
+        addAction(SetId::CtrlTester, "Проверка и сопряжение", "Кнопки, стики и вибрация", "Проверить",
+                  "Проверить кнопки, дрейф стиков и левый и правый моторы HD Rumble.",
                   draw::icon::kGamepad, true);
-        addAction(SetId::FindControllers, "Testing & Pairing", "Find Controllers", "Pulse Rumble 3x",
-                  "Send 3 HD Rumble locator pulses to all currently paired wireless controllers.",
+        addAction(SetId::FindControllers, "Проверка и сопряжение", "Найти контроллеры", "3 вибросигнала",
+                  "Подать три сигнала HD Rumble на все сопряжённые беспроводные контроллеры.",
                   draw::icon::kVibration);
-        addAction(SetId::PairWirelessCtrl, "Testing & Pairing", "Pair Wireless Controller (SYNC)",
-                  ss.btGamepadPairing ? "Pairing... Hold SYNC (Tap to Stop)" : "Start 30s BT Pairing",
-                  "Put Bluetooth directly into gamepad pairing mode (btm:sys) — hold SYNC on official, 3rd-party, or MissionControl pads.",
+        addAction(SetId::PairWirelessCtrl, "Проверка и сопряжение", "Сопряжение контроллера (SYNC)",
+                  ss.btGamepadPairing ? "Держите SYNC (нажмите для отмены)" : "Поиск BT на 30 с",
+                  "Сопряжение по Bluetooth (btm:sys). Удерживайте SYNC на оригинальном или стороннем геймпаде, в том числе с MissionControl.",
                   draw::icon::kBluetooth, ss.btGamepadPairing);
-        addAction(SetId::GripOrder, "Testing & Pairing", "Change Grip / Order", "Controller Applet",
-                  "Launch Horizon OS Controller Support to disconnect, pair, or reorder Joy-Con and Pro Controllers.",
+        addAction(SetId::GripOrder, "Проверка и сопряжение", "Сменить способ удержания и порядок", "Контроллеры",
+                  "Открыть апплет Horizon OS для отключения, сопряжения или смены порядка Joy-Con и Pro Controller.",
                   draw::icon::kGroup);
-        addAction(SetId::KeyRemap, "Testing & Pairing", "Change Button Mapping", "Key Remapping",
-                  "Open Horizon OS system button remapping presets.",
+        addAction(SetId::KeyRemap, "Проверка и сопряжение", "Назначение кнопок", "Переназначить",
+                  "Открыть системные схемы назначения кнопок Horizon OS.",
                   draw::icon::kTune);
 
-        addToggle(SetId::TactileHaptics, "Haptics & Hardware", "Tactile HD Rumble Haptics", cfg.tactileHaptics,
-                  "Feather-light 14ms Joy-Con HD Rumble micro-ticks on UI clicks, toggles, roulette ticks & icon drops.",
+        addToggle(SetId::TactileHaptics, "Вибрация и оборудование", "Отклик HD Rumble", cfg.tactileHaptics,
+                  "Лёгкая вибрация Joy-Con (14 мс) при нажатиях, переключении, подборе игры и размещении значка.",
                   draw::icon::kVibration);
-        addCycle(SetId::Vibration, "Haptics & Hardware", "System Controller Vibration", vibStr,
-                 "Master Horizon OS HD Rumble intensity across games and HOME.",
+        addCycle(SetId::Vibration, "Вибрация и оборудование", "Системная вибрация", vibStr,
+                 "Общая интенсивность HD Rumble в играх и меню HOME.",
                  draw::icon::kVibration);
-        addToggle(SetId::ProWired, "Haptics & Hardware", "Pro Controller Wired Comm.", ss.usbFullKey,
-                  "Allow Nintendo Switch Pro Controller communication directly over USB cable.",
+        addToggle(SetId::ProWired, "Вибрация и оборудование", "Pro Controller по USB", ss.usbFullKey,
+                  "Разрешить подключение Nintendo Switch Pro Controller по кабелю USB.",
                   draw::icon::kUsb);
-        addToggle(SetId::NfcToggle, "Haptics & Hardware", "NFC (amiibo)", ss.nfcEnabled,
-                  "Enable or disable the NFC reader in the right Joy-Con / Pro Controller.",
+        addToggle(SetId::NfcToggle, "Вибрация и оборудование", "NFC (amiibo)", ss.nfcEnabled,
+                  "Включить или выключить NFC на правом Joy-Con или Pro Controller.",
                   draw::icon::kNfc);
-        addCycle(SetId::TouchMode, "Haptics & Hardware", "Touch-Screen Sensitivity",
-                 ss.touchScreenMode == 0 ? "Stylus" : "Standard",
-                 "Switch capacitive touchscreen sensitivity between finger (Standard) and capacitive Stylus mode.",
+        addCycle(SetId::TouchMode, "Вибрация и оборудование", "Чувствительность экрана",
+                 ss.touchScreenMode == 0 ? "Стилус" : "Обычная",
+                 "Настроить сенсорный экран для пальца (обычная чувствительность) или ёмкостного стилуса.",
                  draw::icon::kTouchApp);
 
     } else if (tab == 2) {
         // ── Tab 2: Internet & Bluetooth ──────────────────────────────────────
         const auto& st = sys.status();
         std::string netStat = st.wifiConnected
-            ? ("Connected  •  " + ss.ipAddress)
-            : (ss.wifiEnabled ? "Scanning / Not Connected" : "Wireless Disabled");
+            ? ("Подключено  •  " + ss.ipAddress)
+            : (ss.wifiEnabled ? "Поиск / нет связи" : "Связь выключена");
         const bool airplane = (!ss.wifiEnabled && !ss.btEnabled);
 
-        addReadOnly(SetId::NetStatus, "Wireless & Connectivity", "Network Status", netStat,
-                    "Current Switch LAN IP address and Wi-Fi connection status.",
+        addReadOnly(SetId::NetStatus, "Беспроводная связь", "Состояние сети", netStat,
+                    "IP-адрес Switch в локальной сети и состояние Wi-Fi.",
                     st.wifiConnected ? draw::icon::kWifi : draw::icon::kWifiOff, st.wifiConnected);
-        addAction(SetId::NetConnect, "Wireless & Connectivity", "Wi-Fi Network Setup", "Open NetConnect",
-                  "Launch Horizon OS NetConnect applet to join or configure Wi-Fi networks.",
+        addAction(SetId::NetConnect, "Беспроводная связь", "Настройка Wi-Fi", "Открыть NetConnect",
+                  "Открыть NetConnect в Horizon OS для подключения к Wi-Fi или настройки сети.",
                   draw::icon::kWifi);
-        addToggle(SetId::WifiToggle, "Wireless & Connectivity", "Wi-Fi (Wireless LAN)", ss.wifiEnabled,
-                  "Enable or disable the Nintendo Switch Wireless LAN radio.",
+        addToggle(SetId::WifiToggle, "Беспроводная связь", "Wi-Fi (WLAN)", ss.wifiEnabled,
+                  "Включить или выключить Wi-Fi на Nintendo Switch.",
                   draw::icon::kWifi);
-        addToggle(SetId::BtToggle, "Wireless & Connectivity", "Bluetooth", ss.btEnabled,
-                  "Enable or disable the Bluetooth radio for controllers and headphones.",
+        addToggle(SetId::BtToggle, "Беспроводная связь", "Bluetooth", ss.btEnabled,
+                  "Включить или выключить Bluetooth для контроллеров и наушников.",
                   draw::icon::kBluetooth);
-        addAction(SetId::BtAudioScan, "Wireless & Connectivity", "Bluetooth Audio Pairing",
-                  ss.btAudioDiscovering ? "Scanning (Tap to Stop)" : "Start Pairing Scan",
-                  "Scan for Bluetooth headphones & speakers in pairing mode (QLaunch mode).",
+        addAction(SetId::BtAudioScan, "Беспроводная связь", "Аудиоустройства Bluetooth",
+                  ss.btAudioDiscovering ? "Поиск (нажмите для отмены)" : "Начать поиск",
+                  "Найти наушники и колонки Bluetooth в режиме сопряжения. Требуется QLaunch.",
                   draw::icon::kHeadset, ss.btAudioDiscovering);
-        addToggle(SetId::AirplaneToggle, "Wireless & Connectivity", "Airplane Mode", airplane,
-                  "Quickly disable both Wi-Fi and Bluetooth radios to save battery.",
+        addToggle(SetId::AirplaneToggle, "Беспроводная связь", "Авиарежим", airplane,
+                  "Выключить Wi-Fi и Bluetooth для экономии заряда.",
                   draw::icon::kAirplane);
 
-        addAction(SetId::PingTest, "Diagnostics", "Internet Ping Check",
-                  ss.pingTestResult.empty() ? "Run Check" : ss.pingTestResult,
-                  "Measure live HTTPS latency to verify internet connectivity.",
+        addAction(SetId::PingTest, "Диагностика", "Задержка соединения",
+                  ss.pingTestResult.empty() ? "Проверить" : ss.pingTestResult,
+                  "Проверить доступ в интернет по времени ответа HTTPS.",
                   draw::icon::kSpeed);
-        addAction(SetId::RefreshNet, "Diagnostics", "Refresh Network Info", "Re-poll IP & Signal",
-                  "Force an immediate poll of IP address, Wi-Fi strength, and radio toggles.",
+        addAction(SetId::RefreshNet, "Диагностика", "Обновить данные сети", "IP и сигнал",
+                  "Заново проверить IP-адрес, уровень сигнала Wi-Fi и состояние радиомодулей.",
                   draw::icon::kRefresh);
 
     } else if (tab == 3) {
@@ -1268,97 +1263,97 @@ static std::vector<SettingRow> buildTabSettingsRows(
         std::snprintf(bgmBuf, sizeof(bgmBuf), "%d%%", static_cast<int>(std::round(cfg.bgmVolume * 100.f)));
         std::snprintf(medBuf, sizeof(medBuf), "%d%%", static_cast<int>(std::round(cfg.mediaVolume * 100.f)));
 
-        addSlider(SetId::Brightness, "Display & TV", "Screen Brightness", br, brBuf,
-                  "Adjust handheld display backlight brightness (Left/Right or tap/drag the slider bar).",
+        addSlider(SetId::Brightness, "Экран и телевизор", "Яркость экрана", br, brBuf,
+                  "Подсветка в портативном режиме. Используйте ←/→ или передвиньте ползунок касанием.",
                   draw::icon::kBrightness);
-        addToggle(SetId::AutoBright, "Display & TV", "Auto-Brightness", ss.autoBrightness,
-                  "Use the ambient light sensor to adapt screen brightness automatically.",
+        addToggle(SetId::AutoBright, "Экран и телевизор", "Автояркость", ss.autoBrightness,
+                  "Регулировать яркость по датчику освещения.",
                   draw::icon::kSun);
-        addToggle(SetId::OledIdleDim, "Display & TV", "OLED Idle Dimming (90s)", cfg.oledIdleDim,
-                  "Gently dims HOME after 90 seconds of inactivity to protect Switch OLED screens (never during video).",
+        addToggle(SetId::OledIdleDim, "Экран и телевизор", "Затемнение OLED (90 с)", cfg.oledIdleDim,
+                  "Затемнять HOME через 90 секунд бездействия для защиты OLED. При просмотре видео не действует.",
                   draw::icon::kMoon);
-        addToggle(SetId::BurnIn, "Display & TV", "Screen Burn-In Reduction", ss.burnInReduction,
-                  "Enable Horizon OS built-in backlight idle burn-in reduction.",
+        addToggle(SetId::BurnIn, "Экран и телевизор", "Защита от выгорания", ss.burnInReduction,
+                  "Снижать яркость при бездействии средствами Horizon OS.",
                   draw::icon::kBlur);
-        addCycle(SetId::SystemTheme, "Display & TV", "Horizon OS System Theme",
-                 ss.systemDarkTheme ? "Basic Black" : "Basic White",
-                 "Controls the underlying Horizon OS applet theme (eShop, Album, Keyboard, Mii Maker).",
+        addCycle(SetId::SystemTheme, "Экран и телевизор", "Тема Horizon OS",
+                 ss.systemDarkTheme ? "Чёрная" : "Белая",
+                 "Тема системных апплетов Horizon OS (eShop, альбом, клавиатура, Mii Maker).",
                  draw::icon::kPalette);
-        addCycle(SetId::TvRes, "Display & TV", "TV Resolution", tvResLabel(ss.tvResolution),
-                 "Output HDMI resolution when docked to a TV or monitor.",
+        addCycle(SetId::TvRes, "Экран и телевизор", "Разрешение ТВ", tvResLabel(ss.tvResolution),
+                 "Разрешение HDMI при подключении к телевизору или монитору через док-станцию.",
                  draw::icon::kTv);
-        addSlider(SetId::TvUnderscan, "Display & TV", "Adjust TV Screen Size", usFrac, usBuf,
-                  "Compensate for TV overscan from 80% to 100% live via Horizon display fit.",
+        addSlider(SetId::TvUnderscan, "Экран и телевизор", "Размер изображения на ТВ", usFrac, usBuf,
+                  "Масштаб от 80% до 100% для компенсации обрезки краёв телевизором.",
                   draw::icon::kFullscreen);
-        addCycle(SetId::RgbRange, "Display & TV", "HDMI RGB Range", rgbRangeLabel(ss.rgbRange),
-                 "Full Range (0-255) for PC monitors or Limited Range (16-235) for TVs.",
+        addCycle(SetId::RgbRange, "Экран и телевизор", "Диапазон RGB по HDMI", rgbRangeLabel(ss.rgbRange),
+                 "Полный (0–255) для мониторов или ограниченный (16–235) для телевизоров.",
                  draw::icon::kPalette);
-        addToggle(SetId::TvPower, "Display & TV", "Match TV Power State", ss.tvMatchPower,
-                  "Wake or sleep your TV automatically over HDMI-CEC when docking or sleeping Switch.",
+        addToggle(SetId::TvPower, "Экран и телевизор", "Питание телевизора", ss.tvMatchPower,
+                  "Управлять питанием ТВ по HDMI-CEC при подключении Switch к док-станции или переходе в сон.",
                   draw::icon::kPower);
 
         // Audio & Sound Packs
-        addCycle(SetId::SfxPack, "Audio & Sound Packs", "SFX Sound Pack (Audition)",
+        addCycle(SetId::SfxPack, "Звук и наборы эффектов", "Звуковые эффекты (прослушать)",
                  Config::sfxPackName(cfg.sfxPack),
-                 "Choose procedural retro-Nintendo SFX packs, Classic RomFS, or Custom / SD Sounds (uses your own WAVs in switch/ChrysalisNX/sounds/).",
+                 "Ретрозвуки Nintendo, классика RomFS или свои WAV из switch/ChrysalisNX/sounds/.",
                  draw::icon::kSparkle);
-        addCycle(SetId::AmbientBgmMode, "Audio & Sound Packs", "Cozy Ambient BGM",
+        addCycle(SetId::AmbientBgmMode, "Звук и наборы эффектов", "Встроенная фоновая музыка",
                  ambientBgmLabel(cfg.ambientBgmMode),
-                 "Built-in day/night procedural Rhodes & chime ambient loop (Auto plays when music/ folder is empty; audout-only).",
+                 "Дневной и ночной фон с Rhodes и колокольчиками. Авто — если music/ пуста. Только audout.",
                  draw::icon::kMusic);
-        addToggle(SetId::UiSfxToggle, "Audio & Sound Packs", "UI Sound Effects", cfg.enableSfx,
-                  "Enable or mute Chrysalis menu navigation & button sound effects.",
+        addToggle(SetId::UiSfxToggle, "Звук и наборы эффектов", "Звуки интерфейса", cfg.enableSfx,
+                  "Звуки навигации и нажатия кнопок Chrysalis.",
                   draw::icon::kVolume);
-        addToggle(SetId::ConsoleFolderSounds, "Audio & Sound Packs", "Console Folder Sounds", cfg.consoleFolderSounds,
-                  "Play main-console hover/enter chimes (and custom sounds/consoles/ or music/consoles/ files from SD).",
+        addToggle(SetId::ConsoleFolderSounds, "Звук и наборы эффектов", "Звуки папок консолей", cfg.consoleFolderSounds,
+                  "Мелодии выбора и открытия папок, включая файлы SD из sounds/consoles/ и music/consoles/.",
                   draw::icon::kRetro);
-        addSlider(SetId::UiSfxVol, "Audio & Sound Packs", "SFX Volume", cfg.sfxVolume, sfxBuf,
-                  "Adjust menu SFX loudness independently of BGM and YouTube Music.",
+        addSlider(SetId::UiSfxVol, "Звук и наборы эффектов", "Громкость эффектов", cfg.sfxVolume, sfxBuf,
+                  "Громкость меню независимо от фоновой музыки и YouTube Music.",
                   draw::icon::kVolume);
-        addToggle(SetId::HomeBgmToggle, "Audio & Sound Packs", "HOME Background Music", cfg.enableBgm,
-                  "Play custom tracks from sdmc:/switch/ChrysalisNX/music/ or Cozy Ambient BGM (X skips track).",
+        addToggle(SetId::HomeBgmToggle, "Звук и наборы эффектов", "Фоновая музыка HOME", cfg.enableBgm,
+                  "Воспроизводить треки из sdmc:/switch/ChrysalisNX/music/ или встроенную музыку. X — следующий трек.",
                   draw::icon::kMusic);
-        addSlider(SetId::HomeBgmVol, "Audio & Sound Packs", "HOME BGM Volume (X: Skip)", cfg.bgmVolume, bgmBuf,
-                  "Adjust HOME menu background music volume without affecting YouTube Music or video clips.",
+        addSlider(SetId::HomeBgmVol, "Звук и наборы эффектов", "Громкость HOME (X: далее)", cfg.bgmVolume, bgmBuf,
+                  "Громкость фоновой музыки HOME независимо от YouTube Music и видео.",
                   draw::icon::kMusic);
-        addSlider(SetId::MediaVol, "Audio & Sound Packs", "Media & YouTube Music Volume", cfg.mediaVolume, medBuf,
-                  "Dedicated loudness control for YouTube Music streaming and Snapshots MP4 video playback.",
+        addSlider(SetId::MediaVol, "Звук и наборы эффектов", "Громкость медиа и YouTube Music", cfg.mediaVolume, medBuf,
+                  "Отдельная громкость YouTube Music и видео MP4 из галереи.",
                   draw::icon::kHeadset);
-        addToggle(SetId::FftVisualizer, "Audio & Sound Packs", "Live FFT Audio Visualizer", cfg.showFftVisualizer,
-                  "Render real-time 32-band logarithmic spectrum bars in YouTube Music, Quick Drawer & HOME pill.",
+        addToggle(SetId::FftVisualizer, "Звук и наборы эффектов", "Визуализация звука FFT", cfg.showFftVisualizer,
+                  "Показывать 32-полосный логарифмический спектр в YouTube Music, на быстрой панели и HOME.",
                   draw::icon::kBarChart);
-        addCycle(SetId::AudioOut, "Audio & Sound Packs", "TV Sound Output", audioOutLabel(ss.audioOutputMode),
-                 "Configure docked HDMI audio channel output (Mono, Stereo, or Surround).",
+        addCycle(SetId::AudioOut, "Звук и наборы эффектов", "Звук на ТВ", audioOutLabel(ss.audioOutputMode),
+                 "Каналы HDMI в док-станции: моно, стерео или объёмный звук.",
                  draw::icon::kVolume);
-        addToggle(SetId::HeadphoneMute, "Audio & Sound Packs", "Mute When Headphones Unplug", ss.speakerAutoMute,
-                  "Automatically mute speakers when 3.5mm headphones are unplugged.",
+        addToggle(SetId::HeadphoneMute, "Звук и наборы эффектов", "Без звука при снятии наушников", ss.speakerAutoMute,
+                  "Отключать динамики при отсоединении наушников от разъёма 3,5 мм.",
                   draw::icon::kHeadset);
 
     } else if (tab == 4) {
         // ── Tab 4: Sleep Mode ────────────────────────────────────────────────
-        addCycle(SetId::HandheldSleep, "Auto-Sleep & Wake", "Auto-Sleep (Playing on Console)",
+        addCycle(SetId::HandheldSleep, "Сон и пробуждение", "Автосон на консоли",
                  handheldSleepLabel(ss.handheldSleepPlan),
-                 "Time before the Switch automatically sleeps while undocked in handheld/tabletop mode.",
+                 "Время до сна в портативном и настольном режимах вне док-станции.",
                  draw::icon::kBedtime);
-        addCycle(SetId::ConsoleSleep, "Auto-Sleep & Wake", "Auto-Sleep (Connected to TV)",
+        addCycle(SetId::ConsoleSleep, "Сон и пробуждение", "Автосон при игре на ТВ",
                  consoleSleepLabel(ss.consoleSleepPlan),
-                 "Time before the Switch automatically sleeps while docked to a TV.",
+                 "Время до сна при подключении к телевизору через док-станцию.",
                  draw::icon::kTv);
-        addToggle(SetId::MediaSleep, "Auto-Sleep & Wake", "Suspend Auto-Sleep for Media", ss.preventMediaSleep,
-                  "Prevent automatic sleep while playing videos or media content.",
+        addToggle(SetId::MediaSleep, "Сон и пробуждение", "Не засыпать при воспроизведении", ss.preventMediaSleep,
+                  "Не переходить в спящий режим при воспроизведении видео и других медиа.",
                   draw::icon::kMusic);
-        addToggle(SetId::WakeAc, "Auto-Sleep & Wake", "Wake When AC Adapter Unplugged", ss.wakeOnAcChange,
-                  "Wake the screen briefly when unplugging the USB-C charger.",
+        addToggle(SetId::WakeAc, "Сон и пробуждение", "Пробуждение без зарядки", ss.wakeOnAcChange,
+                  "Ненадолго включать экран при отсоединении зарядного устройства USB-C.",
                   draw::icon::kBatteryChg);
-        addToggle(SetId::SleepLockToggle, "Auto-Sleep & Wake", "Show Lock Screen on Wake", cfg.lockScreenEnabled,
-                  "Require 3 taps of the same button when waking from sleep (supports [X] quick-resume & custom wallpaper).",
+        addToggle(SetId::SleepLockToggle, "Сон и пробуждение", "Блокировка после сна", cfg.lockScreenEnabled,
+                  "После сна трижды нажмите одну кнопку. Доступны быстрый возврат [X] и свои обои.",
                   draw::icon::kLock);
-        addCycle(SetId::SleepLockWall, "Auto-Sleep & Wake", "Lock Screen Wallpaper",
+        addCycle(SetId::SleepLockWall, "Сон и пробуждение", "Обои экрана блокировки",
                  lockWallpaperDisplayName(cfg.customLockWallpaper),
-                 "Cycle custom Lock Screen images from wallpapers/ or custom_art/ (X resets to blurred Hero).",
+                 "Выбор обоев из wallpapers/ или custom_art/. X — вернуть размытый фон.",
                  draw::icon::kHeroView);
-        addAction(SetId::SleepNow, "Auto-Sleep & Wake", "Enter Sleep Mode Now", "Put Console to Sleep",
-                  "Safely commit microSD writes and put your Nintendo Switch into standby.",
+        addAction(SetId::SleepNow, "Сон и пробуждение", "Перейти в спящий режим", "Усыпить консоль",
+                  "Завершить запись на microSD и перевести Nintendo Switch в спящий режим.",
                   draw::icon::kMoon, true);
 
     } else if (tab == 5) {
@@ -1367,100 +1362,100 @@ static std::vector<SettingRow> buildTabSettingsRows(
                                  std::to_string(lib.totalTicoCount()) + " Tico  •  " +
                                  std::to_string(lib.totalHomebrewCount()) + " HB";
         std::string cacheSzStr = ss.sgdbCacheScanning
-            ? "Scanning..."
+            ? "Поиск..."
             : LibraryManager::formatBytes(ss.sgdbCacheBytes);
 
-        addCycle(SetId::AlbumStorage, "Storage & Cache", "Primary Album Save Location",
-                 ss.primaryAlbumStorage == 1 ? "microSD Card" : "System Memory",
-                 "Choose whether screenshots and 30-second video clips save to microSD or internal NAND.",
+        addCycle(SetId::AlbumStorage, "Хранилище и кэш", "Где сохранять снимки и видео",
+                 ss.primaryAlbumStorage == 1 ? "Карта microSD" : "Память консоли",
+                 "Сохранять снимки и 30-секундные видео на microSD или во внутренней памяти NAND.",
                  draw::icon::kSnapshots);
-        addReadOnly(SetId::LibSummary, "Storage & Cache", "Installed Library Summary", libSummary,
-                    "Total discovered Switch titles, Tico retro ROMs, and Homebrew .nro apps.",
+        addReadOnly(SetId::LibSummary, "Хранилище и кэш", "Состав библиотеки", libSummary,
+                    "Найденные игры Switch, ROM Tico и приложения Homebrew .nro.",
                     draw::icon::kApps);
-        addAction(SetId::SdBench, "Storage & Cache", "microSD Speed Benchmark",
-                  ss.sdBenchResult.empty() ? "Run 8 MiB Test" : ss.sdBenchResult,
-                  "Run a safe non-blocking 8 MiB read/write throughput test on your microSD card.",
+        addAction(SetId::SdBench, "Хранилище и кэш", "Скорость microSD",
+                  ss.sdBenchResult.empty() ? "Тест 8 МиБ" : ss.sdBenchResult,
+                  "Фоновая проверка скорости чтения и записи 8 МиБ на microSD.",
                   draw::icon::kSpeed);
-        addAction(SetId::ClearArt, "Storage & Cache", "Clear Chrysalis SGDB Art Cache", cacheSzStr,
-                  "Safely clear generated art cache files (preserves custom_art/, kept/ & manual game overrides).",
+        addAction(SetId::ClearArt, "Хранилище и кэш", "Очистить кэш SGDB", cacheSzStr,
+                  "Удалить кэш изображений. Папки custom_art/, kept/ и ручной выбор игр сохранятся.",
                   draw::icon::kDelete, false, true);
-        addAction(SetId::RescanStorage, "Storage & Cache", "Rescan Storage & Libraries",
-                  "Refresh Space, Games & Album",
-                  "Recalculate microSD / NAND breakdown and rescan installed titles and Album captures.",
+        addAction(SetId::RescanStorage, "Хранилище и кэш", "Обновить хранилище и библиотеку",
+                  "Место, игры и альбом",
+                  "Пересчитать занятое место на microSD и NAND, обновить список игр и содержимое альбома.",
                   draw::icon::kRefresh);
 
     } else if (tab == 6) {
         // ── Tab 6: System & Power ────────────────────────────────────────────
         std::string usbVal = ss.usb30Enabled
-            ? (ss.usb30ActiveHos ? "Enabled (Active in HOS)" : "Enabled (Reboot to Apply)")
-            : (backup.usb30RebootNeeded() ? "Off (Reboot to Apply)" : "Off");
+            ? (ss.usb30ActiveHos ? "Вкл. (работает в HOS)" : "Вкл. после перезагрузки")
+            : (backup.usb30RebootNeeded() ? "Выкл. после перезагрузки" : "Выкл.");
 
-        addAction(SetId::ToolCompanion, "Power-User Tools", "QR Phone-to-Switch Companion", "Scan QR on Phone",
-                  "Start temporary LAN companion to paste API keys, upload Wallpapers/Heroes & download Snapshots captures.",
+        addAction(SetId::ToolCompanion, "Дополнительные инструменты", "Связь с телефоном по QR-коду", "QR-код для телефона",
+                  "Временный сервер в локальной сети для ввода ключей API, загрузки обоев и скачивания снимков.",
                   draw::icon::kCast, true);
-        addAction(SetId::ToolSysmodules, "Power-User Tools", "Atmosphère Sysmodules Manager", "Manage boot2.flag",
-                  "Inspect live running sysmodules and safely toggle boot flags (critical system IDs protected).",
+        addAction(SetId::ToolSysmodules, "Дополнительные инструменты", "Системные модули Atmosphère", "Настроить boot2.flag",
+                  "Проверить работающие модули и изменить автозапуск. Важные системные модули защищены.",
                   draw::icon::kTune);
-        addAction(SetId::ToolHbUpdater, "Power-User Tools", "HB App Store .nro Updater", "Check Homebrew Updates",
-                  "Scan /switch/**/*.nro against HB App Store and update apps atomically with CRC & NRO0 verification.",
+        addAction(SetId::ToolHbUpdater, "Дополнительные инструменты", "Обновления .nro из HB App Store", "Проверить Homebrew",
+                  "Сверить /switch/**/*.nro с HB App Store и обновить приложения с проверкой CRC и NRO0.",
                   draw::icon::kDownload);
-        addAction(SetId::ToolBackups, "Power-User Tools", "Config Backup & Restore", "Snapshots & Recovery",
-                  "Create timestamped snapshots of config.json & SGDB overrides, or restore anytime with auto pre_restore safety.",
+        addAction(SetId::ToolBackups, "Дополнительные инструменты", "Резервные копии настроек", "Копии и восстановление",
+                  "Сохранить config.json и настройки SGDB с датой или восстановить их с автокопией pre_restore.",
                   draw::icon::kSave);
-        addAction(SetId::ToolPlaytimeChart, "Power-User Tools", "Playtime Insights & Bar Chart", "Top 20 Most Played",
-                  "Explore visual playtime bar rankings (All-Time & Last 7 Days) and jump directly to any game.",
+        addAction(SetId::ToolPlaytimeChart, "Дополнительные инструменты", "Статистика времени в играх", "20 самых популярных",
+                  "График за всё время или за 7 дней с переходом к любой игре.",
                   draw::icon::kBarChart);
-        addToggle(SetId::Usb30Force, "Power-User Tools", "Force USB 3.0 (Atmosphère)", ss.usb30Enabled,
-                  "Safely edits [usb] usb30_force_enabled in system_settings.ini (preserves comments & backs up original; reboot to apply).",
+        addToggle(SetId::Usb30Force, "Дополнительные инструменты", "USB 3.0 (Atmosphère)", ss.usb30Enabled,
+                  "Изменить [usb] usb30_force_enabled в system_settings.ini с сохранением комментариев и копии. Нужна перезагрузка.",
                   draw::icon::kUsb);
         rows.back().value = usbVal;
-        addToggle(SetId::SocTempPill, "Power-User Tools", "SoC Temp & GPU MHz Pill", cfg.showSocTempPill,
-                  "Show live SoC temperature and GPU frequency in the top-right status pill on HOME.",
+        addToggle(SetId::SocTempPill, "Дополнительные инструменты", "Температура SoC и частота GPU", cfg.showSocTempPill,
+                  "Показывать температуру SoC и частоту GPU в правом верхнем углу HOME.",
                   draw::icon::kSpeed);
 
-        addAction(SetId::SysCheckUpdate, "Updates & Clock", "Chrysalis Update (GitHub)", formatUpdaterValue(upSnap),
-                  "Check GitHub Releases for Chrysalis updates (X force-reinstalls latest version).",
+        addAction(SetId::SysCheckUpdate, "Обновления и часы", "Обновление Chrysalis (GitHub)", formatUpdaterValue(upSnap),
+                  "Проверить обновления на GitHub Releases. X — переустановить последнюю версию.",
                   updaterIcon(upSnap), upHighlight);
-        addCycle(SetId::ClockFormat, "Updates & Clock", "Clock Format",
-                 cfg.use24HourClock ? "24-Hour" : "12-Hour",
-                 "Choose 12-hour AM/PM or 24-hour clock format on HOME and Lock Screen.",
+        addCycle(SetId::ClockFormat, "Обновления и часы", "Формат времени",
+                 cfg.use24HourClock ? "24 часа" : "12 часов",
+                 "12 часов с AM/PM или 24 часа на HOME и экране блокировки.",
                  draw::icon::kClock);
-        addAction(SetId::SyncClockHttps, "Updates & Clock", "Sync Clock via Internet", "Public HTTPS Time Sync",
-                  "Sync console clock cleanly via HTTPS Date header without Nintendo servers.",
+        addAction(SetId::SyncClockHttps, "Обновления и часы", "Сверить часы через интернет", "Сверка по HTTPS",
+                  "Установить время по заголовку Date из ответа HTTPS без серверов Nintendo.",
                   draw::icon::kRefresh);
-        addAction(SetId::SetManualClock, "Updates & Clock", "Set Date & Time Manually", "YYYY-MM-DD HH:MM",
-                  "Enter an exact system date and time using Chrysalis's native keyboard.",
+        addAction(SetId::SetManualClock, "Обновления и часы", "Задать дату и время вручную", "ГГГГ-ММ-ДД ЧЧ:ММ",
+                  "Введите системную дату и время с клавиатуры Chrysalis.",
                   draw::icon::kEdit);
 
         if (DaemonBridge::isQLaunchBuild()) {
-            addAction(SetId::NativeAlbum, "System Applets & Power", "Horizon Native Album", "System Album Applet",
-                      "Open Nintendo Switch's built-in Album applet.",
+            addAction(SetId::NativeAlbum, "Системные апплеты и питание", "Альбом Horizon", "Системный альбом",
+                      "Открыть встроенный альбом Nintendo Switch.",
                       draw::icon::kSnapshots);
-            addAction(SetId::MiiEditor, "System Applets & Power", "Mii Editor", "System Mii Maker",
-                      "Open Nintendo Switch's built-in Mii Maker applet.",
+            addAction(SetId::MiiEditor, "Системные апплеты и питание", "Редактор Mii", "Системный Mii Maker",
+                      "Открыть встроенный Mii Maker на Nintendo Switch.",
                       draw::icon::kPerson);
         }
-        addAction(SetId::SysSleepNow, "System Applets & Power", "Sleep Mode", "Put Switch to Sleep",
-                  "Commit SD writes and put your console into sleep standby.",
+        addAction(SetId::SysSleepNow, "Системные апплеты и питание", "Спящий режим", "Перевести Switch в сон",
+                  "Завершить запись на SD и перевести консоль в спящий режим.",
                   draw::icon::kBedtime);
-        addAction(SetId::RebootHekate, "System Applets & Power", "Reboot to Hekate", "Payload / Mariko RTC",
-                  "Safely flush microSD writes and boot straight into Hekate's menu.",
+        addAction(SetId::RebootHekate, "Системные апплеты и питание", "Запустить Hekate", "Payload / Mariko RTC",
+                  "Завершить запись на microSD и перейти прямо в меню Hekate.",
                   draw::icon::kRestart, true);
-        addAction(SetId::RestartConsole, "System Applets & Power", "Restart Console", "Reboot Horizon OS",
-                  "Safely commit SD writes and perform an AutoRCM-safe restart.",
+        addAction(SetId::RestartConsole, "Системные апплеты и питание", "Перезагрузить консоль", "Перезапуск Horizon OS",
+                  "Завершить запись на SD и перезагрузить консоль с поддержкой AutoRCM.",
                   draw::icon::kRefresh, false, true);
-        addAction(SetId::PowerOffConsole, "System Applets & Power", "Power Off Console", "Full Shutdown",
-                  "Safely commit SD writes and power off your Switch completely.",
+        addAction(SetId::PowerOffConsole, "Системные апплеты и питание", "Выключить консоль", "Полное выключение",
+                  "Завершить запись на SD и полностью выключить Switch.",
                   draw::icon::kPower, false, true);
         if (DaemonBridge::isQLaunchBuild() || ss.hasExefsNsp) {
-            addAction(SetId::DisableChrysalis, "System Applets & Power", "Disable Custom HOME (Stock)",
-                      "Revert 0100000000001000",
-                      "Rename Chrysalis's exefs.nsp to .disabled and reboot into stock Horizon HOME.",
+            addAction(SetId::DisableChrysalis, "Системные апплеты и питание", "Вернуть стандартное меню HOME",
+                      "Вернуть 0100000000001000",
+                      "Переименовать exefs.nsp Chrysalis в .disabled и перезапустить консоль со штатным меню HOME.",
                       draw::icon::kWarning, false, true);
         }
         if (!DaemonBridge::isQLaunchBuild()) {
-            addAction(SetId::ExitToHbMenu, "System Applets & Power", "Exit Chrysalis", "Return to Homebrew Menu",
-                      "Close Chrysalis cleanly and return to hbmenu.",
+            addAction(SetId::ExitToHbMenu, "Системные апплеты и питание", "Выйти из Chrysalis", "В меню Homebrew",
+                      "Закрыть Chrysalis и вернуться в hbmenu.",
                       draw::icon::kBack);
         }
     }
@@ -1606,7 +1601,7 @@ const CachedSettingsView& getCachedActiveSettingsView(
     if (!searching) {
         s_cache.rows = buildTabSettingsRows(activeTab, cfg, theme, sys, mtp, sgdb, lib, ss, upSnap, backup);
     } else {
-        const std::string qLower = toLowerAsciiSet(searchQuery);
+        const std::string qLower = foldSearchText(searchQuery);
         s_cache.rows.clear();
         for (int t = 0; t < kTabCount; ++t) {
             auto tabRows = buildTabSettingsRows(t, cfg, theme, sys, mtp, sgdb, lib, ss, upSnap, backup);
@@ -1658,18 +1653,18 @@ const CachedSettingsView& getCachedActiveSettingsView(
 void ChrysalisApp::triggerChrysalisUpdateAction(bool forceReinstall) {
     const auto up = m_updater.snapshot();
     if (up.state == UpdateState::Checking) {
-        showToast("Already checking GitHub for updates...", 2.0f);
+        showToast("Проверка GitHub уже идёт...", 2.0f);
         m_audio.play(SoundId::Back);
         return;
     }
     if (up.state == UpdateState::Installing) {
-        showToast("Installing update — please do not power off!", 2.5f);
+        showToast("Идёт установка. Не выключайте консоль!", 2.5f);
         m_audio.play(SoundId::Back);
         return;
     }
     if (up.state == UpdateState::Downloading) {
         m_updater.cancelDownload();
-        showToast("Cancelling update download...", 2.0f);
+        showToast("Отмена загрузки обновления...", 2.0f);
         m_audio.play(SoundId::Back);
         return;
     }
@@ -1677,11 +1672,11 @@ void ChrysalisApp::triggerChrysalisUpdateAction(bool forceReinstall) {
         // H-18: In standalone NRO mode, schedule reboot via display::requestPendingRebootAfterExit() + clean exit!
         const bool qlaunch = DaemonBridge::isQLaunchBuild();
         openConfirmModal(
-            "Restart to Apply v" + up.latestVersion + "?",
+            "Перезапустить для запуска v" + up.latestVersion + "?",
             qlaunch
-                ? ("Chrysalis v" + up.latestVersion + " is installed on your microSD card.\n\nReboot now to launch the updated HOME menu?")
-                : ("Chrysalis v" + up.latestVersion + " is installed on your microSD card.\n\nChrysalis will shut down cleanly and reboot to finish applying the update."),
-            "Restart Now", false,
+                ? ("Chrysalis v" + up.latestVersion + " установлена на microSD.\n\nПерезагрузить консоль для запуска обновлённого меню HOME?")
+                : ("Chrysalis v" + up.latestVersion + " установлена на microSD.\n\nChrysalis завершит работу и перезагрузит консоль для завершения обновления."),
+            "Перезагрузить", false,
             [this]() {
                 if (!prepareSafePowerAction()) return;
                 if (DaemonBridge::isQLaunchBuild()) {
@@ -1696,28 +1691,28 @@ void ChrysalisApp::triggerChrysalisUpdateAction(bool forceReinstall) {
     if (up.state == UpdateState::UpdateAvailable ||
         (forceReinstall && up.hasCheckedOnce && (!up.assetApiUrl.empty() || !up.assetBrowserUrl.empty()))) {
         if (hasActiveCriticalSdWrite()) {
-            showToast("Wait for active transfer/update to finish first!", 2.5f);
+            showToast("Дождитесь окончания передачи или обновления", 2.5f);
             m_audio.play(SoundId::Back);
             return;
         }
         std::string sizeStr;
         if (up.assetSize > 0) {
             char b[32]{};
-            std::snprintf(b, sizeof(b), "%.1f MB", static_cast<double>(up.assetSize) / 1048576.0);
+            std::snprintf(b, sizeof(b), "%.1f МБ", static_cast<double>(up.assetSize) / 1048576.0);
             sizeStr = b;
         }
         std::string title = forceReinstall
-            ? ("Reinstall Chrysalis v" + up.latestVersion + "?")
-            : ("Update to Chrysalis v" + up.latestVersion + "?");
-        std::string body = "Current: v" + up.currentVersion + "  ->  Latest: v" + up.latestVersion;
+            ? ("Переустановить Chrysalis v" + up.latestVersion + "?")
+            : ("Обновить до Chrysalis v" + up.latestVersion + "?");
+        std::string body = "Сейчас: v" + up.currentVersion + "  ->  Новая: v" + up.latestVersion;
         if (!sizeStr.empty()) body += "  (" + sizeStr + ")";
-        body += "\n\nYour settings, accounts, music, themes & caches are preserved.";
+        body += "\n\nНастройки, аккаунты, музыка, темы и кэш сохранятся.";
         if (!up.releaseNotes.empty()) {
             body += "\n\n" + up.releaseNotes;
         }
         openConfirmModal(
             title, body,
-            forceReinstall ? "Download & Reinstall" : "Download & Install",
+            forceReinstall ? "Переустановить" : "Скачать и установить",
             false,
             [this]() {
                 if (m_mtp.snapshot().active) {
@@ -1726,13 +1721,13 @@ void ChrysalisApp::triggerChrysalisUpdateAction(bool forceReinstall) {
                 }
                 m_updateRebootPrompted = false;
                 m_updater.startInstall();
-                showToast("Downloading Chrysalis update from GitHub...", 2.6f);
+                showToast("Загрузка обновления Chrysalis с GitHub...", 2.6f);
             });
         return;
     }
     m_updateAvailNotified = false;
     m_updater.checkNow(true);
-    showToast("Checking GitHub for Chrysalis updates...", 2.2f);
+    showToast("Поиск обновлений Chrysalis на GitHub...", 2.2f);
     m_audio.play(SoundId::Select);
 }
 
@@ -1780,7 +1775,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
     }
 
     auto openSettingsSearch = [&]() {
-        openKeyboard("Search Settings (empty to clear)", [this](const std::string& q) {
+        openKeyboard("Поиск настроек (пусто — сброс)", [this](const std::string& q) {
             m_settingsSearchQuery = q;
             m_settingsCursor = 0;
             m_settingsScroll = 0;
@@ -1888,7 +1883,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::X)) {
         if (act == SetId::HomeBgmToggle || act == SetId::HomeBgmVol) {
             std::string track = m_audio.nextTrack();
-            if (!track.empty()) showToast("Now Playing: " + track, 2.0f);
+            if (!track.empty()) showToast("Сейчас играет: " + track, 2.0f);
             return;
         }
         if (act == SetId::CheckUpdate || act == SetId::SysCheckUpdate) {
@@ -1903,7 +1898,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 invalidateSettingsRowsCache();
                 m_audio.play(SoundId::ToggleOff);
                 triggerHapticTick();
-                showToast("Lock Screen Wallpaper cleared", 2.0f);
+                showToast("Обои экрана блокировки сброшены", 2.0f);
             }
             return;
         }
@@ -1951,7 +1946,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
-            showToast(std::string("Accent: ") + Config::accentPresetName(m_cfg.accentPreset), 1.8f);
+            showToast(std::string("Цвет: ") + Config::accentPresetName(m_cfg.accentPreset), 1.8f);
             return;
         }
         case SetId::AdaptiveAccentGlow:
@@ -1983,9 +1978,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     m_cfg.customLockWallpaper.clear();
                     clearLockWallpaper();
                     m_cfg.save();
-                    showToast("Lock Screen Wallpaper cleared", 2.0f);
+                    showToast("Обои экрана блокировки сброшены", 2.0f);
                 } else {
-                    showToast("No images in wallpapers/ — upload from phone via QR Companion!", 2.8f);
+                    showToast("В wallpapers/ нет изображений. Загрузите с телефона по QR-коду", 2.8f);
                 }
                 m_audio.play(SoundId::Back);
                 return;
@@ -2001,13 +1996,13 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (next == 0) {
                 m_cfg.customLockWallpaper.clear();
                 clearLockWallpaper();
-                showToast("Lock Screen Wallpaper: Blurred Hero (Default)", 2.0f);
+                showToast("Экран блокировки: размытый фон (по умолчанию)", 2.0f);
             } else {
                 m_cfg.customLockWallpaper = s_lockWallCandidates[next - 1];
                 // V1-M14: Defer GPU upload until lock screen is actually open!
                 if (m_lockScreenOpen) loadLockWallpaper();
                 else clearLockWallpaper();
-                showToast("Lock Screen Wallpaper: " + lockWallpaperDisplayName(m_cfg.customLockWallpaper), 2.2f);
+                showToast("Обои экрана блокировки: " + lockWallpaperDisplayName(m_cfg.customLockWallpaper), 2.2f);
             }
             m_cfg.save();
             m_audio.play(SoundId::Select);
@@ -2048,7 +2043,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             rebuildVisibleList(true);
             m_audio.play(SoundId::Tab);
             triggerHapticTick();
-            showToast(std::string("Folder Position: ") + Config::folderPlacementName(m_cfg.folderPlacement), 1.8f);
+            showToast(std::string("Папки: ") + Config::folderPlacementName(m_cfg.folderPlacement), 1.8f);
             return;
         }
         case SetId::CategoryPills:
@@ -2080,7 +2075,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
-            showToast(std::string("Platform Logos: ") + Config::platformBadgeStyleName(m_cfg.platformBadgeStyle), 1.8f);
+            showToast(std::string("Логотипы платформ: ") + Config::platformBadgeStyleName(m_cfg.platformBadgeStyle), 1.8f);
             return;
         }
         case SetId::DockIconStyle:
@@ -2089,7 +2084,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
-            showToast(std::string("Bottom Dock Icons: ") + Config::dockIconStyleName(m_cfg.dockIconStyle), 1.8f);
+            showToast(std::string("Значки нижней панели: ") + Config::dockIconStyleName(m_cfg.dockIconStyle), 1.8f);
             return;
         case SetId::CustomizeDock:
             if (!pressA) return;
@@ -2127,8 +2122,8 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.showPortsRetroOnHome = !m_cfg.showPortsRetroOnHome;
             rebuildVisibleList(true);
             showToast(m_cfg.showPortsRetroOnHome
-                          ? "Ports & Retro games now appear on HOME"
-                          : "Ports & Retro games kept inside Folders only", 2.2f);
+                          ? "Порты и ретроигры видны на HOME"
+                          : "Порты и ретроигры видны только в папках", 2.2f);
             m_audio.play(m_cfg.showPortsRetroOnHome ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
@@ -2150,7 +2145,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::ViewHidden:
             if (!pressA) return;
             if (m_cfg.hiddenKeys.empty()) {
-                showToast("No hidden titles", 1.8f);
+                showToast("Нет скрытых игр", 1.8f);
                 m_audio.play(SoundId::Back);
                 return;
             }
@@ -2165,9 +2160,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::ResetCustomOrder:
             if (!pressA) return;
             openConfirmModal(
-                "Reset Custom Icon Order?",
-                "Clear your saved manual icon positions on Home and inside folders?\n\nYou can reorder icons anytime by holding A (or long-pressing) on any tile.",
-                "Reset Order", true,
+                "Сбросить порядок значков?",
+                "Удалить сохранённые позиции значков на HOME и в папках?\n\nЧтобы изменить порядок, удерживайте A или коснитесь плитки и не отпускайте.",
+                "Сбросить порядок", true,
                 [this]() {
                     m_cfg.customOrder.clear();
                     m_cfg.customFolderOrders.clear();
@@ -2176,14 +2171,14 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     }
                     m_cfg.save();
                     rebuildVisibleList(true);
-                    showToast("Custom icon order reset", 2.0f);
+                    showToast("Порядок значков сброшен", 2.0f);
                     m_audio.play(SoundId::Select);
                 });
             return;
         case SetId::WebBrowserApp: {
             int bc = (static_cast<int>(m_cfg.preferredBrowser) + step + 6) % 6;
             m_cfg.preferredBrowser = static_cast<BrowserChoice>(bc);
-            showToast(std::string("Web Browser button: ") + browserChoiceLabel(m_cfg.preferredBrowser), 2.0f);
+            showToast(std::string("Кнопка браузера: ") + browserChoiceLabel(m_cfg.preferredBrowser), 2.0f);
             m_audio.play(SoundId::Select);
             m_cfg.save();
             return;
@@ -2206,18 +2201,18 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(m_cfg.heroHighQuality ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
-            showToast(m_cfg.heroHighQuality ? "Hero Quality: High (1280x720)" : "Hero Quality: Fast (640x360)", 2.0f);
+            showToast(m_cfg.heroHighQuality ? "Фон: высокое качество (1280x720)" : "Фон: быстрая загрузка (640x360)", 2.0f);
             return;
         case SetId::FetchAllSgdb: {
             if (!pressA) return;
             auto st = m_sgdb.bulkStatus();
             if (st.active) {
                 m_sgdb.cancelFetchAll();
-                showToast("Cancelled artwork bulk download", 2.0f);
+                showToast("Массовая загрузка изображений отменена", 2.0f);
             } else {
                 auto targets = m_lib.allArtTargets();
                 m_sgdb.startFetchAll(std::move(targets));
-                showToast("Downloading missing Heroes, Logos & Covers...", 2.5f);
+                showToast("Загрузка недостающих фонов, логотипов и обложек...", 2.5f);
             }
             m_audio.play(SoundId::Select);
             return;
@@ -2241,30 +2236,30 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_lastArtKey.clear();
                 m_audio.play(SoundId::Select);
                 triggerHapticTick();
-                showToast("Auto-imported SteamGridDB API key!", 2.4f);
+                showToast("Ключ API SteamGridDB импортирован", 2.4f);
             } else {
                 m_audio.play(SoundId::Back);
-                showToast("No SGDB key found in SwitchU / CardsNX / HeliumNX", 2.6f);
+                showToast("Ключ SGDB не найден в SwitchU / CardsNX / HeliumNX", 2.6f);
             }
             return;
         }
         case SetId::SetSgdbKey:
             if (pressA) {
-                openKeyboard("SteamGridDB API Key", [this](const std::string& v) {
+                openKeyboard("Ключ API SteamGridDB", [this](const std::string& v) {
                     m_cfg.sgdbApiKey = v;
                     m_cfg.save();
                     m_sgdb.setOptions(m_cfg.sgdbApiKey, m_cfg.autoFetchSgdb);
                     m_autoArtCacheTriggered = false;
                     m_lastArtKey.clear();
                     invalidateSettingsRowsCache();
-                    showToast(v.empty() ? "SteamGridDB API key cleared" : "SteamGridDB API key saved!", 2.2f);
+                    showToast(v.empty() ? "Ключ API SteamGridDB удалён" : "Ключ API SteamGridDB сохранён", 2.2f);
                 }, true);
                 m_kbdText = m_cfg.sgdbApiKey;
             }
             return;
         case SetId::SetRaUser:
             if (pressA) {
-                openKeyboard("RetroAchievements Username", [this](const std::string& v) {
+                openKeyboard("Имя пользователя RetroAchievements", [this](const std::string& v) {
                     m_cfg.raUsername = v;
                     m_cfg.save();
                     m_ra.shutdown();
@@ -2272,14 +2267,14 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     m_social.updateConfig(m_cfg);
                     m_cachedDetailsRaRev = ~0ULL;
                     m_cachedGlobalRaRev = ~0ULL;
-                    showToast(v.empty() ? "RetroAchievements username cleared" : "RetroAchievements username updated", 2.0f);
+                    showToast(v.empty() ? "Имя пользователя RetroAchievements удалено" : "Имя пользователя RetroAchievements изменено", 2.0f);
                 }, true);
                 m_kbdText = m_cfg.raUsername;
             }
             return;
         case SetId::SetRaKey:
             if (pressA) {
-                openKeyboard("RetroAchievements Web API Key", [this](const std::string& v) {
+                openKeyboard("Ключ Web API RetroAchievements", [this](const std::string& v) {
                     m_cfg.raApiKey = v;
                     m_cfg.save();
                     m_ra.shutdown();
@@ -2287,7 +2282,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     m_social.updateConfig(m_cfg);
                     m_cachedDetailsRaRev = ~0ULL;
                     m_cachedGlobalRaRev = ~0ULL;
-                    showToast(v.empty() ? "RA API key cleared" : "RetroAchievements API key saved!", 2.2f);
+                    showToast(v.empty() ? "Ключ API RA удалён" : "Ключ API RetroAchievements сохранён", 2.2f);
                 }, true);
                 m_kbdText = m_cfg.raApiKey;
             }
@@ -2295,7 +2290,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::SyncRa:
             if (pressA) {
                 m_ra.refreshUserSummary();
-                showToast("Refreshing RetroAchievements...", 2.0f);
+                showToast("Обновление RetroAchievements...", 2.0f);
                 m_audio.play(SoundId::Select);
             }
             return;
@@ -2304,8 +2299,8 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             m_social.updateConfig(m_cfg);
             showToast(m_cfg.discordRpcEnabled
-                          ? "Discord Rich Presence Enabled (shows Playing status in-game)"
-                          : "Discord Rich Presence Disabled", 2.4f);
+                          ? "Discord Rich Presence включён. Видна текущая игра"
+                          : "Discord Rich Presence выключен", 2.4f);
             m_audio.play(m_cfg.discordRpcEnabled ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             return;
@@ -2338,27 +2333,27 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_lib.startScan(m_cfg);
                 m_album.startScan();
                 refreshLockWallpaperCandidates();
-                showToast("Rescanning Switch, Tico, Themes & Album...", 2.2f);
+                showToast("Проверка Switch, Tico, тем и альбома...", 2.2f);
                 m_audio.play(SoundId::Select);
             }
             return;
         case SetId::MtpToggle: {
             if (!pressA) return;
             if (!m_mtp.isActive() && hasActiveCriticalSdWrite()) {
-                showToast("Wait for active transfer/update to finish first!", 2.5f);
+                showToast("Дождитесь окончания передачи или обновления", 2.5f);
                 m_audio.play(SoundId::Back);
                 return;
             }
             bool on = m_mtp.toggle();
             m_audio.play(on ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick();
-            if (on) showToast("USB MTP Active — plug Switch into PC!", 2.4f);
+            if (on) showToast("USB MTP включён. Подключите Switch к ПК", 2.4f);
             else {
                 const bool reloaded = syncExternalConfigAfterMtp(true);
                 auto snap = m_mtp.snapshot();
                 if (!snap.errorText.empty()) showToast(snap.errorText, 2.2f);
-                else if (reloaded) showToast("USB MTP Stopped — Config reloaded from SD!", 2.4f);
-                else showToast("USB MTP Stopped", 2.2f);
+                else if (reloaded) showToast("USB MTP остановлен. Настройки загружены с SD", 2.4f);
+                else showToast("USB MTP остановлен", 2.2f);
             }
             return;
         }
@@ -2381,7 +2376,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (pressA) {
                 if (!m_utilBusy.exchange(true)) {
                     if (m_utilThread.joinable()) m_utilThread.join();
-                    showToast("Pulsing HD Rumble on all paired controllers...", 1.8f);
+                    showToast("Вибросигнал на всех сопряжённых контроллерах...", 1.8f);
                     m_audio.play(SoundId::Select);
                     m_utilThread = std::thread([this]() {
                         try {
@@ -2391,14 +2386,14 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                         m_utilBusy.store(false);
                     });
                 } else {
-                    showToast("Another utility check is already running...", 1.8f);
+                    showToast("Уже идёт другая проверка...", 1.8f);
                 }
             }
             return;
         case SetId::PairWirelessCtrl: {
             if (!pressA) return;
             if (!DaemonBridge::isQLaunchBuild()) {
-                showToast("Direct SYNC pairing requires QLaunch mode — use Change Grip / Order", 2.8f);
+                showToast("Для SYNC нужен QLaunch. Используйте смену порядка контроллеров", 2.8f);
                 m_audio.play(SoundId::Back);
                 return;
             }
@@ -2408,7 +2403,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 if (R_SUCCEEDED(setsysGetBluetoothEnableFlag(&btOn)))
                     m_sysSet.btEnabled = btOn;
                 if (!btOn) {
-                    showToast("Bluetooth is off — enable Bluetooth in Internet & BT first", 2.8f);
+                    showToast("Включите Bluetooth в разделе «Сеть и Bluetooth»", 2.8f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
@@ -2417,12 +2412,12 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_sysSet.btGamepadPairing = wantOn;
                 if (wantOn) m_sysSet.btAudioDiscovering = false;
                 showToast(wantOn
-                              ? "Hold SYNC on your controller (30s)... Tap again to stop"
-                              : "Wireless controller pairing stopped", 3.2f);
+                              ? "Удерживайте SYNC (30 с). Нажмите повторно для отмены"
+                              : "Сопряжение контроллера остановлено", 3.2f);
                 m_audio.play(wantOn ? SoundId::ToggleOn : SoundId::ToggleOff);
                 triggerHapticTick(0.06f, 12);
             } else {
-                showToast("Failed to toggle Bluetooth gamepad pairing", 2.4f);
+                showToast("Не удалось изменить режим сопряжения Bluetooth", 2.4f);
                 m_audio.play(SoundId::Back);
             }
             return;
@@ -2440,12 +2435,12 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 }
                 m_audio.play(SoundId::Select);
                 if (m_daemon.launchControllers()) app().requestExit();
-                else showToast("Failed to launch Controllers applet", 2.4f);
+                else showToast("Не удалось открыть апплет контроллеров", 2.4f);
                 return;
             }
             AppletType at = appletGetAppletType();
             if (at != AppletType_Application && at != AppletType_SystemApplication) {
-                showToast("Launch via Title Takeover or QLaunch for Grip Applet", 3.0f);
+                showToast("Для смены порядка нужен Title Takeover или QLaunch", 3.0f);
                 m_audio.play(SoundId::Back);
                 return;
             }
@@ -2456,7 +2451,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             HidLaControllerSupportResultInfo res{};
             Result rc = hidLaShowControllerSupport(&res, &arg);
             refreshSystemSettingsCache();
-            showToast(R_SUCCEEDED(rc) ? "Controller Grip / Order Updated" : "Controller Support closed", 2.0f);
+            showToast(R_SUCCEEDED(rc) ? "Порядок и способ удержания изменены" : "Апплет контроллеров закрыт", 2.0f);
             m_audio.play(SoundId::Select);
             return;
         }
@@ -2465,19 +2460,19 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (DaemonBridge::isQLaunchBuild()) {
                 m_audio.play(SoundId::Select);
                 if (m_daemon.launchControllerRemapping()) app().requestExit();
-                else showToast("Failed to launch Key Remapping applet", 2.4f);
+                else showToast("Не удалось открыть назначение кнопок", 2.4f);
                 return;
             }
             AppletType at = appletGetAppletType();
             if (at != AppletType_Application && at != AppletType_SystemApplication) {
-                showToast("Launch via Title Takeover or QLaunch for Key Remapping", 3.0f);
+                showToast("Для назначения кнопок нужен Title Takeover или QLaunch", 3.0f);
                 m_audio.play(SoundId::Back);
                 return;
             }
             HidLaControllerKeyRemappingArg arg{};
             hidLaCreateControllerKeyRemappingArg(&arg);
             Result rc = hidLaShowControllerKeyRemappingForSystem(&arg, HidLaControllerSupportCaller_System);
-            showToast(R_SUCCEEDED(rc) ? "Button Remapping Updated" : "Key Remapping requires QLaunch privilege", 2.4f);
+            showToast(R_SUCCEEDED(rc) ? "Назначение кнопок изменено" : "Нужны права QLaunch для назначения кнопок", 2.4f);
             m_audio.play(SoundId::Select);
             return;
         }
@@ -2487,7 +2482,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(m_cfg.tactileHaptics ? SoundId::ToggleOn : SoundId::ToggleOff);
             if (m_cfg.tactileHaptics) {
                 triggerHapticTick(0.10f, 18);
-                showToast("Tactile HD Rumble Haptics Enabled", 1.8f);
+                showToast("Отклик HD Rumble включён", 1.8f);
             }
             return;
         case SetId::Vibration: {
@@ -2502,7 +2497,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 }
                 m_audio.play(nv > 0.f ? SoundId::ToggleOn : SoundId::ToggleOff);
             } else {
-                showToast("Unable to update vibration setting", 2.0f);
+                showToast("Не удалось изменить вибрацию", 2.0f);
             }
             return;
         }
@@ -2519,7 +2514,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
                 triggerHapticTick(0.06f, 12);
             } else {
-                showToast("Failed to update Pro Controller Wired setting", 2.0f);
+                showToast("Не удалось изменить режим USB для Pro Controller", 2.0f);
             }
             return;
         }
@@ -2548,9 +2543,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (DaemonBridge::isQLaunchBuild()) {
                 m_audio.play(SoundId::Select);
                 if (m_daemon.launchNetConnect()) app().requestExit();
-                else showToast("Failed to launch NetConnect applet", 2.4f);
+                else showToast("Не удалось открыть NetConnect", 2.4f);
             } else {
-                showToast("Wi-Fi NetConnect Applet opens automatically when running as QLaunch HOME", 2.8f);
+                showToast("NetConnect открывается автоматически в режиме QLaunch HOME", 2.8f);
                 m_audio.play(SoundId::Back);
             }
             return;
@@ -2558,7 +2553,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             bool nv = !m_sysSet.wifiEnabled;
             if (R_SUCCEEDED(setsysSetWirelessLanEnableFlag(nv))) {
                 m_sysSet.wifiEnabled = nv;
-                showToast(nv ? "Wi-Fi Enabled" : "Wi-Fi Disabled", 1.8f);
+                showToast(nv ? "Wi-Fi включён" : "Wi-Fi выключен", 1.8f);
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
                 triggerHapticTick(0.06f, 12);
             }
@@ -2578,7 +2573,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             }
             if (R_SUCCEEDED(setsysSetBluetoothEnableFlag(nv))) {
                 m_sysSet.btEnabled = nv;
-                showToast(nv ? "Bluetooth Enabled" : "Bluetooth Disabled", 1.8f);
+                showToast(nv ? "Bluetooth включён" : "Bluetooth выключен", 1.8f);
                 m_audio.play(nv ? SoundId::ToggleOn : SoundId::ToggleOff);
                 triggerHapticTick(0.06f, 12);
             }
@@ -2592,15 +2587,15 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                     m_sysSet.btAudioDiscovering = wantOn;
                     if (wantOn) m_sysSet.btGamepadPairing = false;
                     showToast(m_sysSet.btAudioDiscovering
-                                  ? "Bluetooth Audio discovery active — put headphones in pairing mode"
-                                  : "Bluetooth Audio discovery stopped", 2.6f);
+                                  ? "Идёт поиск. Переведите наушники в режим сопряжения"
+                                  : "Поиск аудиоустройств Bluetooth остановлен", 2.6f);
                     m_audio.play(m_sysSet.btAudioDiscovering ? SoundId::ToggleOn : SoundId::ToggleOff);
                 } else {
-                    showToast("Failed to toggle Bluetooth Audio discovery", 2.4f);
+                    showToast("Не удалось переключить поиск аудиоустройств Bluetooth", 2.4f);
                     m_audio.play(SoundId::Back);
                 }
             } else {
-                showToast("Bluetooth Audio pairing requires QLaunch daemon mode", 2.6f);
+                showToast("Для сопряжения аудиоустройств нужна служба QLaunch", 2.6f);
                 m_audio.play(SoundId::Back);
             }
             return;
@@ -2623,11 +2618,11 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (R_SUCCEEDED(rcBt))   m_sysSet.btEnabled = enableRadios;
             if (R_SUCCEEDED(rcWifi) || R_SUCCEEDED(rcBt)) {
                 const bool nowAir = (!m_sysSet.wifiEnabled && !m_sysSet.btEnabled);
-                showToast(nowAir ? "Airplane Mode On" : "Airplane Mode Off", 1.8f);
+                showToast(nowAir ? "Авиарежим включён" : "Авиарежим выключен", 1.8f);
                 m_audio.play(nowAir ? SoundId::ToggleOn : SoundId::ToggleOff);
                 triggerHapticTick(0.06f, 12);
             } else {
-                showToast("Unable to update radio state", 2.0f);
+                showToast("Не удалось изменить состояние радиомодуля", 2.0f);
                 m_audio.play(SoundId::Back);
             }
             return;
@@ -2638,7 +2633,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::RefreshNet:
             if (pressA) {
                 refreshSystemSettingsCache();
-                showToast("Network status refreshed", 1.6f);
+                showToast("Данные сети обновлены", 1.6f);
                 m_audio.play(SoundId::Select);
             }
             return;
@@ -2694,7 +2689,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             if (R_SUCCEEDED(setsysSetColorSetId(dark ? ColorSetId_Dark : ColorSetId_Light))) {
                 m_sysSet.systemDarkTheme = dark;
                 m_audio.play(SoundId::Select);
-                showToast(dark ? "Horizon System Theme: Basic Black" : "Horizon System Theme: Basic White", 2.0f);
+                showToast(dark ? "Тема Horizon: чёрная" : "Тема Horizon: белая", 2.0f);
             }
             return;
         }
@@ -2751,7 +2746,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             m_audio.previewSfxPack(m_cfg.sfxPack);
             triggerHapticTick(0.06f, 12);
-            showToast(std::string("SFX Pack: ") + Config::sfxPackName(m_cfg.sfxPack), 1.8f);
+            showToast(std::string("Звуки: ") + Config::sfxPackName(m_cfg.sfxPack), 1.8f);
             return;
         }
         case SetId::AmbientBgmMode: {
@@ -2760,7 +2755,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_cfg.save();
             m_audio.play(SoundId::Select);
             triggerHapticTick(0.06f, 12);
-            showToast(std::string("Cozy Ambient BGM: ") + ambientBgmLabel(m_cfg.ambientBgmMode), 2.0f);
+            showToast(std::string("Встроенная музыка: ") + ambientBgmLabel(m_cfg.ambientBgmMode), 2.0f);
             return;
         }
         case SetId::UiSfxToggle:
@@ -2917,11 +2912,11 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::ClearArt:
             if (pressA) {
                 openConfirmModal(
-                    "Clear Chrysalis Art Cache?",
-                    "This removes Chrysalis's cached Hero, Logo & Cover files (" +
+                    "Очистить кэш изображений?",
+                    "Будут удалены фоны, логотипы и обложки из кэша Chrysalis (" +
                         LibraryManager::formatBytes(m_sysSet.sgdbCacheBytes) +
-                        ") from sdmc:/switch/ChrysalisNX/cache/sgdb.\n\nYour custom_art/, kept/ backups & SGDB game overrides will NOT be touched.",
-                    "Clear Cache", true,
+                        ") из sdmc:/switch/ChrysalisNX/cache/sgdb.\n\nПапка custom_art/, копии kept/ и ручной выбор игр SGDB сохранятся.",
+                    "Очистить кэш", true,
                     [this]() {
                         m_sgdb.clearAllLocalCache();
                         m_lastArtKey.clear();
@@ -2940,7 +2935,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                         if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
                             m_sgdb.setFocused(ArtRequest::fromEntry(*sel));
                         }
-                        showToast("Chrysalis art cache cleared & refreshed", 2.2f);
+                        showToast("Кэш изображений очищен и обновлён", 2.2f);
                     });
             }
             return;
@@ -2949,7 +2944,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_lib.startScan(m_cfg);
                 m_album.startScan();
                 refreshSystemSettingsCache();
-                showToast("Rescanning Storage, Games & Album...", 2.2f);
+                showToast("Проверка хранилища, игр и альбома...", 2.2f);
                 m_audio.play(SoundId::Select);
             }
             return;
@@ -2979,11 +2974,11 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 m_audio.play(m_sysSet.usb30Enabled ? SoundId::ToggleOn : SoundId::ToggleOff);
                 triggerHapticTick();
                 showToast(m_sysSet.usb30Enabled
-                              ? "USB 3.0 Force Enabled in system_settings.ini — Reboot to apply!"
-                              : "USB 3.0 Force Disabled in system_settings.ini — Reboot to apply!", 3.0f);
+                              ? "USB 3.0 включён в system_settings.ini. Перезагрузите консоль"
+                              : "USB 3.0 выключен в system_settings.ini. Перезагрузите консоль", 3.0f);
             } else {
                 m_audio.play(SoundId::Back);
-                showToast(err.empty() ? "Failed to update system_settings.ini" : err, 3.0f);
+                showToast(err.empty() ? "Не удалось обновить system_settings.ini" : err, 3.0f);
             }
             return;
         }
@@ -3007,7 +3002,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 char curBuf[32]{};
                 std::snprintf(curBuf, sizeof(curBuf), "%04d-%02d-%02d %02d:%02d",
                               st.localYear, st.localMonth, st.localDay, st.localHour, st.localMinute);
-                openKeyboard("Date & Time (YYYY-MM-DD HH:MM)", [this](const std::string& v) {
+                openKeyboard("Дата и время (ГГГГ-ММ-ДД ЧЧ:ММ)", [this](const std::string& v) {
                     int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0;
                     if (std::sscanf(v.c_str(), "%d-%d-%d %d:%d", &yr, &mo, &dy, &hr, &mn) == 5) {
                         static constexpr int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -3017,7 +3012,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                             : 0;
                         if (yr < 2000 || yr > 2060 || mo < 1 || mo > 12 ||
                             dy < 1 || dy > maxDy || hr < 0 || hr > 23 || mn < 0 || mn > 59) {
-                            showToast("Invalid date/time (year 2000-2060, valid calendar date)", 2.6f);
+                            showToast("Проверьте дату и время. Допустимые годы: 2000–2060", 2.6f);
                             return;
                         }
                         if (DaemonBridge::isQLaunchBuild()) {
@@ -3025,9 +3020,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                                                            static_cast<uint32_t>(dy), static_cast<uint32_t>(hr),
                                                            static_cast<uint32_t>(mn))) {
                                 m_sys.forcePollNow();
-                                showToast("System clock updated via daemon", 2.2f);
+                                showToast("Служба обновила системное время", 2.2f);
                             } else {
-                                showToast("Daemon rejected manual clock update", 2.4f);
+                                showToast("Служба отклонила изменение времени", 2.4f);
                             }
                         } else {
                             std::string msg;
@@ -3036,7 +3031,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                             showToast(msg, 2.4f);
                         }
                     } else {
-                        showToast("Format must be YYYY-MM-DD HH:MM", 2.4f);
+                        showToast("Введите дату в формате ГГГГ-ММ-ДД ЧЧ:ММ", 2.4f);
                     }
                 });
                 m_kbdText = curBuf;
@@ -3047,9 +3042,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 if (DaemonBridge::isQLaunchBuild()) {
                     m_audio.play(SoundId::Select);
                     if (m_daemon.launchNativeAlbum()) app().requestExit();
-                    else showToast("Failed to launch Native Album", 2.4f);
+                    else showToast("Не удалось открыть системный альбом", 2.4f);
                 } else {
-                    showToast("Native Album opens when running as QLaunch HOME", 2.6f);
+                    showToast("Системный альбом доступен в QLaunch HOME", 2.6f);
                     m_audio.play(SoundId::Back);
                 }
             }
@@ -3059,9 +3054,9 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                 if (DaemonBridge::isQLaunchBuild()) {
                     m_audio.play(SoundId::Select);
                     if (m_daemon.launchMiiEditor()) app().requestExit();
-                    else showToast("Failed to launch Mii Editor", 2.4f);
+                    else showToast("Не удалось открыть редактор Mii", 2.4f);
                 } else {
-                    showToast("Mii Editor opens when running as QLaunch HOME", 2.6f);
+                    showToast("Редактор Mii доступен в QLaunch HOME", 2.6f);
                     m_audio.play(SoundId::Back);
                 }
             }
@@ -3069,14 +3064,14 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::RebootHekate:
             if (pressA) {
                 if (hasActiveCriticalSdWrite()) {
-                    showToast("Wait for active transfer/update to finish first!", 2.5f);
+                    showToast("Дождитесь окончания передачи или обновления", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
                 openConfirmModal(
-                    "Reboot to Hekate?",
-                    "This safely commits your microSD card and boots directly into Hekate's menu (works on both Erista and Mariko/OLED modchips).",
-                    "Reboot to Hekate", false,
+                    "Перезагрузить в Hekate?",
+                    "После записи на microSD откроется меню Hekate. Поддерживаются Erista и чипы Mariko/OLED.",
+                    "Запустить Hekate", false,
                     [this]() {
                         if (!prepareSafePowerAction()) return;
                         if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootToHekate();
@@ -3087,14 +3082,14 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::RestartConsole:
             if (pressA) {
                 if (hasActiveCriticalSdWrite()) {
-                    showToast("Wait for active transfer/update to finish first!", 2.5f);
+                    showToast("Дождитесь окончания передачи или обновления", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
                 openConfirmModal(
-                    "Restart Nintendo Switch?",
-                    "This will safely stop USB MTP, flush microSD writes, and reboot your Nintendo Switch (AutoRCM-safe).",
-                    "Restart Now", true,
+                    "Перезагрузить Nintendo Switch?",
+                    "USB MTP остановится, запись на microSD завершится и консоль перезагрузится. Совместимо с AutoRCM.",
+                    "Перезагрузить", true,
                     [this]() {
                         if (!prepareSafePowerAction()) return;
                         if (DaemonBridge::isQLaunchBuild()) m_daemon.rebootConsole();
@@ -3105,14 +3100,14 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::PowerOffConsole:
             if (pressA) {
                 if (hasActiveCriticalSdWrite()) {
-                    showToast("Wait for active transfer/update to finish first!", 2.5f);
+                    showToast("Дождитесь окончания передачи или обновления", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
                 openConfirmModal(
-                    "Power Off Nintendo Switch?",
-                    "This will safely flush microSD writes and shut down your console completely.",
-                    "Power Off", true,
+                    "Выключить Nintendo Switch?",
+                    "После завершения записи на microSD консоль полностью выключится.",
+                    "Выключить", true,
                     [this]() {
                         if (!prepareSafePowerAction()) return;
                         if (DaemonBridge::isQLaunchBuild()) m_daemon.shutdownConsole();
@@ -3123,14 +3118,14 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
         case SetId::DisableChrysalis:
             if (pressA) {
                 if (hasActiveCriticalSdWrite()) {
-                    showToast("Wait for active transfer/update to finish first!", 2.5f);
+                    showToast("Дождитесь окончания передачи или обновления", 2.5f);
                     m_audio.play(SoundId::Back);
                     return;
                 }
                 openConfirmModal(
-                    "Return to Stock HOME Menu?",
-                    "This disables sdmc:/atmosphere/contents/0100000000001000/exefs.nsp and reboots into stock Horizon OS.\n\nYou can re-enable Chrysalis anytime using Chrysalis Manager.",
-                    "Disable & Reboot", true,
+                    "Вернуть штатное меню HOME?",
+                    "Файл sdmc:/atmosphere/contents/0100000000001000/exefs.nsp будет отключён. Консоль перезагрузится в штатную Horizon OS.\n\nВернуть Chrysalis можно в Chrysalis Manager.",
+                    "Вернуть и перезагрузить", true,
                     [this]() {
                         if (!prepareSafePowerAction()) return;
                         std::error_code ec;
@@ -3141,7 +3136,7 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                         fs::rename(active, disabled, ec);
                         if (ec) {
                             m_sysSet.hasExefsNsp = hasInstalledExefsNsp();
-                            showToast("Failed to disable exefs.nsp: " + ec.message(), 3.2f);
+                            showToast("Не удалось отключить exefs.nsp: " + ec.message(), 3.2f);
                             return;
                         }
                         m_sysSet.hasExefsNsp = false;
@@ -3186,8 +3181,8 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSettings,
                             {rail.x + 34.f, rail.y + 38.f}, pal.accentMint, 26.f);
-    ren.drawText("System Settings", {rail.x + 56.f, rail.y + 24.f}, &m_fonts.heading, pal.textPrimary);
-    std::string subHdr = m_sysSet.firmware + (m_sysSet.docked ? "  •  Docked" : "  •  Handheld");
+    ren.drawText("Настройки", {rail.x + 56.f, rail.y + 24.f}, &m_fonts.heading, pal.textPrimary);
+    std::string subHdr = m_sysSet.firmware + (m_sysSet.docked ? "  •  В док-станции" : "  •  Портативный режим");
     ren.drawText(draw::ellipsize(subHdr, m_fonts.small, rail.width - 42.f),
                  {rail.x + 22.f, rail.y + 55.f}, &m_fonts.small, pal.textMuted);
     ren.drawRect({rail.x + 18.f, rail.y + 84.f, rail.width - 36.f, 1.f}, pal.cardDivider);
@@ -3218,21 +3213,21 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
         float fx = rail.x + 14.f;
         const float fy = rail.bottom() - 26.f;
         fx += draw::drawButtonChip(ren, fx, fy, "L/R", pal, m_fonts) + 4.f;
-        ren.drawText("Tabs", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
-        fx += m_fonts.micro.measure("Tabs").x + 10.f;
+        ren.drawText("Вкладки", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
+        fx += m_fonts.micro.measure("Вкладки").x + 10.f;
         fx += draw::drawButtonChip(ren, fx, fy, "Y", pal, m_fonts) + 4.f;
-        ren.drawText("Search", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
-        fx += m_fonts.micro.measure("Search").x + 10.f;
+        ren.drawText("Поиск", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
+        fx += m_fonts.micro.measure("Поиск").x + 10.f;
         fx += draw::drawButtonChip(ren, fx, fy, "B", pal, m_fonts) + 4.f;
-        ren.drawText("Close", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
+        ren.drawText("Закрыть", {fx, fy - 7.f}, &m_fonts.micro, pal.textMuted);
     }
 
     // ── Right Content Pane ───────────────────────────────────────────────────
     const nxui::Rect pane{rail.right() + 18.f, frame.y + 16.f, frame.width - rail.width - 34.f, frame.height - 32.f};
 
     if (searching) {
-        ren.drawText("Search Results", {pane.x + 10.f, pane.y + 4.f}, &m_fonts.title, pal.accentMint);
-        ren.drawText("Matching settings across all 7 categories",
+        ren.drawText("Результаты поиска", {pane.x + 10.f, pane.y + 4.f}, &m_fonts.title, pal.accentMint);
+        ren.drawText("Совпадения во всех 7 разделах",
                      {pane.x + 10.f, pane.y + 40.f}, &m_fonts.small, pal.textSecondary);
     } else {
         ren.drawText(kTabs[m_settingsTab].name, {pane.x + 10.f, pane.y + 4.f}, &m_fonts.title, pal.accentMint);
@@ -3260,7 +3255,7 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
     } else {
         const float cw = draw::drawButtonChip(ren, m_settingsSearchRect.x + 34.f,
                                               m_settingsSearchRect.center().y, "Y", pal, m_fonts);
-        ren.drawText("Search settings...",
+        ren.drawText("Поиск настроек...",
                      {m_settingsSearchRect.x + 40.f + cw, m_settingsSearchRect.center().y - 8.f},
                      &m_fonts.small, pal.textMuted);
     }
@@ -3280,17 +3275,17 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
             battLine = "Joy-Con (L): " + battBarsText(m_sysSet.joyLeftBatt, m_sysSet.joyLeftChg) +
                        "    •    Joy-Con (R): " + battBarsText(m_sysSet.joyRightBatt, m_sysSet.joyRightChg);
         } else if (m_sysSet.singleBatt >= 0) {
-            battLine = "Controller Battery: " + battBarsText(m_sysSet.singleBatt, m_sysSet.singleChg);
+            battLine = "Заряд контроллера: " + battBarsText(m_sysSet.singleBatt, m_sysSet.singleChg);
         } else {
-            battLine = "Console Battery: " + std::to_string(m_sys.status().batteryPercent) + "%" +
-                       (m_sys.status().charging ? " (Charging)" : "");
+            battLine = "Заряд консоли: " + std::to_string(m_sys.status().batteryPercent) + "%" +
+                       (m_sys.status().charging ? " (зарядка)" : "");
         }
         ren.drawText(battLine, {card.x + 68.f, card.y + 41.f}, &m_fonts.small, pal.textSecondary);
         listTopY += 80.f;
     } else if (!searching && m_settingsTab == 5) {
         // Upgraded Multi-Segment Wii U / Switch Storage Breakdown Card
         const nxui::Rect card{pane.x + 8.f, listTopY, pane.width - 16.f, 152.f};
-        draw::drawSectionCard(ren, m_fonts.micro, m_theme, card, "Storage Breakdown");
+        draw::drawSectionCard(ren, m_fonts.micro, m_theme, card, "Использование памяти");
 
         // microSD segmented bar
         const uint64_t sdTot = m_sysSet.sdTotalBytes;
@@ -3304,8 +3299,8 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
 
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSdStorage,
                                 {card.x + 26.f, card.y + 52.f}, pal.accentMint, 19.f);
-        ren.drawText("microSD Card", {card.x + 44.f, card.y + 42.f}, &m_fonts.body, pal.textPrimary);
-        std::string sdRight = LibraryManager::formatBytes(sdFree) + " free / " + LibraryManager::formatBytes(sdTot);
+        ren.drawText("Карта microSD", {card.x + 44.f, card.y + 42.f}, &m_fonts.body, pal.textPrimary);
+        std::string sdRight = LibraryManager::formatBytes(sdFree) + " свободно / " + LibraryManager::formatBytes(sdTot);
         nxui::Vec2 rsz = m_fonts.small.measure(sdRight);
         ren.drawText(sdRight, {card.right() - rsz.x - 18.f, card.y + 44.f}, &m_fonts.small, pal.textSecondary);
 
@@ -3324,13 +3319,13 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
 
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kStorage,
                                 {card.x + 26.f, card.y + 124.f}, pal.badgeTime, 18.f);
-        ren.drawText("System NAND", {card.x + 44.f, card.y + 114.f}, &m_fonts.small, pal.textPrimary);
+        ren.drawText("Память NAND", {card.x + 44.f, card.y + 114.f}, &m_fonts.small, pal.textPrimary);
         const nxui::Rect nBg{card.x + 158.f, card.y + 119.f, card.width - 356.f, 10.f};
         ren.drawRoundedRect(nBg, pal.cardDivider, 5.f);
         if (nFrac > 0.005f) {
             ren.drawRoundedRect({nBg.x, nBg.y, std::max(10.f, nBg.width * nFrac), nBg.height}, pal.badgeTime, 5.f);
         }
-        std::string nRight = LibraryManager::formatBytes(nFree) + " free / " + LibraryManager::formatBytes(nTot);
+        std::string nRight = LibraryManager::formatBytes(nFree) + " свободно / " + LibraryManager::formatBytes(nTot);
         nxui::Vec2 nsz = m_fonts.micro.measure(nRight);
         ren.drawText(nRight, {card.right() - nsz.x - 18.f, card.y + 117.f}, &m_fonts.micro, pal.textSecondary);
         listTopY += 162.f;
@@ -3345,12 +3340,12 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
         if (!st.atmosphereVersion.empty()) {
             info2 += "   •   " + st.atmosphereVersion + (st.isEmuNand ? " (EmuMMC)" : " (SysMMC)");
         }
-        info2 += DaemonBridge::isQLaunchBuild() ? "   •   QLaunch HOME" : "   •   NRO Mode";
+        info2 += DaemonBridge::isQLaunchBuild() ? "   •   QLaunch HOME" : "   •   Режим NRO";
         ren.drawText(draw::ellipsize(info2, m_fonts.small, card.width - 40.f),
                      {card.x + 20.f, card.y + 38.f}, &m_fonts.small, pal.textSecondary);
 
-        std::string info3 = std::string(m_sysSet.docked ? "TV / Docked" : "Handheld") +
-                            "   •   Battery: " + std::to_string(st.batteryPercent) + "%";
+        std::string info3 = std::string(m_sysSet.docked ? "ТВ / док-станция" : "Портативный режим") +
+                            "   •   Заряд: " + std::to_string(st.batteryPercent) + "%";
         const float liveSoc = m_sys.socTempC();
         if (liveSoc > 0.f) {
             char tb[32]{};
@@ -3359,7 +3354,7 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
         } else if (st.socTempC > 0) {
             info3 += "   •   SoC: " + std::to_string(st.socTempC) + "°C";
         }
-        if (st.gpuMhz > 0) info3 += "   •   GPU: " + std::to_string(st.gpuMhz) + " MHz";
+        if (st.gpuMhz > 0) info3 += "   •   GPU: " + std::to_string(st.gpuMhz) + " МГц";
         if (!m_sysSet.serialPrefix.empty()) info3 += "   •   SN: " + m_sysSet.serialPrefix;
         ren.drawText(draw::ellipsize(info3, m_fonts.micro, card.width - 40.f),
                      {card.x + 20.f, card.y + 62.f}, &m_fonts.micro, pal.textMuted);
@@ -3386,9 +3381,9 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
     if (n == 0) {
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {pane.x + 70.f, listTopY + 40.f, pane.width - 140.f, 260.f},
-                                 "No Matching Settings",
-                                 "Try a different keyword or press X to clear the search filter.",
-                                 "X  Clear Search");
+                                 "Настройки не найдены",
+                                 "Измените запрос или нажмите X для сброса поиска.",
+                                 "X  Сбросить поиск");
     } else {
         m_settingsCursor = std::clamp(m_settingsCursor, 0, n - 1);
 
@@ -3535,16 +3530,16 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
             ly += 19.f;
         }
     } else {
-        ren.drawText("Press Y to search any setting across all 7 categories.",
+        ren.drawText("Y — поиск настроек во всех 7 разделах.",
                      {descCard.x + 44.f, descCard.center().y - 8.f}, &m_fonts.small, pal.textMuted);
     }
 
     // Bottom Footer Hint Strip
     std::string hint = searching
-        ? "A / Left / Right / Tap: Adjust   •   X / B: Clear Search   •   Y: Edit Search"
+        ? "A / ← / → / касание: изменить   •   X / B: сбросить   •   Y: запрос"
         : (m_settingsTab == 5
-            ? "Tip: Press Y on any game -> Manage tab to set Completion Status, open Artwork Studio, Move or Delete"
-            : "A / Left / Right / Tap: Adjust   •   Y: Search Settings   •   L / R: Switch Tab   •   B: Close");
+            ? "Y на игре → «Управление»: статус, оформление, перенос и удаление"
+            : "A / ← / → / касание: изменить   •   Y: поиск   •   L / R: вкладки   •   B: закрыть");
     ren.drawText(draw::ellipsize(hint, m_fonts.micro, pane.width - 96.f),
                  {pane.x + 12.f, pane.bottom() - 18.f}, &m_fonts.micro, pal.textMuted);
 
@@ -3633,9 +3628,9 @@ void ChrysalisApp::renderControllerTester(nxui::Renderer& ren) {
 
     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kGamepad,
                             {card.x + 40.f, card.y + 42.f}, pal.accentMint, 28.f);
-    ren.drawText("Controller, Stick & HD Rumble Tester", {card.x + 64.f, card.y + 26.f},
+    ren.drawText("Проверка контроллера и HD Rumble", {card.x + 64.f, card.y + 26.f},
                  &m_fonts.heading, pal.textPrimary);
-    ren.drawText(m_sysSet.controllerSummary + "   •   Press any button or move sticks to verify live",
+    ren.drawText(m_sysSet.controllerSummary + "   •   Нажимайте кнопки и двигайте стики",
                  {card.x + 64.f, card.y + 54.f}, &m_fonts.small, pal.textSecondary);
 
     m_ctrlTestExitRect = {card.right() - 188.f, card.y + 24.f, 162.f, 42.f};
@@ -3647,7 +3642,7 @@ void ChrysalisApp::renderControllerTester(nxui::Renderer& ren) {
                              std::max(14.f, m_ctrlTestExitRect.width * pf), m_ctrlTestExitRect.height},
                             pal.accentMint.withAlpha(0.38f), 21.f);
     }
-    const std::string exLbl = "Hold B / Tap Exit";
+    const std::string exLbl = "Держите B / Выход";
     nxui::Vec2 exsz = m_fonts.small.measure(exLbl);
     ren.drawText(exLbl, {m_ctrlTestExitRect.center().x - exsz.x * 0.5f,
                          m_ctrlTestExitRect.center().y - exsz.y * 0.5f - 0.5f},
@@ -3690,15 +3685,15 @@ void ChrysalisApp::renderControllerTester(nxui::Renderer& ren) {
 
         char buf[64]{};
         std::snprintf(buf, sizeof(buf), "%s  (%+.2f, %+.2f)%s", title, sx, sy,
-                      in.isHeld(clickBtn) ? " [CLICK]" : "");
+                      in.isHeld(clickBtn) ? " [НАЖАТ]" : "");
         nxui::Vec2 sz = m_fonts.small.measure(buf);
         ren.drawText(buf, {cx - sz.x * 0.5f, cy + rad + 14.f}, &m_fonts.small,
                      moved ? pal.accentMint : pal.textSecondary);
     };
 
     const float stickY = card.y + 256.f;
-    drawStickPad(card.x + 170.f, stickY, "Left Stick", in.leftStickX(), in.leftStickY(), nxui::Button::LStick);
-    drawStickPad(card.right() - 170.f, stickY, "Right Stick", in.rightStickX(), in.rightStickY(), nxui::Button::RStick);
+    drawStickPad(card.x + 170.f, stickY, "Левый стик", in.leftStickX(), in.leftStickY(), nxui::Button::LStick);
+    drawStickPad(card.right() - 170.f, stickY, "Правый стик", in.rightStickX(), in.rightStickY(), nxui::Button::RStick);
 
     const float dpX = card.center().x - 134.f;
     const float dpY = stickY - 22.f;
@@ -3725,22 +3720,22 @@ void ChrysalisApp::renderControllerTester(nxui::Renderer& ren) {
                                 {r.x + 26.f, r.center().y}, pal.accentMint, 20.f);
         ren.drawText(lbl, {r.x + 48.f, r.center().y - 8.f}, &m_fonts.small, pal.textPrimary);
     };
-    drawRumbleBtn(m_ctrlTestRumbleLRect, "L+ZL / Tap: Left HD Rumble");
-    drawRumbleBtn(m_ctrlTestRumbleRRect, "R+ZR / Tap: Right HD Rumble");
+    drawRumbleBtn(m_ctrlTestRumbleLRect, "L+ZL / касание: вибрация слева");
+    drawRumbleBtn(m_ctrlTestRumbleRRect, "R+ZR / касание: вибрация справа");
 
     const nxui::Rect tpRect{card.x + 638.f, botY, card.right() - 44.f - (card.x + 638.f), 48.f};
     ren.drawRoundedRect(tpRect, pal.cardSubtle, 24.f);
     char tpBuf[64]{};
     if (in.isTouching()) {
-        std::snprintf(tpBuf, sizeof(tpBuf), "Touch Active: (%.0f, %.0f)", in.touchX(), in.touchY());
+        std::snprintf(tpBuf, sizeof(tpBuf), "Касание: (%.0f, %.0f)", in.touchX(), in.touchY());
     } else {
-        std::snprintf(tpBuf, sizeof(tpBuf), "Touch Screen: Ready");
+        std::snprintf(tpBuf, sizeof(tpBuf), "Сенсорный экран готов");
     }
     nxui::Vec2 tpsz = m_fonts.small.measure(tpBuf);
     ren.drawText(tpBuf, {tpRect.center().x - tpsz.x * 0.5f, tpRect.center().y - tpsz.y * 0.5f - 0.5f},
                  &m_fonts.small, in.isTouching() ? pal.accentMint : pal.textSecondary);
 
-    ren.drawText("Move sticks slowly to check for stick drift   •   Hold B (0.8s) or tap Exit to return",
+    ren.drawText("Медленно двигайте стики для проверки дрейфа   •   Удерживайте B (0,8 с) или нажмите «Выход»",
                  {card.x + 44.f, card.bottom() - 32.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -3789,84 +3784,84 @@ std::vector<ManageRow> buildManageRows(
     const std::string dispTitle = LibraryManager::displayTitle(ent, cfg);
 
     if (isSuspended) {
-        opts.push_back({ManageAct::Resume,   "Resume Software", "Return immediately to " + dispTitle, draw::icon::kPlay, false, false});
-        opts.push_back({ManageAct::CloseApp, "Close Software",  "Terminate suspended session safely", draw::icon::kClose, true, false});
+        opts.push_back({ManageAct::Resume,   "Продолжить", "Вернуться в " + dispTitle, draw::icon::kPlay, false, false});
+        opts.push_back({ManageAct::CloseApp, "Закрыть программу",  "Завершить приостановленный сеанс", draw::icon::kClose, true, false});
     } else {
-        opts.push_back({ManageAct::Launch, "Launch Software", "Start " + dispTitle + " now", draw::icon::kGamepad, false, false});
+        opts.push_back({ManageAct::Launch, "Запустить", "Запустить " + dispTitle + " сейчас", draw::icon::kGamepad, false, false});
     }
 
     const uint8_t st = cfg.getGameStatus(ent.key);
     opts.push_back({ManageAct::GameStatus,
-                    "Completion Status Tag",
-                    std::string("Current: ") + Config::gameStatusLabel(st) + "   •   Left / Right / A to cycle",
+                    "Статус прохождения",
+                    std::string("Сейчас: ") + Config::gameStatusLabel(st) + "   •   ← / → / A — сменить",
                     draw::icon::kBookmark, false, true});
 
     opts.push_back({ManageAct::ArtStudio,
-                    "4-Part Artwork Studio",
-                    "Pick Hero, Logo, Portrait Cover, Local SD art or fix Wrong Game match",
+                    "Оформление игры",
+                    "Фон, логотип, обложка, файл с SD или выбор другой игры",
                     draw::icon::kPalette, false, false});
 
-    opts.push_back({ManageAct::CropHero, "Customize Hero Crop / Zoom / Dim",
-                    "Adjust Pan, Zoom & Background Dimness live",
+    opts.push_back({ManageAct::CropHero, "Настроить фон",
+                    "Сдвиг, масштаб и затемнение фона",
                     draw::icon::kCrop, false, false});
 
     if (ent.titleId != 0) {
         const bool fav = cfg.isFavorite(ent.titleId);
         opts.push_back({ManageAct::Favorite,
-                        fav ? "Remove from Favorites" : "Add to Favorites",
-                        fav ? "Pinned in Favorites folder & filter" : "Pin to Favorites folder & filter",
+                        fav ? "Из избранного" : "В избранное",
+                        fav ? "Игра в папке и фильтре «Избранное»" : "Добавить в папку и фильтр «Избранное»",
                         draw::icon::kFavorite, false, false});
     }
 
-    opts.push_back({ManageAct::MoveIcon, "Move Icon Position",
-                    "Pick up and reposition this tile on Home (or hold A on any tile)",
+    opts.push_back({ManageAct::MoveIcon, "Переместить значок",
+                    "Переместить плитку на HOME (или удерживайте A на плитке)",
                     draw::icon::kMove, false, false});
 
     if (ent.kind == EntryKind::SwitchTitle && ent.titleId != 0 && info.valid && !info.isGameCard) {
         if (mv.active && mv.titleId == ent.titleId) {
-            opts.push_back({ManageAct::MoveStorage, "Moving Software...", mv.message, draw::icon::kStorage, false, false});
+            opts.push_back({ManageAct::MoveStorage, "Перенос программы...", mv.message, draw::icon::kStorage, false, false});
         } else {
             const bool toSd = !info.isOnSd;
             opts.push_back({ManageAct::MoveStorage,
-                            toSd ? "Move Data to microSD Card" : "Move Data to System Memory",
-                            "Transfer game data between System NAND and microSD",
+                            toSd ? "Перенести на microSD" : "Перенести в память консоли",
+                            "Перенос игры между NAND и microSD",
                             draw::icon::kSdStorage, false, false});
         }
     }
 
-    opts.push_back({ManageAct::RenameTitle, "Rename Title",
-                    cfg.customNames.count(ent.key) ? ("Custom: " + dispTitle) : "Set custom display title",
+    opts.push_back({ManageAct::RenameTitle, "Переименовать",
+                    cfg.customNames.count(ent.key) ? ("Своё название: " + dispTitle) : "Изменить отображаемое название",
                     draw::icon::kEdit, false, false});
-    opts.push_back({ManageAct::AssignFolder, "Assign to Custom Folder",
-                    "Organize into your custom Chrysalis folders",
+    opts.push_back({ManageAct::AssignFolder, "Добавить в папку",
+                    "Распределить игры по папкам Chrysalis",
                     draw::icon::kMoveFolder, false, false});
 
     const bool hidden = cfg.isHidden(ent.key);
     opts.push_back({ManageAct::ToggleHide,
-                    hidden ? "Unhide Title" : "Hide Title from Home",
-                    hidden ? "Restore back onto Home shelf" : "Hide from main shelf (still in Settings/Search)",
+                    hidden ? "Показать игру" : "Скрыть с HOME",
+                    hidden ? "Вернуть на главный экран" : "Оставить только в настройках и поиске",
                     draw::icon::kHide, false, false});
 
-    opts.push_back({ManageAct::RefreshArt, "Refresh SteamGridDB Artwork",
-                    "Re-download Hero, Logo & Cover using canonical title",
+    opts.push_back({ManageAct::RefreshArt, "Обновить изображения SteamGridDB",
+                    "Загрузить фон, логотип и обложку по исходному названию",
                     draw::icon::kRefresh, false, false});
-    opts.push_back({ManageAct::ClearArt, "Clear Local Art Cache",
-                    "Immediately remove cached Hero/Logo/Cover for this game",
+    opts.push_back({ManageAct::ClearArt, "Очистить кэш изображений",
+                    "Удалить фон, логотип и обложку этой игры из кэша",
                     draw::icon::kSparkle, false, false});
 
     if (ent.kind == EntryKind::SwitchTitle && ent.titleId != 0) {
-        opts.push_back({ManageAct::DeleteSave, "Delete Save Data",
-                        "Erase active user's save data for this title (keeps game)",
+        opts.push_back({ManageAct::DeleteSave, "Удалить сохранения",
+                        "Стереть сохранения текущего пользователя. Игра останется",
                         draw::icon::kSave, true, false});
     }
     // V1-M21: Only expose DeleteSoft on Switch titles once SoftwareStorageInfo confirms it isn't a Game Card!
     if (ent.kind != EntryKind::SwitchTitle || (info.valid && !info.isGameCard)) {
         std::string delSub = isSuspended
-            ? "Close this software before deleting it"
+            ? "Перед удалением закройте программу"
             : (ent.kind == EntryKind::SwitchTitle
-                ? ("Uninstall software from " + info.location + " (keeps save data)")
-                : "Remove file from microSD card");
-        opts.push_back({ManageAct::DeleteSoft, "Delete Software", std::move(delSub), draw::icon::kDelete, true, false});
+                ? ("Удалить программу из хранилища «" + info.displayLocation() + "» (сохранения останутся)")
+                : "Удалить файл с microSD");
+        opts.push_back({ManageAct::DeleteSoft, "Удалить программу", std::move(delSub), draw::icon::kDelete, true, false});
     }
     return opts;
 }
@@ -3881,7 +3876,7 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
         m_cachedSoftInfoKey = sel->key;
         if (!m_lib.pollSoftwareInfo(sel->key, m_cachedSoftInfo)) {
             m_cachedSoftInfo = {};
-            m_cachedSoftInfo.location = "Checking...";
+            m_cachedSoftInfo.location = "Проверка...";
             m_lib.requestSoftwareInfoAsync(*sel);
         }
     } else if (!m_cachedSoftInfo.valid) {
@@ -3931,7 +3926,7 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
         m_cfg.save();
         triggerHapticTick(0.06f, 12);
         m_audio.play(SoundId::Select);
-        showToast(std::string("Status: ") + Config::gameStatusLabel(nxt), 1.8f);
+        showToast(std::string("Статус: ") + Config::gameStatusLabel(nxt), 1.8f);
         if (m_categoryFilter == CategoryFilter::Playing || m_categoryFilter == CategoryFilter::Backlog) {
             m_detailsNeedsVisibleRebuild = true;
         }
@@ -3962,19 +3957,19 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
         case ManageAct::Resume:
             m_audio.play(SoundId::Launch);
             if (m_daemon.resumeApplication()) app().requestExit();
-            else showToast("Failed to resume suspended software", 2.4f);
+            else showToast("Не удалось продолжить сеанс", 2.4f);
             break;
         case ManageAct::CloseApp:
             openConfirmModal(
-                "Close Suspended Software?",
-                "Any unsaved progress in " + dispTitle + " will be lost.",
-                "Close Software", true,
+                "Закрыть приостановленную программу?",
+                "Несохранённые данные в " + dispTitle + " будут потеряны.",
+                "Закрыть программу", true,
                 [this]() {
                     if (m_daemon.terminateApplication(false)) {
-                        showToast("Closing software...", 2.0f);
+                        showToast("Закрытие программы...", 2.0f);
                         app().requestExit();
                     } else {
-                        showToast("Failed to close suspended software", 2.4f);
+                        showToast("Не удалось закрыть приостановленную программу", 2.4f);
                     }
                 });
             break;
@@ -3985,7 +3980,7 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
             m_cfg.save();
             triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
-            showToast(std::string("Status: ") + Config::gameStatusLabel(nxt), 1.8f);
+            showToast(std::string("Статус: ") + Config::gameStatusLabel(nxt), 1.8f);
             if (m_categoryFilter == CategoryFilter::Playing || m_categoryFilter == CategoryFilter::Backlog) {
                 m_detailsNeedsVisibleRebuild = true;
             }
@@ -4015,35 +4010,35 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
                 m_cfg.sortMode == SortMode::FavoritesFirst) {
                 m_detailsNeedsVisibleRebuild = true;
             }
-            showToast(m_cfg.isFavorite(snap->titleId) ? "Added to Favorites" : "Removed from Favorites", 1.8f);
+            showToast(m_cfg.isFavorite(snap->titleId) ? "Добавлено в избранное" : "Удалено из избранного", 1.8f);
             triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
             break;
         case ManageAct::MoveStorage: {
             auto mv = m_lib.moveStatus();
             if (mv.active) {
-                showToast("Software transfer already in progress...", 2.0f);
+                showToast("Перенос уже выполняется...", 2.0f);
                 break;
             }
             const bool toSd = !m_cachedSoftInfo.isOnSd;
             openConfirmModal(
-                toSd ? "Move to microSD Card?" : "Move to System Memory?",
-                "Transfer " + dispTitle + " (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + ") to " +
-                    (toSd ? "microSD Card" : "System Memory") + "?\n\nDo not power off while moving.",
-                "Move Now", false,
+                toSd ? "Перенести на microSD?" : "Перенести в память консоли?",
+                "Перенести " + dispTitle + " (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + ")" +
+                    (toSd ? " на microSD" : " в память консоли") + "?\n\nНе выключайте консоль во время переноса.",
+                "Перенести", false,
                 [this, snap, toSd]() {
                     m_lib.startMoveSoftware(snap->titleId, toSd);
-                    showToast("Moving " + snap->title + " in background...", 2.6f);
+                    showToast("Перенос: " + snap->title + " в фоне...", 2.6f);
                 });
             break;
         }
         case ManageAct::RenameTitle:
-            openKeyboard("Rename Title (empty to reset)", [this, snap](const std::string& v) {
+            openKeyboard("Название (пусто — сброс)", [this, snap](const std::string& v) {
                 if (v.empty()) m_cfg.customNames.erase(snap->key);
                 else m_cfg.customNames[snap->key] = v;
                 m_cfg.save();
                 rebuildVisibleList(true);
-                showToast(v.empty() ? "Reset title to default" : ("Renamed to " + v), 2.0f);
+                showToast(v.empty() ? "Исходное название восстановлено" : ("Новое название: " + v), 2.0f);
             }, true);
             m_kbdText = dispTitle;
             break;
@@ -4055,12 +4050,12 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
             m_screen = ActiveScreen::Home;
             m_cachedSoftInfoKey.clear();
             rebuildVisibleList(false);
-            showToast(m_cfg.isHidden(snap->key) ? ("Hidden " + dispTitle) : ("Restored " + dispTitle), 2.0f);
+            showToast(m_cfg.isHidden(snap->key) ? ("Скрыто: " + dispTitle) : ("Восстановлено: " + dispTitle), 2.0f);
             m_audio.play(SoundId::Select);
             break;
         case ManageAct::RefreshArt:
             m_sgdb.forceRefresh(ArtRequest::fromEntry(*snap));
-            showToast("Refreshing SteamGridDB Hero, Logo & Cover...", 2.2f);
+            showToast("Обновление фона, логотипа и обложки SteamGridDB...", 2.2f);
             triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
             break;
@@ -4071,16 +4066,16 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
             m_heroBlurCacheValid = false;
             m_lastArtKey.clear();
             m_sgdb.setFocused(ArtRequest::fromEntry(*snap));
-            showToast("Cleared local art cache for " + dispTitle, 2.0f);
+            showToast("Кэш изображений очищен: " + dispTitle, 2.0f);
             triggerHapticTick(0.06f, 12);
             m_audio.play(SoundId::Select);
             break;
         case ManageAct::DeleteSave:
             openConfirmModal(
-                "Delete Save Data?",
-                "Permanently delete save data for:\n" + dispTitle +
-                    "\n(User: " + m_sys.profileName() + ")\n\nThe game itself will stay installed, but your save cannot be recovered!",
-                "Delete Save Data", true,
+                "Удалить сохранения?",
+                "Безвозвратно удалить сохранения игры:\n" + dispTitle +
+                    "\n(Пользователь: " + m_sys.displayProfileName() + ")\n\nИгра останется на консоли. Восстановить сохранения будет невозможно!",
+                "Удалить сохранения", true,
                 [this, snap]() {
                     AccountUid uid = m_sys.activeAccountUid();
                     std::string err = LibraryManager::deleteSaveData(
@@ -4088,10 +4083,10 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
                     if (err.empty()) {
                         m_lib.invalidateSoftwareInfo(snap->key);
                         m_cachedSoftInfo = {};
-                        m_cachedSoftInfo.location = "Checking...";
+                        m_cachedSoftInfo.location = "Проверка...";
                         m_cachedSoftInfoKey = snap->key;
                         m_lib.requestSoftwareInfoAsync(*snap);
-                        showToast("Save data deleted for " + snap->title, 2.5f);
+                        showToast("Сохранения удалены: " + snap->title, 2.5f);
                     } else {
                         showToast(err, 3.0f);
                     }
@@ -4101,30 +4096,30 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
             // V1-M21: NEVER delete software while suspended or while a storage move is active!
             if (isEntrySuspended(*snap)) {
                 m_audio.play(SoundId::Back);
-                showToast("Close this software before deleting it!", 3.0f);
+                showToast("Перед удалением закройте программу", 3.0f);
                 break;
             }
             if (m_lib.moveStatus().active) {
                 m_audio.play(SoundId::Back);
-                showToast("Wait for active software transfer to finish first!", 3.0f);
+                showToast("Дождитесь окончания переноса программы", 3.0f);
                 break;
             }
             std::string kindDesc = (snap->kind == EntryKind::SwitchTitle)
-                ? "Uninstall this Nintendo Switch title (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + ") from " + m_cachedSoftInfo.location + "? Save data will NOT be deleted."
+                ? "Удалить игру Nintendo Switch (" + LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) + ") из хранилища «" + m_cachedSoftInfo.displayLocation() + "»? Сохранения останутся."
                 : (snap->kind == EntryKind::TicoRom)
-                    ? "Delete this Tico ROM file from your microSD card?\n" + snap->romPath
-                    : "Delete this homebrew .nro file from your microSD card?\n" + snap->nroPath;
+                    ? "Удалить файл ROM Tico с microSD?\n" + snap->romPath
+                    : "Удалить файл Homebrew .nro с microSD?\n" + snap->nroPath;
             openConfirmModal(
-                "Delete Software?",
+                "Удалить программу?",
                 dispTitle + "\n\n" + kindDesc,
-                "Delete Software", true,
+                "Удалить программу", true,
                 [this, snap]() {
                     if (isEntrySuspended(*snap)) {
-                        showToast("Close this software before deleting it!", 3.0f);
+                        showToast("Перед удалением закройте программу", 3.0f);
                         return;
                     }
                     if (m_lib.moveStatus().active) {
-                        showToast("Wait for active software transfer to finish first!", 3.0f);
+                        showToast("Дождитесь окончания переноса программы", 3.0f);
                         return;
                     }
                     std::string err = m_lib.deleteSoftware(*snap);
@@ -4133,7 +4128,7 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
                         m_cachedSoftInfoKey.clear();
                         m_screen = ActiveScreen::Home;
                         rebuildVisibleList(false);
-                        showToast("Deleted " + snap->title, 2.5f);
+                        showToast("Удалено: " + snap->title, 2.5f);
                     } else {
                         showToast(err, 3.2f);
                     }
@@ -4150,7 +4145,7 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
     ren.drawRoundedRect(area, pal.cardBg, pal.cardRadius);
     ren.drawRoundedRectOutline(area, pal.surfacePillBorder, pal.cardRadius, 1.f);
 
-    ren.drawText("Manage Software", {area.x + 28.f, area.y + 22.f}, &m_fonts.title, pal.accentMint);
+    ren.drawText("Управление", {area.x + 28.f, area.y + 22.f}, &m_fonts.title, pal.accentMint);
 
     // Top-right version/TID pill + optional live Completion Status badge
     {
@@ -4160,7 +4155,7 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
                           ent.version.empty() ? "1.0" : ent.version.c_str(),
                           static_cast<unsigned long>(ent.titleId));
         } else {
-            std::snprintf(tagBuf, sizeof(tagBuf), "%s", ent.platform.c_str());
+            std::snprintf(tagBuf, sizeof(tagBuf), "%s", ent.displayPlatform().c_str());
         }
         nxui::Vec2 tsz = m_fonts.small.measure(tagBuf);
         nxui::Rect tr{area.right() - tsz.x - 52.f, area.y + 25.f, tsz.x + 26.f, 32.f};
@@ -4178,8 +4173,8 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
         for (auto& r : m_gameManageRowRects) r = {};
         draw::drawEmptyStateCard(ren, m_fonts.body, m_theme,
                                  {area.x + 60.f, area.y + 110.f, area.width - 120.f, 290.f},
-                                 "Folder Selected",
-                                 "Open a game or app to set completion status, customize artwork, move storage, or manage data.");
+                                 "Выбрана папка",
+                                 "Откройте игру или приложение, чтобы изменить статус, оформление, место хранения или данные.");
         return;
     }
 
@@ -4188,7 +4183,7 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
         m_cachedSoftInfoKey = ent.key;
         if (!m_lib.pollSoftwareInfo(ent.key, m_cachedSoftInfo)) {
             m_cachedSoftInfo = {};
-            m_cachedSoftInfo.location = "Checking...";
+            m_cachedSoftInfo.location = "Проверка...";
             m_lib.requestSoftwareInfoAsync(ent);
         }
     } else if (!m_cachedSoftInfo.valid) {
@@ -4208,15 +4203,15 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
         ren.drawText(draw::ellipsize(val, m_fonts.body, colW - 26.f),
                      {x, infoStrip.y + 28.f}, &m_fonts.body, col);
     };
-    drawInfoCol(0, "SOFTWARE SIZE",
-                m_cachedSoftInfo.valid ? LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) : "Checking...",
+    drawInfoCol(0, "РАЗМЕР",
+                m_cachedSoftInfo.valid ? LibraryManager::formatBytes(m_cachedSoftInfo.sizeBytes) : "Проверка...",
                 pal.textPrimary);
-    drawInfoCol(1, "STORAGE LOCATION", m_cachedSoftInfo.location, pal.accentMint);
-    drawInfoCol(2, "SAVE DATA",
+    drawInfoCol(1, "ХРАНИЛИЩЕ", m_cachedSoftInfo.displayLocation(), pal.accentMint);
+    drawInfoCol(2, "СОХРАНЕНИЯ",
                 ent.kind == EntryKind::SwitchTitle
-                    ? (!m_cachedSoftInfo.valid ? "Checking..."
-                                               : (m_cachedSoftInfo.hasSaveData ? "Present on Console" : "None"))
-                    : "Managed by Core",
+                    ? (!m_cachedSoftInfo.valid ? "Проверка..."
+                                               : (m_cachedSoftInfo.hasSaveData ? "На консоли" : "Нет"))
+                    : "Управляет ядро",
                 m_cachedSoftInfo.hasSaveData ? pal.badgeTime : pal.textSecondary);
 
     const bool isSus = isEntrySuspended(ent);
@@ -4267,7 +4262,7 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
                 const float bw = draw::measureGameStatusStatPill(curStatus, m_fonts);
                 draw::drawGameStatusStatPill(ren, rr.right() - bw - 16.f, rr.center().y - 14.f, 28.f, curStatus, m_fonts);
             } else {
-                const std::string noneLbl = foc ? "<  None  >" : "None";
+                const std::string noneLbl = foc ? "<  Нет  >" : "Нет";
                 nxui::Vec2 nsz = m_fonts.small.measure(noneLbl);
                 ren.drawText(noneLbl, {rr.right() - nsz.x - 18.f, rr.center().y - nsz.y * 0.5f},
                              &m_fonts.small, foc ? pal.accentMint : pal.textMuted);
@@ -4289,7 +4284,7 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
         ren.drawText(sc, {area.right() - scsz.x - 28.f, area.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
     }
 
-    ren.drawText("Up / Down: Scroll   •   Left / Right: Status   •   A / Tap: Select   •   L / R: Tab   •   B: Back",
+    ren.drawText("↑ / ↓: прокрутка   •   ← / →: статус   •   A / касание: выбор   •   L / R: вкладка   •   B: назад",
                  {area.x + 28.f, area.bottom() - 24.f}, &m_fonts.micro, pal.textMuted);
 }
 
@@ -4400,8 +4395,8 @@ void ChrysalisApp::renderConfirmModal(nxui::Renderer& ren) {
     ren.drawRoundedRectOutline(m_confirmCancelRect,
                                !m_confirmFocusYes ? pal.accentMint : pal.cardDivider,
                                24.f, !m_confirmFocusYes ? 2.2f : 1.0f);
-    nxui::Vec2 csz = m_fonts.body.measure("Cancel");
-    ren.drawText("Cancel", {m_confirmCancelRect.center().x - csz.x * 0.5f,
+    nxui::Vec2 csz = m_fonts.body.measure("Отмена");
+    ren.drawText("Отмена", {m_confirmCancelRect.center().x - csz.x * 0.5f,
                             m_confirmCancelRect.center().y - csz.y * 0.5f - 0.5f},
                  &m_fonts.body, pal.textPrimary);
 

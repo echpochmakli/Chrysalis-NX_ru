@@ -93,7 +93,7 @@ Response Perform(const Request& req) {
     if (!t_curl) t_curl = curl_easy_init();
     CURL* c = t_curl;
     if (!c) {
-        res.error = "curl init failed";
+        res.error = "Ошибка запуска curl";
         return res;
     }
     curl_easy_reset(c);
@@ -157,7 +157,7 @@ Response Perform(const Request& req) {
         res.error = curl_easy_strerror(rc);
         LOG("http %s %s failed: %s", req.method.c_str(), req.url.c_str(), res.error.c_str());
     } else if (sink.overflow) {
-        res.error = "response too large";
+        res.error = "Слишком большой ответ";
     }
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &res.status);
     if (hdrs) curl_slist_free_all(hdrs);

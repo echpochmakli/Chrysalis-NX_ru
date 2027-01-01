@@ -130,7 +130,7 @@ std::string transferHlsAudio(const std::string& manifestUrl,
                              const std::atomic<bool>& cancelled,
                              const std::function<bool(std::span<const std::uint8_t>)>& consume) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
-    if (!curl) return "Could not initialize the audio connection.";
+    if (!curl) return "Не удалось подключиться к аудиосерверу.";
 
     auto* handle = curl.get();
     configure(handle, &cancelled);
@@ -151,19 +151,19 @@ std::string transferHlsAudio(const std::string& manifestUrl,
     CURLcode rc = CURLE_OK;
 
     if (!fetchSimple(handle, manifestUrl, cancelled, buf, 2 * 1024 * 1024, status, rc)) {
-        if (cancelled) return "Audio request cancelled.";
-        if (status >= 400) return "Audio playlist returned HTTP " + std::to_string(status) + ".";
-        return std::string("Audio playlist failed: ") + curl_easy_strerror(rc) + ".";
+        if (cancelled) return "Запрос аудио отменён.";
+        if (status >= 400) return "Ответ сервера плейлиста: HTTP " + std::to_string(status) + ".";
+        return std::string("Ошибка аудиоплейлиста: ") + curl_easy_strerror(rc) + ".";
     }
 
     std::string playlist(reinterpret_cast<const char*>(buf.data()), buf.size());
     if (playlist.find("#EXTINF:") == std::string::npos) {
         std::string audioUri = pickAudioPlaylistFromMaster(playlist);
-        if (audioUri.empty()) return "No HLS audio stream found in playlist.";
+        if (audioUri.empty()) return "В плейлисте нет аудиопотока HLS.";
         if (!fetchSimple(handle, audioUri, cancelled, buf, 2 * 1024 * 1024, status, rc)) {
-            if (cancelled) return "Audio request cancelled.";
-            if (status >= 400) return "Audio variant returned HTTP " + std::to_string(status) + ".";
-            return std::string("Audio variant failed: ") + curl_easy_strerror(rc) + ".";
+            if (cancelled) return "Запрос аудио отменён.";
+            if (status >= 400) return "Ответ для варианта аудио: HTTP " + std::to_string(status) + ".";
+            return std::string("Ошибка варианта аудио: ") + curl_easy_strerror(rc) + ".";
         }
         playlist.assign(reinterpret_cast<const char*>(buf.data()), buf.size());
     }
@@ -178,7 +178,7 @@ std::string transferHlsAudio(const std::string& manifestUrl,
             if (line.rfind("https://", 0) == 0) segments.push_back(std::move(line));
         }
     }
-    if (segments.empty()) return "HLS audio playlist had no segments.";
+    if (segments.empty()) return "В плейлисте HLS нет сегментов.";
 
     for (size_t i = 0; i < segments.size() && !cancelled; ++i) {
         bool ok = false;
@@ -188,10 +188,10 @@ std::string transferHlsAudio(const std::string& manifestUrl,
             if (attempt > 0) curl_easy_setopt(handle, CURLOPT_FRESH_CONNECT, 0L);
             if (ok && !buf.empty()) break;
         }
-        if (cancelled) return "Audio request cancelled.";
+        if (cancelled) return "Запрос аудио отменён.";
         if (!ok || buf.empty()) {
-            if (status >= 400) return "Audio server returned HTTP " + std::to_string(status) + ".";
-            return std::string("Audio segment failed: ") + curl_easy_strerror(rc) + ".";
+            if (status >= 400) return "Ответ аудиосервера: HTTP " + std::to_string(status) + ".";
+            return std::string("Ошибка аудиосегмента: ") + curl_easy_strerror(rc) + ".";
         }
 
         // YouTube HLS AAC segments begin with a short ID3v2 timestamp tag ("ID3" + 10 + synchsafe size)
@@ -208,11 +208,11 @@ std::string transferHlsAudio(const std::string& manifestUrl,
             }
         }
         if (!consume(std::span<const std::uint8_t>(buf.data() + off, buf.size() - off))) {
-            return cancelled ? "Audio request cancelled." : "Could not buffer the audio.";
+            return cancelled ? "Запрос аудио отменён." : "Ошибка буферизации аудио.";
         }
     }
 
-    return cancelled ? "Audio request cancelled." : std::string{};
+    return cancelled ? "Запрос аудио отменён." : std::string{};
 }
 
 } // namespace
@@ -221,17 +221,17 @@ std::string transferAudio(const std::string& url, std::uint64_t expectedBytes,
     const std::atomic<bool>& cancelled,
     const std::function<bool(std::span<const std::uint8_t>)>& consume) {
     if (url.rfind("https://", 0) != 0)
-        return "Audio URL or size is unsupported.";
+        return "Адрес или размер аудио не поддерживается.";
 
     if (isHlsManifestUrl(url)) {
         return transferHlsAudio(url, cancelled, consume);
     }
 
     if (expectedBytes > maxAudioBytes)
-        return "Audio URL or size is unsupported.";
+        return "Адрес или размер аудио не поддерживается.";
 
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
-    if (!curl) return "Could not initialize the audio connection.";
+    if (!curl) return "Не удалось подключиться к аудиосерверу.";
 
     auto* handle = curl.get();
     configure(handle, &cancelled);
@@ -304,10 +304,10 @@ std::string transferAudio(const std::string& url, std::uint64_t expectedBytes,
             [&cancelled]() { return cancelled.load(std::memory_order_relaxed); });
         long status = 0;
         curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
-        if (cancelled) return "Audio request cancelled.";
+        if (cancelled) return "Запрос аудио отменён.";
         if (rc != CURLE_OK) {
-            if (status >= 400) return "Audio server returned HTTP " + std::to_string(status) + ".";
-            return std::string("Audio connection failed: ") + curl_easy_strerror(rc) + ".";
+            if (status >= 400) return "Ответ аудиосервера: HTTP " + std::to_string(status) + ".";
+            return std::string("Ошибка подключения к аудиосерверу: ") + curl_easy_strerror(rc) + ".";
         }
         if (status == 200 && !offset && !response.bytes.empty() &&
             (!total || response.bytes.size() == total)) {
@@ -317,16 +317,16 @@ std::string transferAudio(const std::string& url, std::uint64_t expectedBytes,
                    (!offset || response.total == total)) {
             total = response.total;
         } else {
-            return "The audio server returned an incomplete byte range.";
+            return "Сервер вернул неполный диапазон байтов.";
         }
 
         if (!offset && !isAudioContainer(response.bytes))
-            return "The audio server did not return a WebM or M4A stream.";
-        if (!consume(response.bytes)) return "Could not save or buffer the audio.";
+            return "Сервер не вернул поток WebM или M4A.";
+        if (!consume(response.bytes)) return "Не удалось сохранить аудио или поместить его в буфер.";
         offset += response.bytes.size();
     } while (offset < total && !cancelled);
 
-    return cancelled ? "Audio request cancelled." : std::string{};
+    return cancelled ? "Запрос аудио отменён." : std::string{};
 }
 
 } // namespace switube::native

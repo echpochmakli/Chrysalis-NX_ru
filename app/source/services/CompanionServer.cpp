@@ -256,8 +256,8 @@ bool writeBytesAtomic(const std::string& dstPath, const uint8_t* data, size_t le
 
 const char* monthShort(int m) {
     static constexpr const char* kM[12] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        "янв", "фев", "мар", "апр", "май", "июн",
+        "июл", "авг", "сен", "окт", "ноя", "дек"
     };
     return (m >= 1 && m <= 12) ? kM[m - 1] : "---";
 }
@@ -393,7 +393,7 @@ ByteRange parseHttpByteRange(const std::string& header, uint64_t totalLen) {
 std::string buildCompanionHtml() {
     // Sleek, mobile-friendly single-page HTML/CSS/JS companion UI served right from RAM (0 external CDNs!).
     static constexpr const char kHtml[] = R"CHRYSALIS_HTML(<!DOCTYPE html>
-<html lang="en">
+<html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -463,74 +463,74 @@ input:focus{border-color:var(--mint)}
       <span class="dot"></span>
       <div>
         <h1>Chrysalis-NX Companion</h1>
-        <div class="sub">Local Wi-Fi · Direct to Switch</div>
+        <div class="sub">По Wi-Fi напрямую к Switch</div>
       </div>
     </div>
-    <div class="pill" id="gamePill">No game focused</div>
+    <div class="pill" id="gamePill">Игра не выбрана</div>
   </header>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="keys">Paste Keys</button>
-    <button class="tab" data-tab="art">Art &amp; Walls</button>
-    <button class="tab" data-tab="album">Album</button>
+    <button class="tab active" data-tab="keys">Ключи</button>
+    <button class="tab" data-tab="art">Графика</button>
+    <button class="tab" data-tab="album">Альбом</button>
   </nav>
 
   <section class="panel active" id="tab-keys">
     <div class="card">
-      <h2>Paste API Keys</h2>
-      <p class="hint">Fill only the keys you want to update — blank fields stay untouched on your Switch.</p>
+      <h2>Ввод ключей API</h2>
+      <p class="hint">Заполните только нужные поля. Если поле пустое, значение на Switch не изменится.</p>
       <form id="keysForm">
-        <label for="sgdbKey">SteamGridDB API Key</label>
-        <input id="sgdbKey" type="text" autocomplete="off" spellcheck="false" placeholder="32-character SteamGridDB key">
+        <label for="sgdbKey">Ключ API SteamGridDB</label>
+        <input id="sgdbKey" type="text" autocomplete="off" spellcheck="false" placeholder="Ключ SteamGridDB из 32 знаков">
 
-        <label for="raUser">RetroAchievements Username</label>
-        <input id="raUser" type="text" autocomplete="off" spellcheck="false" placeholder="Username">
+        <label for="raUser">Имя пользователя RetroAchievements</label>
+        <input id="raUser" type="text" autocomplete="off" spellcheck="false" placeholder="Имя пользователя">
 
-        <label for="raKey">RetroAchievements Web API Key</label>
-        <input id="raKey" type="text" autocomplete="off" spellcheck="false" placeholder="RetroAchievements API key">
+        <label for="raKey">Ключ Web API RetroAchievements</label>
+        <input id="raKey" type="text" autocomplete="off" spellcheck="false" placeholder="Ключ API RetroAchievements">
 
-        <label for="discordTok">Discord Token (Optional)</label>
+        <label for="discordTok">Токен Discord (необязательно)</label>
         <div class="row">
-          <input id="discordTok" type="password" autocomplete="off" spellcheck="false" placeholder="Optional Discord token">
-          <button type="button" class="btn btn-ghost" id="toggleTok">Show</button>
+          <input id="discordTok" type="password" autocomplete="off" spellcheck="false" placeholder="Токен Discord (необязательно)">
+          <button type="button" class="btn btn-ghost" id="toggleTok">Показать</button>
         </div>
 
-        <button type="submit" class="btn" id="sendKeysBtn">Send Keys to Switch</button>
+        <button type="submit" class="btn" id="sendKeysBtn">Отправить ключи на Switch</button>
       </form>
     </div>
   </section>
 
   <section class="panel" id="tab-art">
     <div class="card">
-      <h2>Upload Art &amp; Wallpapers</h2>
-      <p class="hint">iPhone HEIC, WebP, and large camera photos are automatically converted &amp; resized on your phone before sending.</p>
+      <h2>Загрузка изображений и обоев</h2>
+      <p class="hint">Перед отправкой телефон автоматически преобразует HEIC, WebP и крупные снимки и подберёт размер.</p>
       <div class="targets">
         <button type="button" class="tbtn active" data-target="home">
-          <strong>HOME Wallpaper</strong><span>Auto JPEG · max 1920×1080</span>
+          <strong>Обои HOME</strong><span>JPEG · до 1920×1080</span>
         </button>
         <button type="button" class="tbtn" data-target="lock">
-          <strong>Lock Screen</strong><span>Auto JPEG · max 1920×1080</span>
+          <strong>Экран блокировки</strong><span>JPEG · до 1920×1080</span>
         </button>
         <button type="button" class="tbtn" data-target="hero" id="targetHero">
-          <strong>Selected Game Hero</strong><span id="heroSub">Focus a game on Switch</span>
+          <strong>Фон игры</strong><span id="heroSub">Выберите игру на Switch</span>
         </button>
         <button type="button" class="tbtn" data-target="logo" id="targetLogo">
-          <strong>Selected Game Logo</strong><span id="logoSub">Transparent PNG · max 1024×512</span>
+          <strong>Логотип игры</strong><span id="logoSub">Прозрачный PNG · до 1024×512</span>
         </button>
       </div>
 
       <label class="drop">
         <input type="file" id="artFile" accept="image/*">
-        <strong style="color:var(--mint)">Tap to choose photo</strong>
-        <div class="meta">Supports JPG, PNG, WebP, HEIC</div>
+        <strong style="color:var(--mint)">Выбрать фото</strong>
+        <div class="meta">Форматы: JPG, PNG, WebP, HEIC</div>
       </label>
 
       <div class="preview-box" id="previewBox">
-        <img id="previewImg" alt="Preview">
+        <img id="previewImg" alt="Предпросмотр">
         <div class="meta" id="previewMeta"></div>
       </div>
 
-      <button type="button" class="btn" id="uploadBtn" disabled>Upload to Switch</button>
+      <button type="button" class="btn" id="uploadBtn" disabled>Отправить на Switch</button>
     </div>
   </section>
 
@@ -538,13 +538,13 @@ input:focus{border-color:var(--mint)}
     <div class="card">
       <div class="album-bar">
         <div>
-          <h2 style="margin:0">Switch Album</h2>
-          <div class="sub" id="albumCount">Tap Refresh to load captures</div>
+          <h2 style="margin:0">Альбом Switch</h2>
+          <div class="sub" id="albumCount">Нажмите «Обновить» для загрузки</div>
         </div>
-        <button type="button" class="btn btn-ghost" id="refreshAlbum">Refresh</button>
+        <button type="button" class="btn btn-ghost" id="refreshAlbum">Обновить</button>
       </div>
       <div class="grid" id="albumGrid"></div>
-      <button type="button" class="btn btn-ghost" id="moreAlbum" style="width:100%;margin-top:12px;display:none">Load More</button>
+      <button type="button" class="btn btn-ghost" id="moreAlbum" style="width:100%;margin-top:12px;display:none">Загрузить ещё</button>
     </div>
   </section>
 </div>
@@ -553,8 +553,8 @@ input:focus{border-color:var(--mint)}
   <div id="modalBody" style="width:100%;display:flex;justify-content:center"></div>
   <div class="meta" id="modalCaption" style="margin-top:8px"></div>
   <div class="modal-actions">
-    <a class="btn" id="modalDownload" style="margin-top:0" download>Save to Phone</a>
-    <button type="button" class="btn btn-ghost" id="modalClose">Close</button>
+    <a class="btn" id="modalDownload" style="margin-top:0" download>Сохранить на телефон</a>
+    <button type="button" class="btn btn-ghost" id="modalClose">Закрыть</button>
   </div>
 </div>
 
@@ -587,7 +587,7 @@ input:focus{border-color:var(--mint)}
     const inp = $('discordTok');
     const isPw = inp.type === 'password';
     inp.type = isPw ? 'text' : 'password';
-    $('toggleTok').textContent = isPw ? 'Hide' : 'Show';
+    $('toggleTok').textContent = isPw ? 'Скрыть' : 'Показать';
   });
 
   let activeGame = { hasActiveGame: false, activeGameTitle: '' };
@@ -603,7 +603,7 @@ input:focus{border-color:var(--mint)}
         $('targetHero').disabled = false;
         $('targetLogo').disabled = false;
       } else {
-        $('gamePill').textContent = 'No game focused';
+        $('gamePill').textContent = 'Игра не выбрана';
         $('targetHero').disabled = true;
         $('targetLogo').disabled = true;
       }
@@ -620,7 +620,7 @@ input:focus{border-color:var(--mint)}
       discordToken: $('discordTok').value.trim()
     };
     if (!payload.sgdbApiKey && !payload.raUsername && !payload.raApiKey && !payload.discordToken) {
-      toast('Enter at least one key first.', true);
+      toast('Введите хотя бы один ключ.', true);
       return;
     }
     const btn = $('sendKeysBtn');
@@ -632,14 +632,14 @@ input:focus{border-color:var(--mint)}
         body: JSON.stringify(payload)
       });
       const j = await r.json();
-      if (!r.ok || !j.ok) throw new Error(j.error || 'Send failed');
-      toast(j.message || 'Keys sent to Switch!');
+      if (!r.ok || !j.ok) throw new Error(j.error || 'Ошибка отправки');
+      toast(j.message || 'Ключи отправлены на Switch!');
       $('sgdbKey').value = '';
       $('raUser').value = '';
       $('raKey').value = '';
       $('discordTok').value = '';
     } catch (err) {
-      toast(err.message || 'Failed to send keys', true);
+      toast(err.message || 'Не удалось отправить ключи', true);
     } finally {
       btn.disabled = false;
     }
@@ -668,14 +668,14 @@ input:focus{border-color:var(--mint)}
       const url = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Unsupported image format')); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Формат изображения не поддерживается')); };
       img.src = url;
     });
   }
 
   async function convertImage(file) {
     $('uploadBtn').disabled = true;
-    $('previewMeta').textContent = 'Converting image on phone...';
+    $('previewMeta').textContent = 'Обработка на телефоне...';
     $('previewBox').style.display = 'block';
     try {
       const src = await decodeToCanvasSource(file);
@@ -702,16 +702,16 @@ input:focus{border-color:var(--mint)}
       const mime = isLogo ? 'image/png' : 'image/jpeg';
       preparedExt = isLogo ? 'png' : 'jpg';
       preparedBlob = await new Promise((res, rej) =>
-        canvas.toBlob(b => b ? res(b) : rej(new Error('Canvas encode failed')), mime, isLogo ? undefined : 0.90)
+        canvas.toBlob(b => b ? res(b) : rej(new Error('Ошибка кодирования Canvas')), mime, isLogo ? undefined : 0.90)
       );
 
       $('previewImg').src = URL.createObjectURL(preparedBlob);
-      $('previewMeta').textContent = `${dw}×${dh} · ${preparedExt.toUpperCase()} · ${(preparedBlob.size / 1024).toFixed(0)} KB`;
+      $('previewMeta').textContent = `${dw}×${dh} · ${preparedExt.toUpperCase()} · ${(preparedBlob.size / 1024).toFixed(0)} КБ`;
       $('uploadBtn').disabled = false;
     } catch (err) {
       preparedBlob = null;
-      $('previewMeta').textContent = err.message || 'Could not convert image';
-      toast('Could not decode image', true);
+      $('previewMeta').textContent = err.message || 'Ошибка преобразования изображения';
+      toast('Не удалось открыть изображение', true);
     }
   }
 
@@ -726,7 +726,7 @@ input:focus{border-color:var(--mint)}
     if (!preparedBlob) return;
     const btn = $('uploadBtn');
     btn.disabled = true;
-    btn.textContent = 'Uploading...';
+    btn.textContent = 'Отправка...';
     try {
       const r = await fetch(base + `api/upload?target=${encodeURIComponent(uploadTarget)}&ext=${preparedExt}`, {
         method: 'POST',
@@ -734,18 +734,20 @@ input:focus{border-color:var(--mint)}
         body: preparedBlob
       });
       const j = await r.json();
-      if (!r.ok || !j.ok) throw new Error(j.error || 'Upload failed');
-      toast(j.message || 'Uploaded to Switch!');
+      if (!r.ok || !j.ok) throw new Error(j.error || 'Ошибка загрузки');
+      toast(j.message || 'Отправлено на Switch!');
     } catch (err) {
-      toast(err.message || 'Upload failed', true);
+      toast(err.message || 'Ошибка загрузки', true);
     } finally {
-      btn.textContent = 'Upload to Switch';
+      btn.textContent = 'Отправить на Switch';
       btn.disabled = !preparedBlob;
     }
   });
 
   let albumLoaded = false;
   let albumOffset = 0;
+  const fileForms = {one: 'файл', few: 'файла', many: 'файлов'};
+  const filePlural = new Intl.PluralRules('ru');
   let albumTotal = 0;
   const pageSize = 48;
 
@@ -753,16 +755,16 @@ input:focus{border-color:var(--mint)}
     if (reset) {
       albumOffset = 0;
       $('albumGrid').innerHTML = '';
-      $('albumCount').textContent = 'Loading captures...';
+      $('albumCount').textContent = 'Загрузка снимков и видео...';
     }
     try {
       const q = `offset=${albumOffset}&limit=${pageSize}` + (refreshFlag ? '&refresh=1' : '');
       const r = await fetch(base + 'api/album?' + q);
       const j = await r.json();
-      if (!r.ok) throw new Error(j.error || 'Album load failed');
+      if (!r.ok) throw new Error(j.error || 'Ошибка загрузки альбома');
       albumLoaded = true;
       albumTotal = j.total || 0;
-      $('albumCount').textContent = albumTotal === 0 ? 'No screenshots or clips found' : `${albumTotal} capture${albumTotal === 1 ? '' : 's'}`;
+      $('albumCount').textContent = albumTotal === 0 ? 'Нет снимков и видео' : `${albumTotal} ${fileForms[filePlural.select(albumTotal)]}`;
       const grid = $('albumGrid');
       (j.items || []).forEach(it => {
         const card = document.createElement('div');
@@ -788,8 +790,8 @@ input:focus{border-color:var(--mint)}
       albumOffset += (j.items || []).length;
       $('moreAlbum').style.display = (albumOffset < albumTotal) ? 'block' : 'none';
     } catch (err) {
-      $('albumCount').textContent = 'Failed to load album';
-      toast(err.message || 'Album error', true);
+      $('albumCount').textContent = 'Не удалось загрузить альбом';
+      toast(err.message || 'Ошибка альбома', true);
     }
   }
 
@@ -907,7 +909,7 @@ bool CompanionServer::start(const CompanionCallbacks& callbacks) {
     if (!queryLanIp(ip)) {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_status = CompanionStatus{};
-        m_status.lastError = "Switch is not connected to Wi-Fi / LAN.";
+        m_status.lastError = "Switch не подключена к Wi-Fi или LAN.";
         return false;
     }
 
@@ -939,7 +941,7 @@ bool CompanionServer::start(const CompanionCallbacks& callbacks) {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_status = CompanionStatus{};
         m_status.ipAddress = ip;
-        m_status.lastError = "Could not bind LAN server on ports 8090-8094.";
+        m_status.lastError = "Не удалось открыть порты 8090-8094 локального сервера.";
         return false;
     }
 
@@ -952,7 +954,7 @@ bool CompanionServer::start(const CompanionCallbacks& callbacks) {
         ::close(listenFd);
         std::lock_guard<std::mutex> lk(m_mutex);
         m_status = CompanionStatus{};
-        m_status.lastError = "Failed to generate QR code.";
+        m_status.lastError = "Не удалось создать QR-код.";
         return false;
     }
 
@@ -1414,7 +1416,7 @@ bool CompanionServer::streamFileWithRange(int fd, const std::string& path, const
                                           const std::string& downloadFilename, bool headOnly) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0 || st.st_size < 0) {
-        return sendJson(fd, 404, "{\"ok\":false,\"error\":\"File not found\"}");
+        return sendJson(fd, 404, "{\"ok\":false,\"error\":\"Файл не найден\"}");
     }
     const uint64_t totalLen = static_cast<uint64_t>(st.st_size);
     const ByteRange range = parseHttpByteRange(rangeHeader, totalLen);
@@ -1429,11 +1431,11 @@ bool CompanionServer::streamFileWithRange(int fd, const std::string& path, const
 
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) {
-        return sendJson(fd, 404, "{\"ok\":false,\"error\":\"Cannot open file\"}");
+        return sendJson(fd, 404, "{\"ok\":false,\"error\":\"Не удалось открыть файл\"}");
     }
     if (start > 0 && fseeko(fp, static_cast<off_t>(start), SEEK_SET) != 0) {
         std::fclose(fp);
-        return sendJson(fd, 500, "{\"ok\":false,\"error\":\"Seek failed\"}");
+        return sendJson(fd, 500, "{\"ok\":false,\"error\":\"Ошибка перемотки\"}");
     }
 
     std::string extra = "Accept-Ranges: bytes\r\n";
@@ -1598,9 +1600,9 @@ void CompanionServer::handleClient(int clientFd) {
     int parseErr = 0;
     if (!readHttpHeaders(clientFd, req, leftover, parseErr)) {
         if (parseErr == 431) {
-            sendJson(clientFd, 431, "{\"ok\":false,\"error\":\"Headers too large\"}");
+            sendJson(clientFd, 431, "{\"ok\":false,\"error\":\"Слишком большие заголовки\"}");
         } else if (parseErr == 400) {
-            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Malformed HTTP request\"}");
+            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверный HTTP-запрос\"}");
         }
         return;
     }
@@ -1610,7 +1612,7 @@ void CompanionServer::handleClient(int clientFd) {
         try {
             contentLength = static_cast<size_t>(std::stoull(it->second));
         } catch (...) {
-            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid Content-Length\"}");
+            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверное значение Content-Length\"}");
             return;
         }
     }
@@ -1656,7 +1658,7 @@ void CompanionServer::dispatchRequest(int clientFd, HttpRequest& req,
             ++m_status.badTokenCount;
             if (m_status.badTokenCount >= kMaxBadTokenGuesses) {
                 m_status.autoStopped = true;
-                m_status.lastError = "Auto-stopped after 40 invalid token attempts.";
+                m_status.lastError = "Автоостановка после 40 неверных токенов.";
                 hitLimit = true;
             }
         }
@@ -1664,7 +1666,7 @@ void CompanionServer::dispatchRequest(int clientFd, HttpRequest& req,
         if (hitLimit) {
             CompanionEvent ev;
             ev.type = CompanionEvent::Type::ServerStopped;
-            ev.summary = "Companion auto-stopped after too many invalid token attempts.";
+            ev.summary = "Сервер остановлен из-за слишком большого числа неверных токенов.";
             pushEvent(std::move(ev));
             m_stop.store(true, std::memory_order_release);
         }
@@ -1697,13 +1699,13 @@ void CompanionServer::dispatchRequest(int clientFd, HttpRequest& req,
     }
     if (subPath == "/api/keys" && req.method == "POST") {
         if (contentLength > kMaxJsonBodyBytes) {
-            sendJson(clientFd, 413, "{\"ok\":false,\"error\":\"Keys payload too large\"}");
+            sendJson(clientFd, 413, "{\"ok\":false,\"error\":\"Данные ключей слишком велики\"}");
             return;
         }
         int bodyErr = 0;
         if (!readHttpBody(clientFd, req, leftover, contentLength, bodyErr)) {
-            if (bodyErr == 408) sendJson(clientFd, 408, "{\"ok\":false,\"error\":\"Request body timeout\"}");
-            else if (bodyErr == 503) sendJson(clientFd, 503, "{\"ok\":false,\"error\":\"Out of memory\"}");
+            if (bodyErr == 408) sendJson(clientFd, 408, "{\"ok\":false,\"error\":\"Время получения данных истекло\"}");
+            else if (bodyErr == 503) sendJson(clientFd, 503, "{\"ok\":false,\"error\":\"Недостаточно памяти\"}");
             return;
         }
         handleApiKeys(clientFd, req);
@@ -1711,19 +1713,19 @@ void CompanionServer::dispatchRequest(int clientFd, HttpRequest& req,
     }
     if (subPath == "/api/upload" && req.method == "POST") {
         if (contentLength > kMaxUploadBodyBytes) {
-            sendJson(clientFd, 413, "{\"ok\":false,\"error\":\"Upload exceeds 12 MB limit\"}");
+            sendJson(clientFd, 413, "{\"ok\":false,\"error\":\"Файл больше 12 МБ\"}");
             return;
         }
         // Validate upload target query before allocating/reading up to 12 MiB (H-21).
         const std::string target = toLowerAscii(getQueryParam(req.query, "target"));
         if (target != "home" && target != "lock" && target != "hero" && target != "logo") {
-            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid upload target\"}");
+            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверное назначение загрузки\"}");
             return;
         }
         int bodyErr = 0;
         if (!readHttpBody(clientFd, req, leftover, contentLength, bodyErr)) {
-            if (bodyErr == 408) sendJson(clientFd, 408, "{\"ok\":false,\"error\":\"Upload timed out\"}");
-            else if (bodyErr == 503) sendJson(clientFd, 503, "{\"ok\":false,\"error\":\"Out of memory\"}");
+            if (bodyErr == 408) sendJson(clientFd, 408, "{\"ok\":false,\"error\":\"Время загрузки истекло\"}");
+            else if (bodyErr == 503) sendJson(clientFd, 503, "{\"ok\":false,\"error\":\"Недостаточно памяти\"}");
             return;
         }
         handleApiUpload(clientFd, req);
@@ -1742,7 +1744,7 @@ void CompanionServer::dispatchRequest(int clientFd, HttpRequest& req,
         return;
     }
 
-    sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Not found\"}");
+    sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Не найдено\"}");
 }
 
 void CompanionServer::handleApiStatus(int clientFd) {
@@ -1765,13 +1767,13 @@ void CompanionServer::handleApiStatus(int clientFd) {
 
 void CompanionServer::handleApiKeys(int clientFd, const HttpRequest& req) {
     if (req.body.empty()) {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Empty payload\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Нет данных\"}");
         return;
     }
     try {
         auto j = nlohmann::json::parse(req.body.begin(), req.body.end());
         if (!j.is_object()) {
-            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
+            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверный JSON\"}");
             return;
         }
 
@@ -1791,16 +1793,16 @@ void CompanionServer::handleApiKeys(int clientFd, const HttpRequest& req) {
         };
 
         pullStr("sgdbApiKey", ev.hasSgdbApiKey, ev.sgdbApiKey, "SteamGridDB");
-        pullStr("raUsername", ev.hasRaUsername, ev.raUsername, "RA User");
-        pullStr("raApiKey", ev.hasRaApiKey, ev.raApiKey, "RA Key");
+        pullStr("raUsername", ev.hasRaUsername, ev.raUsername, "Имя RA");
+        pullStr("raApiKey", ev.hasRaApiKey, ev.raApiKey, "Ключ RA");
         pullStr("discordToken", ev.hasDiscordToken, ev.discordToken, "Discord");
 
         if (updatedNames.empty()) {
-            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"No non-empty keys supplied\"}");
+            sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Нет заполненных полей\"}");
             return;
         }
 
-        std::string summary = "Received keys: ";
+        std::string summary = "Получены ключи: ";
         for (size_t i = 0; i < updatedNames.size(); ++i) {
             if (i > 0) summary += ", ";
             summary += updatedNames[i];
@@ -1811,24 +1813,24 @@ void CompanionServer::handleApiKeys(int clientFd, const HttpRequest& req) {
         nlohmann::json resp{{"ok", true}, {"message", summary}};
         sendJson(clientFd, 200, resp.dump());
     } catch (...) {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid JSON syntax\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Ошибка синтаксиса JSON\"}");
     }
 }
 
 void CompanionServer::handleApiUpload(int clientFd, const HttpRequest& req) {
     const std::string target = toLowerAscii(getQueryParam(req.query, "target"));
     if (target != "home" && target != "lock" && target != "hero" && target != "logo") {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid upload target\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверное назначение загрузки\"}");
         return;
     }
     if (req.body.size() < 16 || req.body.size() > kMaxUploadBodyBytes) {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid image payload size\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверный размер изображения\"}");
         return;
     }
 
     const char* ext = detectImageExtension(req.body.data(), req.body.size());
     if (!ext) {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Only JPEG and PNG images are accepted\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Допустимы только JPEG и PNG\"}");
         return;
     }
 
@@ -1842,7 +1844,7 @@ void CompanionServer::handleApiUpload(int clientFd, const HttpRequest& req) {
     }
 
     if ((target == "hero" || target == "logo") && activeKey.empty()) {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"No game is currently focused on Switch\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"На Switch не выбрана игра\"}");
         return;
     }
 
@@ -1856,26 +1858,26 @@ void CompanionServer::handleApiUpload(int clientFd, const HttpRequest& req) {
     if (target == "home") {
         baseNoExt = std::string(kWallpapersDir) + "/home_wallpaper";
         ev.type = CompanionEvent::Type::WallpaperUploaded;
-        ev.summary = "Updated HOME wallpaper from phone";
+        ev.summary = "Обои HOME обновлены с телефона";
     } else if (target == "lock") {
         baseNoExt = std::string(kWallpapersDir) + "/lock_wallpaper";
         ev.type = CompanionEvent::Type::LockScreenUploaded;
-        ev.summary = "Updated Lock Screen wallpaper from phone";
+        ev.summary = "Обои экрана блокировки обновлены с телефона";
     } else if (target == "hero") {
         baseNoExt = std::string(kCustomArtDir) + "/" + sanitizeKeyForFs(activeKey) + "/hero";
         ev.type = CompanionEvent::Type::GameHeroUploaded;
-        ev.summary = "Updated custom Hero for " + (activeTitle.empty() ? activeKey : activeTitle);
+        ev.summary = "Обновлён фон: " + (activeTitle.empty() ? activeKey : activeTitle);
     } else {
         baseNoExt = std::string(kCustomArtDir) + "/" + sanitizeKeyForFs(activeKey) + "/logo";
         ev.type = CompanionEvent::Type::GameLogoUploaded;
-        ev.summary = "Updated custom Logo for " + (activeTitle.empty() ? activeKey : activeTitle);
+        ev.summary = "Обновлён логотип: " + (activeTitle.empty() ? activeKey : activeTitle);
     }
     dstPath = baseNoExt + ext;
 
     std::string bakPath;
     bool hadExisting = false;
     if (!writeBytesAtomic(dstPath, req.body.data(), req.body.size(), &bakPath, &hadExisting)) {
-        sendJson(clientFd, 500, "{\"ok\":false,\"error\":\"Failed to save image to microSD\"}");
+        sendJson(clientFd, 500, "{\"ok\":false,\"error\":\"Не удалось сохранить изображение на microSD\"}");
         return;
     }
 
@@ -1896,7 +1898,7 @@ void CompanionServer::handleApiUpload(int clientFd, const HttpRequest& req) {
             fs::rename(bakPath, dstPath, rbEc);
         }
         switchu::commitSdCard("companion_upload_rollback");
-        sendJson(clientFd, 500, "{\"ok\":false,\"error\":\"Failed to commit image to microSD\"}");
+        sendJson(clientFd, 500, "{\"ok\":false,\"error\":\"Не удалось завершить запись изображения на microSD\"}");
         return;
     }
     if (hadExisting && !bakPath.empty()) {
@@ -2060,7 +2062,7 @@ void CompanionServer::ensureAlbumScanned(bool forceRefresh) {
                             e.timeLabel = tBuf;
                         } else {
                             e.sortKey = fn;
-                            e.dateLabel = isVid ? "Video" : "Capture";
+                            e.dateLabel = isVid ? "Видео" : "Снимок";
                         }
                         m_album.push_back(std::move(e));
                         if (m_album.size() >= 2000) break;
@@ -2126,7 +2128,7 @@ void CompanionServer::handleApiAlbumThumb(int clientFd, const HttpRequest& req) 
     try {
         idx = static_cast<size_t>(std::stoull(getQueryParam(req.query, "id")));
     } catch (...) {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid id\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверный ID\"}");
         return;
     }
 
@@ -2134,7 +2136,7 @@ void CompanionServer::handleApiAlbumThumb(int clientFd, const HttpRequest& req) 
     {
         std::lock_guard<std::mutex> lk(m_albumMutex);
         if (idx >= m_album.size()) {
-            sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Capture not found\"}");
+            sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Файл альбома не найден\"}");
             return;
         }
         entry = m_album[idx];
@@ -2201,7 +2203,7 @@ void CompanionServer::handleApiAlbumThumb(int clientFd, const HttpRequest& req) 
         return;
     }
 
-    sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Thumbnail unavailable\"}");
+    sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Миниатюра недоступна\"}");
 }
 
 void CompanionServer::handleApiAlbumMedia(int clientFd, const HttpRequest& req) {
@@ -2211,7 +2213,7 @@ void CompanionServer::handleApiAlbumMedia(int clientFd, const HttpRequest& req) 
     try {
         idx = static_cast<size_t>(std::stoull(getQueryParam(req.query, "id")));
     } catch (...) {
-        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Invalid id\"}");
+        sendJson(clientFd, 400, "{\"ok\":false,\"error\":\"Неверный ID\"}");
         return;
     }
 
@@ -2219,7 +2221,7 @@ void CompanionServer::handleApiAlbumMedia(int clientFd, const HttpRequest& req) 
     {
         std::lock_guard<std::mutex> lk(m_albumMutex);
         if (idx >= m_album.size()) {
-            sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Capture not found\"}");
+            sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Файл альбома не найден\"}");
             return;
         }
         entry = m_album[idx];
@@ -2313,7 +2315,7 @@ void CompanionServer::handleApiAlbumMedia(int clientFd, const HttpRequest& req) 
         }
     }
 
-    sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Media file unavailable\"}");
+    sendJson(clientFd, 404, "{\"ok\":false,\"error\":\"Медиафайл недоступен\"}");
 }
 
 } // namespace chrysalis

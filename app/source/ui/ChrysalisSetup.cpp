@@ -15,40 +15,40 @@ constexpr float kScreenH   = 720.f;
 constexpr int   kStepCount = 6; // 0=Profile, 1=Discord, 2=Layout+Theme, 3=Logos+Folders, 4=Extras, 5=Ready
 
 constexpr const char* kStepLabels[kStepCount] = {
-    "Profile",
+    "Профиль",
     "Discord",
-    "Layout",
-    "Logos",
-    "Extras",
-    "Ready",
+    "Вид",
+    "Логотипы",
+    "Прочее",
+    "Готово",
 };
 
 const char* layoutTitle(HomeLayoutMode m) {
     switch (m) {
-        case HomeLayoutMode::HeroShelf:    return "Hero Shelf";
-        case HomeLayoutMode::FullGrid:     return "Full Grid";
-        case HomeLayoutMode::CinemaCovers: return "Cover Flow";
-        case HomeLayoutMode::DeckStage:    return "PlayStation Top";
-        default:                           return "Hero Shelf";
+        case HomeLayoutMode::HeroShelf:    return "Баннер и панель";
+        case HomeLayoutMode::FullGrid:     return "Сетка";
+        case HomeLayoutMode::CinemaCovers: return "Карусель";
+        case HomeLayoutMode::DeckStage:    return "PlayStation сверху";
+        default:                           return "Баннер и панель";
     }
 }
 
 const char* layoutSubtitle(HomeLayoutMode m) {
     switch (m) {
-        case HomeLayoutMode::HeroShelf:    return "Hero art + sleek shelf";
-        case HomeLayoutMode::FullGrid:     return "3DS / Wii U icon grid";
-        case HomeLayoutMode::CinemaCovers: return "Portrait 2:3 box art";
-        case HomeLayoutMode::DeckStage:    return "Top ribbon + stage";
+        case HomeLayoutMode::HeroShelf:    return "Фон и ряд игр";
+        case HomeLayoutMode::FullGrid:     return "Сетка 3DS / Wii U";
+        case HomeLayoutMode::CinemaCovers: return "Обложки 2:3";
+        case HomeLayoutMode::DeckStage:    return "Лента сверху и фон";
         default:                           return "";
     }
 }
 
 const char* visualModeName(VisualMode m) {
     switch (m) {
-        case VisualMode::Light:        return "Light Porcelain";
-        case VisualMode::Dark:         return "Dark Slate";
-        case VisualMode::FrostedGlass: return "Frosted Glass";
-        default:                       return "Light Porcelain";
+        case VisualMode::Light:        return "Светлый фарфор";
+        case VisualMode::Dark:         return "Тёмный сланец";
+        case VisualMode::FrostedGlass: return "Матовое стекло";
+        default:                       return "Светлый фарфор";
     }
 }
 
@@ -196,7 +196,7 @@ void ChrysalisApp::handleSetupWizardInput(const NavDirs& nav, float dt) {
         m_setupQrStarted = false;
         m_audio.play(SoundId::GiftUnwrap);
         triggerHapticTick(0.09f, 18);
-        showToast("Discord connected as " + m_discord.myName() + "!", 2.4f);
+        showToast("Вход в Discord: " + m_discord.myName() + "!", 2.4f);
         m_setupStep = 2;
         m_setupStepAnim = 0.f;
         m_setupCursor = static_cast<int>(m_cfg.layoutMode);
@@ -338,7 +338,7 @@ void ChrysalisApp::handleSetupWizardInput(const NavDirs& nav, float dt) {
     if (in.isDown(nxui::Button::Plus)) {
         m_audio.play(SoundId::Select);
         closeSetupWizard(true);
-        showToast("Welcome to Chrysalis-NX! Re-run setup anytime in Settings.", 2.4f);
+        showToast("Добро пожаловать в Chrysalis-NX! Повторный запуск мастера — в настройках.", 2.4f);
         return;
     }
 
@@ -348,7 +348,7 @@ void ChrysalisApp::handleSetupWizardInput(const NavDirs& nav, float dt) {
         if (m_setupSkipBtnRect.width > 1.f && m_setupSkipBtnRect.expanded(4.f).contains(tx, ty)) {
             m_audio.play(SoundId::Select);
             closeSetupWizard(true);
-            showToast("Setup skipped — re-run anytime in Settings.", 2.2f);
+            showToast("Мастер пропущен. Его можно открыть в настройках.", 2.2f);
             return;
         }
         if (m_setupBackBtnRect.width > 1.f && m_setupBackBtnRect.expanded(4.f).contains(tx, ty)) {
@@ -369,7 +369,7 @@ void ChrysalisApp::handleSetupWizardInput(const NavDirs& nav, float dt) {
                 m_audio.play(SoundId::Launch);
                 triggerHapticTick(0.09f, 18);
                 closeSetupWizard(true);
-                showToast("Welcome to Chrysalis-NX!", 2.2f);
+                showToast("Добро пожаловать в Chrysalis-NX!", 2.2f);
             }
             return;
         }
@@ -654,7 +654,7 @@ void ChrysalisApp::handleSetupWizardInput(const NavDirs& nav, float dt) {
                 m_audio.play(SoundId::Launch);
                 triggerHapticTick(0.09f, 18);
                 closeSetupWizard(true);
-                showToast("Welcome to Chrysalis-NX!", 2.2f);
+                showToast("Добро пожаловать в Chrysalis-NX!", 2.2f);
             }
             break;
         }
@@ -680,14 +680,14 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
     // ── Top Floating Header: Brand Pill | 5-Step Progress Dots | Skip Pill ───
     {
-        const nxui::Vec2 bsz = m_fonts.small.measure("Chrysalis-NX Setup");
+        const nxui::Vec2 bsz = m_fonts.small.measure("Настройка Chrysalis-NX");
         const nxui::Rect brandPill{36.f, 22.f, std::max(216.f, bsz.x + 56.f), 40.f};
         draw::drawShadow(ren, brandPill, 20.f, pal.isDark ? 0.25f : 0.10f);
         ren.drawRoundedRect(brandPill, pal.surfacePill, 20.f);
         ren.drawRoundedRectOutline(brandPill, pal.surfacePillBorder, 20.f, 1.f);
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kSparkle,
                                 {brandPill.x + 22.f, brandPill.center().y}, pal.accentMint, 19.f);
-        ren.drawText("Chrysalis-NX Setup",
+        ren.drawText("Настройка Chrysalis-NX",
                      {brandPill.x + 38.f, brandPill.center().y - bsz.y * 0.5f - 0.5f},
                      &m_fonts.small, pal.textPrimary);
     }
@@ -722,7 +722,7 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
     // Top-right Skip Setup pill (dynamically sized from measured text so zero clipping)
     {
-        const nxui::Vec2 ssz = m_fonts.small.measure("Skip Setup");
+        const nxui::Vec2 ssz = m_fonts.small.measure("Пропустить");
         const float skipW = std::max(150.f, ssz.x + 58.f);
         m_setupSkipBtnRect = {kScreenW - 36.f - skipW, 22.f, skipW, 40.f};
         draw::drawShadow(ren, m_setupSkipBtnRect, 20.f, pal.isDark ? 0.25f : 0.10f);
@@ -730,7 +730,7 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         ren.drawRoundedRectOutline(m_setupSkipBtnRect, pal.surfacePillBorder, 20.f, 1.f);
         const float chipW = draw::drawButtonChip(ren, m_setupSkipBtnRect.x + 12.f,
                                                  m_setupSkipBtnRect.center().y, "+", pal, m_fonts);
-        ren.drawText("Skip Setup",
+        ren.drawText("Пропустить",
                      {m_setupSkipBtnRect.x + 18.f + chipW, m_setupSkipBtnRect.center().y - ssz.y * 0.5f - 0.5f},
                      &m_fonts.small, pal.textSecondary);
     }
@@ -753,8 +753,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
     if (m_setupStep == 0) {
         // ── STEP 0: DEFAULT USER PROFILE ─────────────────────────────────────
-        drawStepHeading("Welcome to Chrysalis-NX",
-                        "Choose your default Switch profile (or choose Ask Every Time).");
+        drawStepHeading("Добро пожаловать в Chrysalis-NX",
+                        "Выберите основной профиль Switch или «Всегда спрашивать».");
 
         const auto& accs = m_sys.accounts();
         const int shownAccs = std::min<int>(static_cast<int>(accs.size()), 6);
@@ -801,26 +801,26 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
                                         avR.center(), pal.badgeSessions, avSize * 0.48f);
             }
 
-            const std::string name = isAskCard ? "Ask Every Time" : accs[i].nickname;
+            const std::string name = isAskCard ? "Всегда спрашивать" : accs[i].nickname;
             const std::string fit = draw::ellipsize(name, m_fonts.body, dr.width - 18.f);
             const nxui::Vec2 nsz = m_fonts.body.measure(fit);
             ren.drawText(fit, {dr.center().x - nsz.x * 0.5f, avR.bottom() + 18.f},
                          &m_fonts.body, pal.textPrimary);
 
-            const char* sub = isAskCard ? "Pick per launch" : (isCurrent ? "Current Default" : "Press A to pick");
+            const char* sub = isAskCard ? "При запуске" : (isCurrent ? "Основной" : "A — выбрать");
             const nxui::Vec2 ssz = m_fonts.micro.measure(sub);
             ren.drawText(sub, {dr.center().x - ssz.x * 0.5f, avR.bottom() + 44.f},
                          &m_fonts.micro, isCurrent ? pal.accentMint : pal.textMuted);
         }
 
-        const char* foot = "Games launch straight into your default profile — change anytime in Settings.";
+        const char* foot = "Игры будут запускаться с основным профилем. Его можно сменить в настройках.";
         const nxui::Vec2 fsz = m_fonts.micro.measure(foot);
         ren.drawText(foot, {card.center().x - fsz.x * 0.5f, card.bottom() - 40.f}, &m_fonts.micro, pal.textMuted);
 
     } else if (m_setupStep == 1) {
         // ── STEP 1: DISCORD SETUP (OPTIONAL + 1-TAP SKIP!) ───────────────────
-        drawStepHeading("Connect Discord (Optional)",
-                        "See friends online, receive DM alerts, and share Now Playing from your Switch.");
+        drawStepHeading("Подключить Discord (по желанию)",
+                        "Смотрите, кто в сети, получайте уведомления и показывайте друзьям, во что играете.");
 
         const bool signedIn = (m_discord.state() == DiscordService::State::Ready);
         if (signedIn) {
@@ -835,11 +835,11 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
                 draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kCheckCircle,
                                         {okCard.center().x, okCard.y + 66.f}, nxui::Color::white(), 32.f);
             }
-            const std::string connTxt = "Signed in as " + m_discord.myName();
+            const std::string connTxt = "Вы вошли как " + m_discord.myName();
             const nxui::Vec2 csz = m_fonts.heading.measure(connTxt);
             ren.drawText(connTxt, {okCard.center().x - csz.x * 0.5f, okCard.y + 116.f},
                          &m_fonts.heading, pal.textPrimary);
-            const char* sub = "Press A or tap Continue to choose your HOME layout!";
+            const char* sub = "Нажмите A или «Продолжить» для выбора вида HOME";
             const nxui::Vec2 ssz = m_fonts.small.measure(sub);
             ren.drawText(sub, {okCard.center().x - ssz.x * 0.5f, okCard.y + 158.f},
                          &m_fonts.small, pal.accentMint);
@@ -876,22 +876,22 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
                 draw::drawUiIconContain(ren, draw::UiIconId::BrandDiscord,
                                         {qrBox.center().x - 16.f, qrBox.center().y - 34.f, 32.f, 32.f},
                                         nxui::Color::white());
-                const char* waitTxt = "Signing in...";
+                const char* waitTxt = "Вход...";
                 const nxui::Vec2 wsz = m_fonts.small.measure(waitTxt);
                 ren.drawText(waitTxt, {qrBox.center().x - wsz.x * 0.5f, qrBox.center().y + 22.f},
                              &m_fonts.small, nxui::Color(0x283044FFu));
             } else if (dState == DiscordService::State::Failed || dState == DiscordService::State::SignedOut) {
-                const char* errHdr = (dState == DiscordService::State::Failed) ? "Connection Failed" : "QR Code Expired";
+                const char* errHdr = (dState == DiscordService::State::Failed) ? "Ошибка подключения" : "Срок QR-кода истёк";
                 const nxui::Vec2 esz = m_fonts.body.measure(errHdr);
                 ren.drawText(errHdr, {qrBox.center().x - esz.x * 0.5f, qrBox.center().y - 24.f},
                              &m_fonts.body, nxui::Color(0xD93B4EFFu));
-                const std::string detail = m_discord.error().empty() ? "Check Wi-Fi and press A to retry" : m_discord.error();
+                const std::string detail = m_discord.error().empty() ? "Проверьте Wi-Fi и нажмите A для повтора" : m_discord.error();
                 const std::string fitD = draw::ellipsize(detail, m_fonts.micro, qrBox.width - 28.f);
                 const nxui::Vec2 dsz = m_fonts.micro.measure(fitD);
                 ren.drawText(fitD, {qrBox.center().x - dsz.x * 0.5f, qrBox.center().y + 8.f},
                              &m_fonts.micro, nxui::Color(0x4A5368FFu));
             } else {
-                const char* waitTxt = "Generating QR Code...";
+                const char* waitTxt = "Создание QR-кода...";
                 const nxui::Vec2 wsz = m_fonts.small.measure(waitTxt);
                 ren.drawText(waitTxt, {qrBox.center().x - wsz.x * 0.5f, qrBox.center().y - wsz.y * 0.5f},
                              &m_fonts.small, nxui::Color(0x283044FFu));
@@ -899,19 +899,19 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
             const float rx = qrBox.right() + 48.f;
             float ry = card.y + 148.f;
-            ren.drawText("Scan with Discord Mobile", {rx, ry}, &m_fonts.heading, pal.textPrimary);
+            ren.drawText("Сканируйте через Discord", {rx, ry}, &m_fonts.heading, pal.textPrimary);
             ry += 42.f;
-            ren.drawText("1. Open Discord on your phone", {rx, ry}, &m_fonts.body, pal.textSecondary); ry += 32.f;
-            ren.drawText("2. Tap You  ->  Settings  ->  Scan QR Code", {rx, ry}, &m_fonts.body, pal.textSecondary); ry += 32.f;
-            ren.drawText("3. Confirm sign-in (we'll advance automatically!)", {rx, ry}, &m_fonts.body, pal.textSecondary); ry += 42.f;
+            ren.drawText("1. Откройте Discord на телефоне", {rx, ry}, &m_fonts.body, pal.textSecondary); ry += 32.f;
+            ren.drawText("2. «Вы» → «Настройки» → «Сканировать QR-код»", {rx, ry}, &m_fonts.body, pal.textSecondary); ry += 32.f;
+            ren.drawText("3. Подтвердите вход для перехода дальше", {rx, ry}, &m_fonts.body, pal.textSecondary); ry += 42.f;
 
             std::string stTxt = (dState == DiscordService::State::Failed && !m_discord.error().empty())
                 ? m_discord.error()
                 : m_discord.qrStatus();
             if (stTxt.empty()) {
                 stTxt = (dState == DiscordService::State::Connecting)
-                    ? "Connecting to Discord..."
-                    : "Waiting for Discord phone scan...";
+                    ? "Подключение к Discord..."
+                    : "Ожидание сканирования в Discord...";
             }
             ren.drawText(draw::ellipsize(stTxt, m_fonts.small, 470.f), {rx, ry}, &m_fonts.small,
                          (dState == DiscordService::State::Failed) ? nxui::Color(0xFF6B7AFFu) : nxui::Color(0x7B88FFFFu));
@@ -921,8 +921,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             if (dState == DiscordService::State::Failed || dState == DiscordService::State::SignedOut) {
                 m_setupCardRects[0] = {btnX, ry, 174.f, 42.f};
                 ren.drawRoundedRect(m_setupCardRects[0], nxui::Color(0x5865F2FFu), 21.f);
-                const nxui::Vec2 rsz = m_fonts.small.measure("Retry QR (A)");
-                ren.drawText("Retry QR (A)",
+                const nxui::Vec2 rsz = m_fonts.small.measure("Новый код (A)");
+                ren.drawText("Новый код (A)",
                              {m_setupCardRects[0].center().x - rsz.x * 0.5f,
                               m_setupCardRects[0].center().y - rsz.y * 0.5f - 0.5f},
                              &m_fonts.small, nxui::Color::white());
@@ -931,8 +931,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             m_setupCardRects[1] = {btnX, ry, 210.f, 42.f};
             ren.drawRoundedRect(m_setupCardRects[1], pal.surfacePill, 21.f);
             ren.drawRoundedRectOutline(m_setupCardRects[1], pal.surfacePillBorder, 21.f, 1.3f);
-            const nxui::Vec2 sksz = m_fonts.small.measure("Skip for Now (X)");
-            ren.drawText("Skip for Now (X)",
+            const nxui::Vec2 sksz = m_fonts.small.measure("Пропустить (X)");
+            ren.drawText("Пропустить (X)",
                          {m_setupCardRects[1].center().x - sksz.x * 0.5f,
                           m_setupCardRects[1].center().y - sksz.y * 0.5f - 0.5f},
                          &m_fonts.small, pal.textPrimary);
@@ -966,9 +966,9 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
                     draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kChevron, ic, pal.accentMint, 34.f);
                 }
 
-                const char* title = (i == 0) ? "Sign In with QR Code" : "Skip for Now";
-                const char* desc1 = (i == 0) ? "Scan with the Discord phone app" : "Jump straight into Chrysalis";
-                const char* desc2 = (i == 0) ? "Requires an active Wi-Fi connection" : "Sign in anytime by pressing [L] on HOME";
+                const char* title = (i == 0) ? "Войти по QR-коду" : "Пропустить";
+                const char* desc1 = (i == 0) ? "Сканируйте в Discord на телефоне" : "Перейти к Chrysalis";
+                const char* desc2 = (i == 0) ? "Нужно подключение к Wi-Fi" : "Войти можно позже кнопкой [L] на HOME";
 
                 const nxui::Vec2 tsz = m_fonts.heading.measure(title);
                 ren.drawText(title, {dr.center().x - tsz.x * 0.5f, dr.y + 120.f}, &m_fonts.heading, pal.textPrimary);
@@ -981,11 +981,11 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
     } else if (m_setupStep == 2) {
         // ── STEP 2: HOME LAYOUT + LIVE VISUAL THEME ──────────────────────────
-        drawStepHeading("Pick Your HOME Layout", nullptr);
+        drawStepHeading("Выберите вид HOME", nullptr);
 
         // Prominent native-glyph tip pill telling the user they can press X anytime!
         {
-            const char* tipText = "You can switch layouts anytime on HOME by pressing X!";
+            const char* tipText = "Вид можно сменить кнопкой X на HOME";
             const nxui::Vec2 tsz = m_fonts.small.measure(tipText);
             const float pw = tsz.x + 62.f;
             const nxui::Rect pill{card.center().x - pw * 0.5f, card.y + 72.f, pw, 32.f};
@@ -1030,8 +1030,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             if (sel) {
                 const nxui::Rect b{dr.center().x - 38.f, dr.bottom() - 28.f, 76.f, 20.f};
                 ren.drawRoundedRect(b, pal.accentMint, 10.f);
-                const nxui::Vec2 bsz = m_fonts.micro.measure("SELECTED");
-                ren.drawText("SELECTED", {b.center().x - bsz.x * 0.5f, b.center().y - bsz.y * 0.5f - 0.5f},
+                const nxui::Vec2 bsz = m_fonts.micro.measure("ВЫБРАНО");
+                ren.drawText("ВЫБРАНО", {b.center().x - bsz.x * 0.5f, b.center().y - bsz.y * 0.5f - 0.5f},
                              &m_fonts.micro, nxui::Color::white());
             }
         }
@@ -1043,10 +1043,10 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         // Left: Visual Theme (Light / Dark / Glass)
         {
             const float lx = card.x + 42.f;
-            ren.drawText("Visual Theme  (Up / Down):", {lx, ctrlLblY}, &m_fonts.small, pal.textSecondary);
+            ren.drawText("Тема (↑ / ↓):", {lx, ctrlLblY}, &m_fonts.small, pal.textSecondary);
             const float pw = 168.f, ph = 44.f, pgap = 12.f;
             const uint32_t vGlyphs[3] = {draw::icon::kSun, draw::icon::kMoon, draw::icon::kBlur};
-            const char* vShort[3] = {"Light", "Dark", "Glass"};
+            const char* vShort[3] = {"Светлая", "Тёмная", "Стекло"};
             for (int v = 0; v < 3; ++v) {
                 const VisualMode vm = static_cast<VisualMode>(v);
                 const nxui::Rect pr{lx + static_cast<float>(v) * (pw + pgap), ctrlPillY, pw, ph};
@@ -1065,9 +1065,9 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         // Right: Bottom Dock Icons (New Sculpted Glossy vs Classic Minimal Old) with live rendered dock pods!
         {
             const float rx = card.x + 596.f;
-            ren.drawText("Bottom Dock Icons  (ZL / ZR):", {rx, ctrlLblY}, &m_fonts.small, pal.textSecondary);
+            ren.drawText("Значки панели (ZL / ZR):", {rx, ctrlLblY}, &m_fonts.small, pal.textSecondary);
             const float dw = 212.f, dh = 44.f, dgap = 16.f;
-            const char* dLabels[2] = {"New Glossy", "Classic Old"};
+            const char* dLabels[2] = {"Глянец", "Классика"};
             const draw::DockRenderSlot sampleA{DockAction::Snapshots, "", nullptr};
             const draw::DockRenderSlot sampleB{DockAction::Settings,  "", nullptr};
             for (int d = 0; d < 2; ++d) {
@@ -1089,8 +1089,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
     } else if (m_setupStep == 3) {
         // ── STEP 3: LIVE VISUAL PLATFORM LOGO STYLE & FOLDER COVER PICKER ───
-        drawStepHeading("Platform Logos & Folder Covers",
-                        "Left / Right picks logos  •  Y hides or shows logos on game icons  •  Up / Down flips folder covers.");
+        drawStepHeading("Логотипы и обложки папок",
+                        "← / → — логотипы  •  Y — показать или скрыть на значках  •  ↑ / ↓ — обложки папок");
 
         // Live Interactive Preview Stage (uses REAL active atlas & draw helpers!)
         const nxui::Rect stage{card.x + 42.f, card.y + 106.f, card.width - 84.f, 152.f};
@@ -1100,13 +1100,13 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         // Column 1: Live Hero Platform Pills + Toggleable Tile Logos
         {
             const float c1x = stage.x + 22.f;
-            ren.drawText("Hero & Tile Logos", {c1x, stage.y + 12.f}, &m_fonts.micro, pal.textMuted);
+            ren.drawText("На фоне и плитках", {c1x, stage.y + 12.f}, &m_fonts.micro, pal.textMuted);
             // Interactive toggle pill to show/hide console logos on game icons (Y or Tap!)
             const nxui::Rect togR{stage.x + 164.f, stage.y + 7.f, 156.f, 24.f};
             m_setupSubRects[4] = togR;
             ren.drawRoundedRect(togR, m_cfg.showPlatformBadges ? pal.accentMint : pal.surfacePill, 12.f);
             ren.drawRoundedRectOutline(togR, m_cfg.showPlatformBadges ? pal.accentMint : pal.surfacePillBorder, 12.f, 1.1f);
-            const char* togLbl = m_cfg.showPlatformBadges ? "Y  Icon Logos: On" : "Y  Icon Logos: Off";
+            const char* togLbl = m_cfg.showPlatformBadges ? "Y  Лого: вкл." : "Y  Лого: выкл.";
             const nxui::Vec2 tsz = m_fonts.micro.measure(togLbl);
             ren.drawText(togLbl, {togR.center().x - tsz.x * 0.5f, togR.center().y - tsz.y * 0.5f - 0.5f},
                          &m_fonts.micro, m_cfg.showPlatformBadges ? nxui::Color::white() : pal.textSecondary);
@@ -1128,18 +1128,18 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
                 const nxui::Rect offR{c1x, by - 3.f, 290.f, 26.f};
                 ren.drawRoundedRect(offR, pal.surfacePill, 13.f);
                 ren.drawRoundedRectOutline(offR, pal.cardDivider, 13.f, 1.f);
-                const std::string offTxt = draw::ellipsize("Hidden on game icons (clean icons only)",
+                const std::string offTxt = draw::ellipsize("Без логотипов на значках",
                                                            m_fonts.micro, offR.width - 16.f);
                 const nxui::Vec2 osz = m_fonts.micro.measure(offTxt);
                 ren.drawText(offTxt, {offR.center().x - osz.x * 0.5f, offR.center().y - osz.y * 0.5f - 0.5f},
                              &m_fonts.micro, pal.textMuted);
             }
             const char* modeHint = !m_cfg.showPlatformBadges
-                                 ? "Clean game icons  •  HD headers kept"
-                                 : (m_cfg.platformBadgeStyle == 0) ? "Compact tile badges  •  HD logo headers"
-                                 : (m_cfg.platformBadgeStyle == 1) ? "HD Color Logo only (no text)"
-                                 : (m_cfg.platformBadgeStyle == 2) ? "Minimal White Logo only (no text)"
-                                                                   : "Clean Text badges only";
+                                 ? "Чистые значки  •  Заголовки HD"
+                                 : (m_cfg.platformBadgeStyle == 0) ? "Эмблемы на плитках  •  Лого HD"
+                                 : (m_cfg.platformBadgeStyle == 1) ? "Цветное лого HD без текста"
+                                 : (m_cfg.platformBadgeStyle == 2) ? "Белое лого без текста"
+                                                                   : "Только текст";
             ren.drawText(modeHint, {c1x, stage.bottom() - 24.f}, &m_fonts.micro, pal.accentMint);
         }
 
@@ -1149,14 +1149,14 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         // Column 2: Live Inside-Folder Branded Header Pill (exact PSP preview!)
         {
             const float c2Mid = stage.x + 548.f;
-            const nxui::Vec2 hsz = m_fonts.micro.measure("Inside Folder Header (e.g. PSP)");
-            ren.drawText("Inside Folder Header (e.g. PSP)", {c2Mid - hsz.x * 0.5f, stage.y + 12.f},
+            const nxui::Vec2 hsz = m_fonts.micro.measure("Заголовок папки (пример PSP)");
+            ren.drawText("Заголовок папки (пример PSP)", {c2Mid - hsz.x * 0.5f, stage.y + 12.f},
                          &m_fonts.micro, pal.textMuted);
             draw::drawBrandedFolderPill(ren, "tico:psp", "PlayStation Portable", 8,
                                         pal, m_fonts, -1, c2Mid, stage.y + 52.f);
             const char* hdrNote = (m_cfg.platformBadgeStyle == 3)
-                ? "Clean text folder header"
-                : "Crisp HD logo only — zero duplicate title text!";
+                ? "Текстовый заголовок"
+                : "Логотип HD без повтора названия";
             const nxui::Vec2 nsz = m_fonts.micro.measure(hdrNote);
             ren.drawText(hdrNote, {c2Mid - nsz.x * 0.5f, stage.bottom() - 24.f}, &m_fonts.micro, pal.textSecondary);
         }
@@ -1167,8 +1167,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         // Column 3: Live Folder Cover Preview (2x2 Games | Compact Icon | Full-Color Logo | Minimal White!)
         {
             const float c3Mid = stage.x + 882.f;
-            const nxui::Vec2 flsz = m_fonts.micro.measure("Folder Cover Icon");
-            ren.drawText("Folder Cover Icon", {c3Mid - flsz.x * 0.5f, stage.y + 12.f},
+            const nxui::Vec2 flsz = m_fonts.micro.measure("Обложки папок");
+            ren.drawText("Обложки папок", {c3Mid - flsz.x * 0.5f, stage.y + 12.f},
                          &m_fonts.micro, pal.textMuted);
 
             LibraryEntry mockFld{};
@@ -1212,10 +1212,10 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         // 4 Selectable Logo Style Cards
         struct LogoCardSpec { const char* title; const char* sub1; const char* sub2; uint32_t glyph; };
         constexpr LogoCardSpec kLogoSpecs[4] = {
-            {"Compact Emblems",  "Compact tile icons + HD pills", "White Switch, color retro", draw::icon::kGamepad},
-            {"Full-Color Logos", "HD color logo everywhere",      "No duplicate text",         draw::icon::kPalette},
-            {"Minimal White",    "HD clean white logo only",      "Sleek minimal style",       draw::icon::kSparkle},
-            {"Classic Text",     "Simple text badges only",       "No platform graphics",      draw::icon::kApps},
+            {"Эмблемы",  "Малые значки и лого HD", "Switch белый, ретро в цвете", draw::icon::kGamepad},
+            {"Цветные лого", "Везде цветные лого HD",      "Без повтора текста",         draw::icon::kPalette},
+            {"Белые лого",    "Только белые лого HD",      "Минимализм",       draw::icon::kSparkle},
+            {"Классика",     "Только текст",       "Без логотипов платформ",      draw::icon::kApps},
         };
         const float cw = 234.f, ch = 134.f, cgap = 20.f;
         const float csx = card.center().x - (4.f * cw + 3.f * cgap) * 0.5f;
@@ -1247,8 +1247,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             if (sel) {
                 const nxui::Rect b{dr.center().x - 38.f, dr.bottom() - 26.f, 76.f, 20.f};
                 ren.drawRoundedRect(b, pal.accentMint, 10.f);
-                const nxui::Vec2 bsz = m_fonts.micro.measure("SELECTED");
-                ren.drawText("SELECTED", {b.center().x - bsz.x * 0.5f, b.center().y - bsz.y * 0.5f - 0.5f},
+                const nxui::Vec2 bsz = m_fonts.micro.measure("ВЫБРАНО");
+                ren.drawText("ВЫБРАНО", {b.center().x - bsz.x * 0.5f, b.center().y - bsz.y * 0.5f - 0.5f},
                              &m_fonts.micro, nxui::Color::white());
             } else {
                 const nxui::Vec2 s2 = m_fonts.micro.measure(kLogoSpecs[i].sub2);
@@ -1259,7 +1259,7 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
         // Standalone Folder Cover Icon 4-Pill Row right beneath the 4 logo cards (completely independent!)
         const float fLblY = csy + ch + 18.f;
-        const char* fPrompt = "Folder Cover Icon  (Up / Down or ZL / ZR — independent of tile logos):";
+        const char* fPrompt = "Обложка папки (↑ / ↓ или ZL / ZR, независимо от логотипов плиток):";
         const nxui::Vec2 fpsz = m_fonts.small.measure(fPrompt);
         ren.drawText(fPrompt, {card.center().x - fpsz.x * 0.5f, fLblY}, &m_fonts.small, pal.textSecondary);
 
@@ -1285,8 +1285,8 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
     } else if (m_setupStep == 4) {
         // ── STEP 4: LIBRARY & QUICK EXTRAS (ALL ON ONE CLEAN 2x4 PAGE!) ──────
-        drawStepHeading("Library & Quick Extras",
-                        "All the remaining preferences in one place — toggle with A, everything stays editable in Settings.");
+        drawStepHeading("Библиотека и другие настройки",
+                        "A — изменить параметр. Позже всё можно изменить в настройках.");
 
         struct ExtraItem {
             const char* title;
@@ -1296,25 +1296,25 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
             bool toggleOn;
             uint32_t glyph;
         };
-        const char* folderPosLbl = (m_cfg.folderPlacement == 0) ? "Folders First"
-                                 : (m_cfg.folderPlacement == 1) ? "Folders Last" : "Hidden";
+        const char* folderPosLbl = (m_cfg.folderPlacement == 0) ? "Сначала папки"
+                                 : (m_cfg.folderPlacement == 1) ? "Папки в конце" : "Скрыты";
         const ExtraItem items[8] = {
-            {"Include Retro ROMs on HOME", "Show Tico ROMs on the main shelf (not just Folders)",
-             m_cfg.showPortsRetroOnHome ? "On" : "Folders Only", true, m_cfg.showPortsRetroOnHome, draw::icon::kRetro},
-            {"Folders Position on HOME", "Place console & custom folders first, last, or hidden",
+            {"Ретроигры на HOME", "Показывать ROM Tico также на главном экране",
+             m_cfg.showPortsRetroOnHome ? "Вкл." : "Только в папках", true, m_cfg.showPortsRetroOnHome, draw::icon::kRetro},
+            {"Папки на HOME", "В начале, в конце или скрыть все папки",
              folderPosLbl, false, false, draw::icon::kFolder},
-            {"Folder Cover Icon", "2x2 games, Compact Icon, Full-Color, or Minimal White",
+            {"Обложки папок", "Игры 2×2, эмблема, цветное или белое лого",
              Config::folderCoverStyleName(m_cfg.folderCoverStyle), false, false, draw::icon::kGridView},
-            {"Show Homebrew Folder", "Keep your Homebrew .nro folder on HOME",
-             m_cfg.showHomebrewFolder ? "On" : "Off", true, m_cfg.showHomebrewFolder, draw::icon::kCode},
-            {"UI Sound Pack (Audition)", "Retro Nintendo sound-pack style for menu clicks",
+            {"Папка Homebrew", "Показывать папку Homebrew .nro на HOME",
+             m_cfg.showHomebrewFolder ? "Вкл." : "Выкл.", true, m_cfg.showHomebrewFolder, draw::icon::kCode},
+            {"Звуки меню (прослушать)", "Звуки нажатий в стиле ретроконсолей Nintendo",
              Config::sfxPackName(m_cfg.sfxPack), false, false, draw::icon::kSparkle},
-            {"Console Folder Sounds", "Hover/enter chimes & SD drop-in console audio",
-             m_cfg.consoleFolderSounds ? "On" : "Off", true, m_cfg.consoleFolderSounds, draw::icon::kMusic},
-            {"24-Hour Clock", "Switch between 24:00 and 12:00 AM/PM",
-             m_cfg.use24HourClock ? "24-Hour" : "12-Hour", true, m_cfg.use24HourClock, draw::icon::kClock},
-            {"3DS Gift Wrap New Games", "Wrap newly installed titles with a satin ribbon bow",
-             m_cfg.giftWrapNewInstalls ? "On" : "Off", true, m_cfg.giftWrapNewInstalls, draw::icon::kGift},
+            {"Звуки папок консолей", "Мелодии выбора и открытия, в том числе с SD",
+             m_cfg.consoleFolderSounds ? "Вкл." : "Выкл.", true, m_cfg.consoleFolderSounds, draw::icon::kMusic},
+            {"24-часовой формат", "24 часа или 12 часов с AM/PM",
+             m_cfg.use24HourClock ? "24 часа" : "12 часов", true, m_cfg.use24HourClock, draw::icon::kClock},
+            {"Упаковка игр в стиле 3DS", "Украшать новые игры бантом из атласной ленты",
+             m_cfg.giftWrapNewInstalls ? "Вкл." : "Выкл.", true, m_cfg.giftWrapNewInstalls, draw::icon::kGift},
         };
 
         const float colW = 486.f;
@@ -1364,32 +1364,32 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
 
     } else {
         // ── STEP 5: ALL SET! SUMMARY & QUICK CONTROLS ────────────────────────
-        drawStepHeading("You're All Set!",
-                        "Your Switch HOME menu is tuned and ready to go.");
+        drawStepHeading("Всё готово!",
+                        "Меню HOME настроено и готово к работе.");
 
-        std::string userLbl = "Ask Every Time";
+        std::string userLbl = "Всегда спрашивать";
         if (!m_cfg.defaultUserUidHex.empty()) {
             for (const auto& u : m_sys.accounts()) {
                 if (u.uidHex == m_cfg.defaultUserUidHex) { userLbl = u.nickname; break; }
             }
         }
         const std::string discLbl = (m_discord.state() == DiscordService::State::Ready)
-            ? ("Connected (" + m_discord.myName() + ")")
-            : "Skipped (Press L anytime)";
+            ? ("Подключено (" + m_discord.myName() + ")")
+            : "Пропущено (вход по L)";
 
         struct SummaryRow { const char* k; std::string v; uint32_t g; };
         const SummaryRow rows[6] = {
-            {"Default Profile",  userLbl,                                         draw::icon::kPerson},
-            {"Discord Social",   discLbl,                                         draw::icon::kGroup},
-            {"HOME Layout",      layoutTitle(m_cfg.layoutMode),                   draw::icon::kGridView},
-            {"Visual & Dock",    std::string(visualModeName(m_cfg.visualMode))
+            {"Основной профиль",  userLbl,                                         draw::icon::kPerson},
+            {"Общение в Discord",   discLbl,                                         draw::icon::kGroup},
+            {"Вид HOME",      layoutTitle(m_cfg.layoutMode),                   draw::icon::kGridView},
+            {"Тема и панель",    std::string(visualModeName(m_cfg.visualMode))
                                  + "  •  " + Config::dockIconStyleName(m_cfg.dockIconStyle), draw::icon::kPalette},
-            {"Logos & Folders",  std::string(m_cfg.showPlatformBadges
+            {"Логотипы и папки",  std::string(m_cfg.showPlatformBadges
                                      ? Config::platformBadgeStyleName(m_cfg.platformBadgeStyle)
-                                     : "Hidden on Icons")
+                                     : "Скрыты на значках")
                                  + "  •  " + Config::folderCoverStyleName(m_cfg.folderCoverStyle),
                                                                                   draw::icon::kGamepad},
-            {"ROMs & Audio",     std::string(m_cfg.showPortsRetroOnHome ? "ROMs on HOME" : "Folders Only")
+            {"ROM и звук",     std::string(m_cfg.showPortsRetroOnHome ? "ROM на HOME" : "Только в папках")
                                  + "  •  " + Config::sfxPackName(m_cfg.sfxPack),  draw::icon::kMusic},
         };
 
@@ -1417,13 +1417,13 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         float tx = tipCard.x + 16.f;
         const float ty = tipCard.center().y - 14.f;
         float tw = 0.f;
-        draw::drawButtonHintPill(ren, m_fonts.small, pal, tx, ty, "X", "Switch Layout", &tw);  tx += tw + 10.f;
+        draw::drawButtonHintPill(ren, m_fonts.small, pal, tx, ty, "X", "Сменить вид", &tw);  tx += tw + 10.f;
         draw::drawButtonHintPill(ren, m_fonts.small, pal, tx, ty, "L", "Discord", &tw);        tx += tw + 10.f;
-        draw::drawButtonHintPill(ren, m_fonts.small, pal, tx, ty, "R", "Quick Controls", &tw); tx += tw + 10.f;
-        draw::drawButtonHintPill(ren, m_fonts.small, pal, tx, ty, "-", "Game Actions", &tw);   tx += tw + 14.f;
+        draw::drawButtonHintPill(ren, m_fonts.small, pal, tx, ty, "R", "Быстрые настройки", &tw); tx += tw + 10.f;
+        draw::drawButtonHintPill(ren, m_fonts.small, pal, tx, ty, "-", "Действия", &tw);   tx += tw + 14.f;
         const float remW = tipCard.right() - 16.f - tx;
         if (remW > 60.f) {
-            const std::string dockHint = draw::ellipsize("Customize Dock in Settings", m_fonts.micro, remW);
+            const std::string dockHint = draw::ellipsize("Панель меняется в настройках", m_fonts.micro, remW);
             const nxui::Vec2 dhsz = m_fonts.micro.measure(dockHint);
             ren.drawText(dockHint, {tipCard.right() - dhsz.x - 16.f, tipCard.center().y - dhsz.y * 0.5f},
                          &m_fonts.micro, pal.accentMint);
@@ -1436,10 +1436,10 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         const nxui::Vec2 mc{musicCard.x + 30.f, musicCard.center().y};
         ren.drawCircle(mc, 18.f, pal.accentMint.withAlpha(pal.isDark ? 0.24f : 0.16f));
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic, mc, pal.accentMint, 20.f);
-        ren.drawText("Add Your Own Background Music",
+        ren.drawText("Своя фоновая музыка",
                      {musicCard.x + 58.f, musicCard.y + 9.f}, &m_fonts.small, pal.textPrimary);
         const std::string musicTip = draw::ellipsize(
-            "Drop .mp3, .ogg, .flac, or .wav files in  sdmc:/switch/ChrysalisNX/music/  to play custom HOME BGM.",
+            "Для музыки HOME поместите .mp3, .ogg, .flac или .wav в sdmc:/switch/ChrysalisNX/music/",
             m_fonts.micro, musicCard.width - 74.f);
         ren.drawText(musicTip, {musicCard.x + 58.f, musicCard.y + 32.f}, &m_fonts.micro, pal.textSecondary);
 
@@ -1449,15 +1449,15 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         draw::drawShadow(ren, cta, 26.f, 0.30f);
         ren.drawRoundedRect(cta, pal.accentMint, 26.f);
         ren.drawRoundedRectOutline(cta, nxui::Color(1.f, 1.f, 1.f, 0.50f), 26.f, 1.5f);
-        const nxui::Vec2 csz = m_fonts.heading.measure("Start Chrysalis");
-        ren.drawText("Start Chrysalis", {cta.center().x - csz.x * 0.5f, cta.center().y - csz.y * 0.5f - 1.f},
+        const nxui::Vec2 csz = m_fonts.heading.measure("Запустить Chrysalis");
+        ren.drawText("Запустить Chrysalis", {cta.center().x - csz.x * 0.5f, cta.center().y - csz.y * 0.5f - 1.f},
                      &m_fonts.heading, nxui::Color::white());
     }
 
     // ── Bottom Navigation Bar ────────────────────────────────────────────────
     const float navY = 648.f;
     if (m_setupStep > 0 || m_setupFromSettings) {
-        const char* backLbl = (m_setupStep > 0) ? "Back" : "Cancel";
+        const char* backLbl = (m_setupStep > 0) ? "Назад" : "Отмена";
         m_setupBackBtnRect = {100.f, navY, 144.f, 42.f};
         ren.drawRoundedRect(m_setupBackBtnRect, pal.surfacePill, 21.f);
         ren.drawRoundedRectOutline(m_setupBackBtnRect, pal.surfacePillBorder, 21.f, 1.1f);
@@ -1477,26 +1477,26 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
                                    m_discord.state() == DiscordService::State::SignedOut);
             float hx = canRetry ? 420.f : 470.f;
             if (canRetry) {
-                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "A", "Retry QR", &hw); hx += hw + 12.f;
+                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "A", "Новый QR", &hw); hx += hw + 12.f;
             }
-            draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "X", "Skip Discord", &hw); hx += hw + 12.f;
-            draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "R", "Next Step");
+            draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "X", "Без Discord", &hw); hx += hw + 12.f;
+            draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "R", "Далее");
         } else {
             float hx = (m_setupStep == 3) ? 340.f
                      : (m_setupStep == 2) ? 380.f
                      : ((m_setupStep == 5) ? 556.f : 458.f);
-            const char* aLbl = (m_setupStep == 4) ? "Toggle / Cycle"
-                             : (m_setupStep == 5) ? "Start Chrysalis"
-                                                  : "Select";
+            const char* aLbl = (m_setupStep == 4) ? "Изменить"
+                             : (m_setupStep == 5) ? "Запустить Chrysalis"
+                                                  : "Выбрать";
             draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "A", aLbl, &hw); hx += hw + 12.f;
             if (m_setupStep == 2) {
-                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "ZL", "Dock Icons", &hw); hx += hw + 12.f;
+                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "ZL", "Панель", &hw); hx += hw + 12.f;
             } else if (m_setupStep == 3) {
-                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "Y",  "Icon Logos",   &hw); hx += hw + 12.f;
-                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "ZL", "Folder Cover", &hw); hx += hw + 12.f;
+                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "Y",  "Логотипы",   &hw); hx += hw + 12.f;
+                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "ZL", "Обложка", &hw); hx += hw + 12.f;
             }
             if (m_setupStep + 1 < kStepCount) {
-                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "R", "Next Step");
+                draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "R", "Далее");
             }
         }
     }
@@ -1507,7 +1507,7 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
         ren.drawRoundedRect(m_setupNextBtnRect, pal.accentMint, 21.f);
         ren.drawRoundedRectOutline(m_setupNextBtnRect, nxui::Color(1.f, 1.f, 1.f, 0.45f), 21.f, 1.2f);
         const char* nextLbl = (m_setupStep == 1 && m_discord.state() != DiscordService::State::Ready)
-            ? "Skip / Next" : "Next Step";
+            ? "Далее" : "Далее";
         const nxui::Vec2 nsz = m_fonts.small.measure(nextLbl);
         ren.drawText(nextLbl, {m_setupNextBtnRect.center().x - nsz.x * 0.5f,
                                m_setupNextBtnRect.center().y - nsz.y * 0.5f - 0.5f},

@@ -48,8 +48,8 @@ uint32_t fnv1a32(const uint8_t* data, size_t len) {
 
 const char* monthShort(int m) {
     static constexpr const char* kM[12] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        "янв", "фев", "мар", "апр", "май", "июн",
+        "июл", "авг", "сен", "окт", "ноя", "дек"
     };
     return (m >= 1 && m <= 12) ? kM[m - 1] : "---";
 }
@@ -228,7 +228,7 @@ AlbumShot AlbumManager::parseFsShotPath(const std::string& path, bool isVideo) {
     }
 
     s.sortKey = fname;
-    s.dateLabel = isVideo ? "Switch Video" : "Switch Capture";
+    s.dateLabel = isVideo ? "Видео Switch" : "Запись Switch";
     return s;
 }
 
@@ -538,7 +538,7 @@ std::string AlbumManager::deleteShot(int index) {
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         if (index < 0 || index >= static_cast<int>(m_shots.size()))
-            return "Invalid album capture index.";
+            return "Неверный индекс файла альбома.";
         target = m_shots[index];
     }
 
@@ -550,16 +550,16 @@ std::string AlbumManager::deleteShot(int index) {
         }
         if (R_FAILED(rc)) {
             char buf[64]{};
-            std::snprintf(buf, sizeof(buf), "Delete failed (0x%08X)", rc);
+            std::snprintf(buf, sizeof(buf), "Ошибка удаления (0x%08X)", rc);
             return buf;
         }
     } else if (!target.path.empty()) {
         std::error_code ec;
         if (!fs::remove(target.path, ec) || ec) {
-            return "Could not delete file from microSD.";
+            return "Не удалось удалить файл с microSD.";
         }
     } else {
-        return "Nothing to delete.";
+        return "Нечего удалять.";
     }
 
     switchu::commitSdCard("album_delete");

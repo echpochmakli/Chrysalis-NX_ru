@@ -201,9 +201,9 @@ MtpSnapshot MtpService::snapshot() const {
     if (err != 0 && !out.active) {
         char buf[48]{};
         if (err == MAKERESULT(Module_Libnx, LibnxError_OutOfMemory)) {
-            std::snprintf(buf, sizeof(buf), "Not enough RAM for MTP");
+            std::snprintf(buf, sizeof(buf), "Мало ОЗУ для MTP");
         } else {
-            std::snprintf(buf, sizeof(buf), "USB init err 0x%X", err);
+            std::snprintf(buf, sizeof(buf), "Ошибка USB 0x%X", err);
         }
         out.errorText = buf;
     }
